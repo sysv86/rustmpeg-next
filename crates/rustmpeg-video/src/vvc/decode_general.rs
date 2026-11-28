@@ -2076,7 +2076,7 @@ fn derive_merge_list(
     }
 
     let b0 = if y > 0 { g.motion(x + w, y - 1) } else { None }
-        .filter(|m| !m.affine && is_diff_mer(g, x, y, x + w, y - 1));
+        .filter(|_m| is_diff_mer(g, x, y, x + w, y - 1));
     if let Some(m) = b0 {
         if b1.map_or(true, |b| !b.same_motion(&m)) {
             push(m, &mut list);
@@ -2086,7 +2086,7 @@ fn derive_merge_list(
         return list;
     }
     let a0 = if x > 0 { g.motion(x - 1, y + h) } else { None }
-        .filter(|m| !m.affine && is_diff_mer(g, x, y, x - 1, y + h));
+        .filter(|_m| is_diff_mer(g, x, y, x - 1, y + h));
     if let Some(m) = a0 {
         if a1.map_or(true, |a| !a.same_motion(&m)) {
             push(m, &mut list);
@@ -2837,11 +2837,11 @@ fn derive_affine_merge_list(g: &Gen<'_>, node: &Node, is_b: bool) -> Vec<AffineP
     }
 
     // Constructed candidates from translational corner MVs.
-    let corner = |positions: &[(usize, usize)]| -> Option<super::inter::Mv> {
+    let corner = |positions: &[(usize, usize)]| -> Option<MotionInfo> {
         for &(px, py) in positions {
-            let m = g.motion(px, py)?;
+            let Some(m) = g.motion(px, py) else { continue };
             if m.has(0) && g.ref_poc(0, m.ref_idx[0]) == target {
-                return Some(m.mv[0]);
+                return Some(m);
             }
         }
         None
@@ -2860,19 +2860,68 @@ fn derive_affine_merge_list(g: &Gen<'_>, node: &Node, is_b: bool) -> Vec<AffineP
             (x.saturating_sub(1), y + h - 1),
             (x.saturating_sub(1), y + h),
         ]);
-        if let (Some(lt), Some(rt), Some(lb)) = (lt, rt, lb) {
+        // Constructed models: LT/RT/LB (4 or 6 params), LT/RT and LT/LB
+        // (`getAffineControlPointCand`, `H.266 §8.5.7`).
+        if let (Some(a), Some(b), Some(c)) = (lt, rt, lb) {
             let params = affine_from_corners(
                 node,
-                lt,
-                rt,
-                lb,
+                a.mv[0],
+                b.mv[0],
+                c.mv[0],
                 None,
-                [0, -1],
-                1,
+                [a.ref_idx[0], if a.has(1) { a.ref_idx[1] } else { -1 }],
+                a.inter_dir,
                 super::inter::BCW_DEFAULT,
             );
             if !list.contains(&params) {
                 list.push(params);
+            }
+        }
+        if list.len() < cap {
+            if let (Some(a), Some(b)) = (lt, rt) {
+                if a.ref_idx[0] == b.ref_idx[0] {
+                    let mut params = affine_from_corners(
+                        node,
+                        a.mv[0],
+                        b.mv[0],
+                        a.mv[0],
+                        None,
+                        [
+                            a.ref_idx[0],
+                            if a.has(1) && b.has(1) && a.ref_idx[1] == b.ref_idx[1] {
+                                a.ref_idx[1]
+                            } else {
+                                -1
+                            },
+                        ],
+                        a.inter_dir,
+                        super::inter::BCW_DEFAULT,
+                    );
+                    params.dvy = super::inter::Mv::default();
+                    if !list.contains(&params) {
+                        list.push(params);
+                    }
+                }
+            }
+        }
+        if list.len() < cap {
+            if let (Some(a), Some(c)) = (lt, lb) {
+                if a.ref_idx[0] == c.ref_idx[0] {
+                    let mut params = affine_from_corners(
+                        node,
+                        a.mv[0],
+                        a.mv[0],
+                        c.mv[0],
+                        None,
+                        [a.ref_idx[0], -1],
+                        a.inter_dir,
+                        super::inter::BCW_DEFAULT,
+                    );
+                    params.dvx = super::inter::Mv::default();
+                    if !list.contains(&params) {
+                        list.push(params);
+                    }
+                }
             }
         }
     }
