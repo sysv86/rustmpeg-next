@@ -613,3 +613,202 @@ fn official_conformance_bitstream_vectors_decode() {
     assert_eq!(img_traffic.height, 80);
     assert_eq!(img_traffic.frames.len(), 4);
 }
+
+#[test]
+fn container_jxlp_missing_final_marker_and_brob_forbidden_inner_rejected() {
+    let decoder = JxlDecoder::new();
+    let frame = JxlFrame::new_u8(8, 8, JxlPixelLayout::Rgb, make_rgb_pattern(8, 8)).unwrap();
+    let bare = JxlEncoder::new(JxlConfig::lossless())
+        .encode(&JxlImage::from_single_frame(frame))
+        .unwrap();
+
+    // Build a container with a single `jxlp` box lacking the 0x8000_0000 final marker.
+    let mut bad_jxlp = Vec::new();
+    bad_jxlp.extend_from_slice(&[
+        0x00, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+    ]);
+    bad_jxlp.extend_from_slice(&[
+        0x00, 0x00, 0x00, 0x14, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0x00, 0x00, 0x00,
+        0x00, b'j', b'x', b'l', b' ',
+    ]);
+    let jxlp_len = (8 + 4 + bare.len()) as u32;
+    bad_jxlp.extend_from_slice(&jxlp_len.to_be_bytes());
+    bad_jxlp.extend_from_slice(b"jxlp");
+    bad_jxlp.extend_from_slice(&0u32.to_be_bytes()); // Missing 0x8000_0000 bit
+    bad_jxlp.extend_from_slice(&bare);
+    assert!(matches!(
+        decoder.decode(&bad_jxlp),
+        Err(JxlError::InvalidContainer(_))
+    ));
+
+    // Reject `brob` wrapping forbidden structural box types.
+    for inner in [b"JXL ", b"ftyp", b"jxlc", b"jxlp", b"jxll", b"brob"] {
+        let mut bad_brob = Vec::new();
+        bad_brob.extend_from_slice(&[
+            0x00, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+        ]);
+        bad_brob.extend_from_slice(&[
+            0x00, 0x00, 0x00, 0x14, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0x00, 0x00,
+            0x00, 0x00, b'j', b'x', b'l', b' ',
+        ]);
+        bad_brob.extend_from_slice(&16u32.to_be_bytes());
+        bad_brob.extend_from_slice(b"brob");
+        bad_brob.extend_from_slice(inner);
+        bad_brob.extend_from_slice(&[0u8; 4]);
+        let jxlc_len = (8 + bare.len()) as u32;
+        bad_brob.extend_from_slice(&jxlc_len.to_be_bytes());
+        bad_brob.extend_from_slice(b"jxlc");
+        bad_brob.extend_from_slice(&bare);
+        assert!(
+            matches!(
+                decoder.decode(&bad_brob),
+                Err(JxlError::InvalidContainer(_))
+            ),
+            "expected InvalidContainer for brob inner {:?}",
+            std::str::from_utf8(inner)
+        );
+    }
+}
+
+#[test]
+fn vardct_wide_gamut_grayscale_and_16bit_precision_roundtrip() {
+    let decoder = JxlDecoder::new();
+
+    // Grayscale VarDCT preserves Gray layout and produces accurate luma.
+    let gray_pixels: Vec<u8> = (0..64 * 64)
+        .map(|i| (((i % 64) * 3 + (i / 64)) % 256) as u8)
+        .collect();
+    let gray_frame = JxlFrame::new_u8(64, 64, JxlPixelLayout::Gray, gray_pixels.clone()).unwrap();
+    let gray_jxl = JxlEncoder::new(JxlConfig::lossy_v2(90.0))
+        .encode(&JxlImage::from_single_frame(gray_frame))
+        .unwrap();
+    let gray_dec = decoder.decode(&gray_jxl).unwrap();
+    assert_eq!(gray_dec.layout, JxlPixelLayout::Gray);
+    let gray_mse: f64 = gray_pixels
+        .iter()
+        .zip(&gray_dec.frames[0].data)
+        .map(|(&a, &b)| {
+            let d = f64::from(a) - f64::from(b);
+            d * d
+        })
+        .sum::<f64>()
+        / gray_pixels.len() as f64;
+    assert!(gray_mse < 25.0, "gray VarDCT MSE too high: {gray_mse}");
+
+    // Display P3 VarDCT roundtrip verifies corrected gamut matrix inverse.
+    let mut p3_pixels = Vec::with_capacity(48 * 48 * 3);
+    for y in 0..48u32 {
+        for x in 0..48u32 {
+            p3_pixels.push((x * 5) as u8);
+            p3_pixels.push((y * 5) as u8);
+            p3_pixels.push(((x + y) * 2 + 20) as u8);
+        }
+    }
+    let mut p3_img = JxlImage::from_single_frame(
+        JxlFrame::new_u8(48, 48, JxlPixelLayout::Rgb, p3_pixels.clone()).unwrap(),
+    );
+    p3_img.color_encoding = JxlColorEncoding::DisplayP3;
+    let p3_jxl = JxlEncoder::new(JxlConfig::lossy_v2(92.0))
+        .encode(&p3_img)
+        .unwrap();
+    let p3_dec = decoder.decode(&p3_jxl).unwrap();
+    assert_eq!(p3_dec.color_encoding, JxlColorEncoding::DisplayP3);
+    let p3_mse: f64 = p3_pixels
+        .iter()
+        .zip(&p3_dec.frames[0].data)
+        .map(|(&a, &b)| {
+            let d = f64::from(a) - f64::from(b);
+            d * d
+        })
+        .sum::<f64>()
+        / p3_pixels.len() as f64;
+    assert!(p3_mse < 40.0, "Display P3 VarDCT MSE too high: {p3_mse}");
+
+    // 16-bit VarDCT roundtrip without 8-bit truncation.
+    let mut u16_samples = Vec::with_capacity(32 * 32 * 3);
+    for y in 0..32u16 {
+        for x in 0..32u16 {
+            u16_samples.push(x * 2048);
+            u16_samples.push(y * 2048);
+            u16_samples.push((x + y) * 1024);
+        }
+    }
+    let u16_frame = JxlFrame::new_u16(32, 32, JxlPixelLayout::Rgb, 16, &u16_samples).unwrap();
+    let u16_jxl = JxlEncoder::new(JxlConfig::lossy_v2(95.0))
+        .encode(&JxlImage::from_single_frame(u16_frame))
+        .unwrap();
+    let u16_dec = decoder.decode(&u16_jxl).unwrap();
+    assert_eq!(u16_dec.bit_depth, JxlBitDepth::Uint16(16));
+    assert_eq!(u16_dec.frames[0].data.len(), 32 * 32 * 3 * 2);
+}
+
+#[test]
+fn modular_odd_dimensions_and_gray_alpha_palette_roundtrip() {
+    let decoder = JxlDecoder::new();
+
+    for (w, h) in [(1, 1), (73, 59), (1, 257), (257, 1)] {
+        let pixels = make_rgb_pattern(w, h);
+        let frame = JxlFrame::new_u8(w, h, JxlPixelLayout::Rgb, pixels.clone()).unwrap();
+        let encoded = JxlEncoder::new(JxlConfig::lossless_v2())
+            .encode(&JxlImage::from_single_frame(frame))
+            .unwrap();
+        let decoded = decoder.decode(&encoded).unwrap();
+        assert_eq!(decoded.width, w);
+        assert_eq!(decoded.height, h);
+        assert_eq!(decoded.frames[0].data, pixels, "mismatch on {w}x{h}");
+    }
+
+    // 2-channel GrayAlpha with small palette exercises 2-channel Palette::try_forward.
+    let mut ga_pixels = Vec::with_capacity(32 * 32 * 2);
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let idx = ((x / 8) + (y / 8) * 4) % 6;
+            ga_pixels.push((idx * 40) as u8);
+            ga_pixels.push((255 - idx * 30) as u8);
+        }
+    }
+    let ga_frame =
+        JxlFrame::new_u8(32, 32, JxlPixelLayout::GrayAlpha, ga_pixels.clone()).unwrap();
+    let ga_jxl = JxlEncoder::new(JxlConfig::lossless_v2())
+        .encode(&JxlImage::from_single_frame(ga_frame))
+        .unwrap();
+    let ga_dec = decoder.decode(&ga_jxl).unwrap();
+    assert_eq!(ga_dec.frames[0].data, ga_pixels);
+}
+
+#[test]
+fn adversarial_malformed_bitstreams_never_panic() {
+    let decoder = JxlDecoder::new();
+    let frame = JxlFrame::new_u8(32, 32, JxlPixelLayout::Rgba, make_rgba_pattern(32, 32)).unwrap();
+    let valid_lossless = JxlEncoder::new(JxlConfig::lossless_v2())
+        .encode(&JxlImage::from_single_frame(frame.clone()))
+        .unwrap();
+    let valid_lossy = JxlEncoder::new(JxlConfig::lossy_v2(85.0))
+        .encode(&JxlImage::from_single_frame(frame))
+        .unwrap();
+
+    // Truncation prefixes and single-byte flips must never panic.
+    for sample in [&valid_lossless, &valid_lossy] {
+        for len in [0, 1, 2, 3, 5, 10, 24, sample.len() / 2, sample.len() - 1] {
+            let _ = decoder.decode(&sample[..len]);
+        }
+        let step = (sample.len() / 32).max(1);
+        for pos in (2..sample.len()).step_by(step) {
+            let mut mutated = sample.clone();
+            mutated[pos] ^= 0xa5;
+            let _ = decoder.decode(&mutated);
+        }
+    }
+
+    // Crafted huge SizeHeader dimensions (must fail cleanly without OOM/panic).
+    let huge_header = [0xff, 0x0a, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    assert!(decoder.decode(&huge_header).is_err());
+
+    // Invalid bit depth config rejected cleanly by encoder.
+    let mut bad_img = JxlImage::from_single_frame(
+        JxlFrame::new_u8(4, 4, JxlPixelLayout::Rgb, vec![0u8; 48]).unwrap(),
+    );
+    bad_img.bit_depth = JxlBitDepth::Uint8(0);
+    bad_img.frames[0].bit_depth = JxlBitDepth::Uint8(0);
+    assert!(JxlEncoder::new(JxlConfig::lossless()).encode(&bad_img).is_err());
+}
