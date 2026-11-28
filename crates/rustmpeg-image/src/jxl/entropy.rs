@@ -75,6 +75,11 @@ impl HybridUintConfig {
     pub fn parse(reader: &mut BitReader<'_>, log_alphabet_size: u32) -> Result<Self, JxlError> {
         let split_bits = add_log2_ceil(log_alphabet_size) as usize;
         let split_exponent = reader.read_bits(split_bits)?;
+        if split_exponent > log_alphabet_size {
+            return Err(JxlError::InvalidBitstream(
+                "HybridUintConfig split_exponent > log_alphabet_size",
+            ));
+        }
         let (msb_in_token, lsb_in_token) = if split_exponent != log_alphabet_size {
             let msb_bits = add_log2_ceil(split_exponent) as usize;
             let msb = reader.read_bits(msb_bits)?;
@@ -689,18 +694,19 @@ impl AnsHistogram {
             let mut prev_dist = 0u16;
             for (i, code) in dist.iter_mut().enumerate() {
                 if repeat_range_idx < repeat_ranges.len()
+                    && repeat_ranges[repeat_range_idx].end == i
+                {
+                    repeat_range_idx += 1;
+                }
+                if repeat_range_idx < repeat_ranges.len()
                     && repeat_ranges[repeat_range_idx].start <= i
                 {
-                    if repeat_ranges[repeat_range_idx].end == i {
-                        repeat_range_idx += 1;
-                    } else {
-                        *code = prev_dist;
-                        acc = acc.saturating_add(*code);
-                        if acc > (1u16 << 12) {
-                            return Err(JxlError::InvalidBitstream("rANS probability sum > 4096"));
-                        }
-                        continue;
+                    *code = prev_dist;
+                    acc = acc.saturating_add(*code);
+                    if acc >= (1u16 << 12) {
+                        return Err(JxlError::InvalidBitstream("rANS probability sum >= 4096"));
                     }
+                    continue;
                 }
                 if *code == 0 || i == omit_pos {
                     prev_dist = 0;
@@ -714,9 +720,12 @@ impl AnsHistogram {
                 }
                 prev_dist = *code;
                 acc = acc.saturating_add(*code);
-                if acc > (1u16 << 12) {
-                    return Err(JxlError::InvalidBitstream("rANS probability sum > 4096"));
+                if acc >= (1u16 << 12) {
+                    return Err(JxlError::InvalidBitstream("rANS probability sum >= 4096"));
                 }
+            }
+            if acc >= (1u16 << 12) {
+                return Err(JxlError::InvalidBitstream("rANS probability sum >= 4096"));
             }
             dist[omit_pos] = (1u16 << 12) - acc;
         }
@@ -963,8 +972,8 @@ struct Lz77State {
     lz_len_conf: HybridUintConfig,
     window: Vec<u32>,
     num_to_copy: u32,
-    copy_pos: u32,
-    num_decoded: u32,
+    copy_pos: u64,
+    num_decoded: u64,
 }
 
 impl Lz77State {
@@ -1035,7 +1044,9 @@ impl EntropyDecoder {
         let lz77 = Lz77Mode::parse(reader)?;
         let actual_num_dist = match lz77 {
             Lz77Mode::Disabled => num_dist,
-            Lz77Mode::Enabled { .. } => num_dist + 1,
+            Lz77Mode::Enabled { .. } => num_dist
+                .checked_add(1)
+                .ok_or(JxlError::InvalidBitstream("num_dist overflow with LZ77"))?,
         };
         Self::parse_inner(reader, actual_num_dist, lz77)
     }
@@ -1147,7 +1158,11 @@ impl EntropyDecoder {
         ctx: u32,
         dist_multiplier: u32,
     ) -> Result<u32, JxlError> {
-        let cluster = self.clusters[ctx as usize];
+        let cluster = self
+            .clusters
+            .get(ctx as usize)
+            .copied()
+            .ok_or(JxlError::InvalidBitstream("entropy context out of bounds"))?;
         self.read_varint_with_multiplier_clustered(reader, cluster, dist_multiplier)
     }
 
@@ -1172,18 +1187,14 @@ impl EntropyDecoder {
                 let min_length = *min_length;
                 let lz_dist_cluster = *self.clusters.last().unwrap();
                 let r = if state.num_to_copy > 0 {
-                    let val = state.window[(state.copy_pos & 0x000f_ffff) as usize];
+                    let win_idx = (state.copy_pos & 0x000f_ffff) as usize;
+                    let val = state.window.get(win_idx).copied().unwrap_or(0);
                     state.copy_pos += 1;
                     state.num_to_copy -= 1;
                     val
                 } else {
                     let token = self.code.read_symbol(reader, cluster)?;
                     if token >= min_symbol {
-                        if state.num_decoded == 0 {
-                            return Err(JxlError::InvalidBitstream(
-                                "LZ77 repeat before any decoded symbol",
-                            ));
-                        }
                         let add_len = state.lz_len_conf.decode_uint(reader, token - min_symbol)?;
                         let num_to_copy = add_len
                             .checked_add(min_length)
@@ -1194,17 +1205,21 @@ impl EntropyDecoder {
                         let raw_dist = self.configs[lz_dist_cluster as usize]
                             .decode_uint(reader, dist_token)?;
                         let distance = if dist_multiplier == 0 {
-                            raw_dist
+                            u64::from(raw_dist)
                         } else if raw_dist < 120 {
                             let [offset, mult] = SPECIAL_DISTANCES[raw_dist as usize];
-                            let d = i32::from(offset) + (dist_multiplier as i32) * i32::from(mult);
-                            (d - 1).max(0) as u32
+                            let d =
+                                i64::from(offset) + i64::from(dist_multiplier) * i64::from(mult);
+                            (d - 1).max(0) as u64
                         } else {
-                            raw_dist - 120
+                            u64::from(raw_dist - 120)
                         };
-                        let clamped = (((1u32 << 20) - 1).min(distance) + 1).min(state.num_decoded);
+                        let clamped = (((1u64 << 20) - 1).min(distance) + 1).min(state.num_decoded);
                         state.copy_pos = state.num_decoded - clamped;
-                        let val = state.window[(state.copy_pos & 0x000f_ffff) as usize];
+                        // When `num_decoded == 0`, `copy_pos == 0` and uninitialized window
+                        // entries read as 0 per ISO/IEC 18181-1 (libjxl dec_ans.h:328-333).
+                        let win_idx = (state.copy_pos & 0x000f_ffff) as usize;
+                        let val = state.window.get(win_idx).copied().unwrap_or(0);
                         state.copy_pos += 1;
                         state.num_to_copy -= 1;
                         val
@@ -1294,27 +1309,59 @@ pub fn read_permutation(
     size: u32,
     skip: u32,
 ) -> Result<Vec<usize>, JxlError> {
+    if skip > size {
+        return Err(JxlError::InvalidBitstream("permutation skip > size"));
+    }
     let end = decoder.read_varint(reader, add_log2_ceil(size).min(7))?;
     if end > size - skip {
         return Err(JxlError::InvalidBitstream("permutation end out of bounds"));
     }
-    let mut lehmer = vec![0u32; size as usize];
+    let n = size as usize;
+    let mut lehmer = vec![0u32; n];
     let mut prev_val = 0u32;
-    for slot in &mut lehmer[skip as usize..(skip + end) as usize] {
-        let ctx = (prev_val + 1).next_power_of_two().trailing_zeros().min(7);
-        *slot = decoder.read_varint(reader, ctx)?;
-        prev_val = *slot;
-    }
-    let mut temp: Vec<usize> = (0..size as usize).collect();
-    let mut permutation = Vec::with_capacity(size as usize);
-    for idx in lehmer {
-        let idx = idx as usize;
-        if idx >= temp.len() {
+    for i in skip..(skip + end) {
+        let ctx = add_log2_ceil(prev_val).min(7);
+        let val = decoder.read_varint(reader, ctx)?;
+        if val >= size - i {
             return Err(JxlError::InvalidBitstream(
                 "Lehmer code index out of bounds",
             ));
         }
-        permutation.push(temp.remove(idx));
+        lehmer[i as usize] = val;
+        prev_val = val;
+    }
+    // 1-indexed Fenwick tree over remaining elements `0..n` for O(N log N) decoding.
+    let mut bit = vec![0usize; n + 1];
+    for i in 1..=n {
+        bit[i] += 1;
+        let parent = i + i.isolate_lowest_one();
+        if parent <= n {
+            bit[parent] += bit[i];
+        }
+    }
+    let mut max_pow2 = 1usize;
+    while (max_pow2 << 1) <= n {
+        max_pow2 <<= 1;
+    }
+    let mut permutation = Vec::with_capacity(n);
+    for idx in lehmer {
+        let mut target = idx as usize;
+        let mut pos = 0usize;
+        let mut step = max_pow2;
+        while step > 0 {
+            let next = pos + step;
+            if next <= n && bit[next] <= target {
+                target -= bit[next];
+                pos = next;
+            }
+            step >>= 1;
+        }
+        permutation.push(pos);
+        let mut u = pos + 1;
+        while u <= n {
+            bit[u] -= 1;
+            u += u.isolate_lowest_one();
+        }
     }
     Ok(permutation)
 }
@@ -1377,7 +1424,8 @@ impl EntropyEncoder {
         mode: JxlEntropyMode,
         lz77_enabled: bool,
     ) -> Self {
-        if lz77_enabled {
+        let effective_lz77 = lz77_enabled && configs.len() <= 255;
+        if effective_lz77 {
             let dist_cluster = configs.len() as u8;
             clusters.push(dist_cluster);
             configs.push(HybridUintConfig::DEFAULT_4_2_0);
@@ -1387,7 +1435,7 @@ impl EntropyEncoder {
             clusters,
             configs,
             mode,
-            lz77_enabled,
+            lz77_enabled: effective_lz77,
             raw_emissions: Vec::new(),
             recorded: Vec::new(),
             frequencies: vec![Vec::new(); num_clusters],
@@ -1461,20 +1509,77 @@ impl EntropyEncoder {
         });
     }
 
-    /// Materializes recorded tokens when `lz77_enabled` is active.
-    fn build_final_tokens(&self) -> (Vec<RecordedToken>, Vec<Vec<u64>>) {
+    /// Materializes recorded tokens independently per group slice when `lz77_enabled` is active.
+    ///
+    /// Returns `(recorded_tokens, frequencies, post_lz77_group_counts, lz77_min_symbol, emit_lz77)`.
+    #[allow(clippy::type_complexity)]
+    fn build_final_tokens_for_groups(
+        &self,
+        group_raw_counts: &[usize],
+    ) -> Result<(Vec<RecordedToken>, Vec<Vec<u64>>, Vec<usize>, u32, bool), JxlError> {
         if !self.lz77_enabled {
-            return (self.recorded.clone(), self.frequencies.clone());
+            let total: usize = group_raw_counts.iter().sum();
+            if total != self.recorded.len() {
+                return Err(JxlError::InvalidConfig(
+                    "group_token_counts sum does not match recorded tokens",
+                ));
+            }
+            return Ok((
+                self.recorded.clone(),
+                self.frequencies.clone(),
+                group_raw_counts.to_vec(),
+                224,
+                false,
+            ));
         }
-        let num_clusters = self.configs.len();
-        let lz_dist_cluster = (num_clusters - 1) as u8;
+
+        let total_raw: usize = group_raw_counts.iter().sum();
+        if total_raw != self.raw_emissions.len() {
+            return Err(JxlError::InvalidConfig(
+                "group_token_counts sum does not match raw emissions",
+            ));
+        }
+
+        // Determine maximum literal token so LZ77 length tokens never collide with literals.
+        let mut max_literal_tok = 0u32;
+        for em in &self.raw_emissions {
+            let (tok, _, _) = self.configs[em.cluster as usize].encode_uint(em.value);
+            if tok > max_literal_tok {
+                max_literal_tok = tok;
+            }
+        }
+
         let lz_len_conf = HybridUintConfig::DEFAULT_4_2_0;
-        let min_symbol = 224u32;
         let min_length = 3usize;
-        let max_length = 34usize; // add_len <= 31 -> len_tok <= 23 -> token <= 247 < 256
+        let max_length = 34usize; // add_len <= 31 -> len_tok <= 23
+        let max_len_tok = 23u32;
+
+        // If raising min_symbol above max_literal_tok would exceed the 15-bit prefix alphabet,
+        // fall back to literal-only encoding with LZ77 disabled in the header.
+        let can_use_lz77 = max_literal_tok + 1 + max_len_tok < (1u32 << MAX_PREFIX_BITS);
+        let min_symbol = if !can_use_lz77 || max_literal_tok < 224 {
+            224u32
+        } else if self.mode == JxlEntropyMode::Ans && max_literal_tok + 1 + max_len_tok < 256 {
+            max_literal_tok + 1
+        } else if max_literal_tok < 512 {
+            512u32
+        } else if max_literal_tok < 4096 {
+            4096u32
+        } else {
+            max_literal_tok + 1
+        };
+
+        let num_clusters = if can_use_lz77 {
+            self.configs.len()
+        } else {
+            self.configs.len() - 1
+        };
+        let lz_dist_cluster = (self.configs.len() - 1) as u8;
 
         let mut recorded = Vec::with_capacity(self.raw_emissions.len());
         let mut frequencies = vec![Vec::new(); num_clusters];
+        let mut post_group_counts = Vec::with_capacity(group_raw_counts.len());
+
         let push_tok = |rec: &mut Vec<RecordedToken>,
                         freqs: &mut [Vec<u64>],
                         cluster: u8,
@@ -1495,118 +1600,134 @@ impl EntropyEncoder {
             });
         };
 
-        // Hash table of 3-value sequences -> recent index in `raw_emissions`
-        let n = self.raw_emissions.len();
-        let mut hash_table = vec![usize::MAX; 4096];
+        if !can_use_lz77 {
+            let mut raw_offset = 0usize;
+            for &group_len in group_raw_counts {
+                for cur in &self.raw_emissions[raw_offset..raw_offset + group_len] {
+                    let conf = &self.configs[cur.cluster as usize];
+                    let (tok, eb, ev) = conf.encode_uint(cur.value);
+                    push_tok(
+                        &mut recorded,
+                        &mut frequencies,
+                        cur.cluster,
+                        tok as u16,
+                        eb,
+                        ev,
+                    );
+                }
+                raw_offset += group_len;
+                post_group_counts.push(group_len);
+            }
+            return Ok((recorded, frequencies, post_group_counts, min_symbol, false));
+        }
+
         let hash3 = |a: u32, b: u32, c: u32| -> usize {
             ((a.wrapping_mul(2654435761) ^ b.wrapping_mul(2246822519) ^ c.wrapping_mul(3266489917))
                 >> 20) as usize
                 & 4095
         };
 
-        let mut idx = 0usize;
-        while idx < n {
-            let cur = self.raw_emissions[idx];
-            let mut best_len = 0usize;
-            let mut best_raw_dist = 0u32;
+        // Run LZ77 independently per group slice so windows never cross group boundaries.
+        let mut raw_offset = 0usize;
+        for &group_len in group_raw_counts {
+            let group = &self.raw_emissions[raw_offset..raw_offset + group_len];
+            raw_offset += group_len;
+            let n = group.len();
+            let start_recorded = recorded.len();
+            let mut hash_table = vec![usize::MAX; 4096];
 
-            if idx > 0 && idx + min_length <= n {
-                let max_l = (n - idx).min(max_length);
-                // 1. Check immediate predecessor (RLE repeat, distance = 1)
-                let prev_pos = idx - 1;
-                let mut l = 0usize;
-                while l < max_l
-                    && self.raw_emissions[prev_pos + l].value == self.raw_emissions[idx + l].value
-                {
-                    l += 1;
-                }
-                if l >= min_length {
-                    best_len = l;
-                    best_raw_dist = encode_lz77_raw_dist(1, cur.dist_multiplier);
+            let mut idx = 0usize;
+            while idx < n {
+                let cur = group[idx];
+                let mut best_len = 0usize;
+                let mut best_raw_dist = 0u32;
+
+                if idx > 0 && idx + min_length <= n {
+                    let max_l = (n - idx).min(max_length);
+                    // 1. Check immediate predecessor (RLE repeat, distance = 1)
+                    let prev_pos = idx - 1;
+                    let mut l = 0usize;
+                    while l < max_l && group[prev_pos + l].value == group[idx + l].value {
+                        l += 1;
+                    }
+                    if l >= min_length {
+                        best_len = l;
+                        best_raw_dist = encode_lz77_raw_dist(1, cur.dist_multiplier);
+                    }
+
+                    // 2. Check hash-table candidate
+                    if best_len < max_l {
+                        let h = hash3(group[idx].value, group[idx + 1].value, group[idx + 2].value);
+                        let cand = hash_table[h];
+                        if cand < idx && idx - cand <= (1usize << 20) {
+                            let mut cl = 0usize;
+                            while cl < max_l && group[cand + cl].value == group[idx + cl].value {
+                                cl += 1;
+                            }
+                            if cl > best_len && cl >= min_length {
+                                best_len = cl;
+                                let dist = (idx - cand) as u32;
+                                best_raw_dist = encode_lz77_raw_dist(dist, cur.dist_multiplier);
+                            }
+                        }
+                    }
                 }
 
-                // 2. Check hash-table candidate
-                if best_len < max_l {
-                    let h = hash3(
-                        self.raw_emissions[idx].value,
-                        self.raw_emissions[idx + 1].value,
-                        self.raw_emissions[idx + 2].value,
+                if idx + 2 < n {
+                    let h = hash3(group[idx].value, group[idx + 1].value, group[idx + 2].value);
+                    hash_table[h] = idx;
+                }
+
+                if best_len >= min_length {
+                    let add_len = (best_len - min_length) as u32;
+                    let (len_tok, len_eb, len_ev) = lz_len_conf.encode_uint(add_len);
+                    push_tok(
+                        &mut recorded,
+                        &mut frequencies,
+                        cur.cluster,
+                        (min_symbol + len_tok) as u16,
+                        len_eb,
+                        len_ev,
                     );
-                    let cand = hash_table[h];
-                    if cand < idx && idx - cand <= (1usize << 20) {
-                        let mut cl = 0usize;
-                        while cl < max_l
-                            && self.raw_emissions[cand + cl].value
-                                == self.raw_emissions[idx + cl].value
-                        {
-                            cl += 1;
-                        }
-                        if cl > best_len && cl >= min_length {
-                            best_len = cl;
-                            let dist = (idx - cand) as u32;
-                            best_raw_dist = encode_lz77_raw_dist(dist, cur.dist_multiplier);
+                    let dist_conf = &self.configs[lz_dist_cluster as usize];
+                    let (dist_tok, dist_eb, dist_ev) = dist_conf.encode_uint(best_raw_dist);
+                    push_tok(
+                        &mut recorded,
+                        &mut frequencies,
+                        lz_dist_cluster,
+                        dist_tok as u16,
+                        dist_eb,
+                        dist_ev,
+                    );
+                    for step in 1..best_len {
+                        if idx + step + 2 < n {
+                            let h = hash3(
+                                group[idx + step].value,
+                                group[idx + step + 1].value,
+                                group[idx + step + 2].value,
+                            );
+                            hash_table[h] = idx + step;
                         }
                     }
+                    idx += best_len;
+                } else {
+                    let conf = &self.configs[cur.cluster as usize];
+                    let (tok, eb, ev) = conf.encode_uint(cur.value);
+                    push_tok(
+                        &mut recorded,
+                        &mut frequencies,
+                        cur.cluster,
+                        tok as u16,
+                        eb,
+                        ev,
+                    );
+                    idx += 1;
                 }
             }
-
-            if idx + 2 < n {
-                let h = hash3(
-                    self.raw_emissions[idx].value,
-                    self.raw_emissions[idx + 1].value,
-                    self.raw_emissions[idx + 2].value,
-                );
-                hash_table[h] = idx;
-            }
-
-            if best_len >= min_length {
-                let add_len = (best_len - min_length) as u32;
-                let (len_tok, len_eb, len_ev) = lz_len_conf.encode_uint(add_len);
-                push_tok(
-                    &mut recorded,
-                    &mut frequencies,
-                    cur.cluster,
-                    (min_symbol + len_tok) as u16,
-                    len_eb,
-                    len_ev,
-                );
-                let dist_conf = &self.configs[lz_dist_cluster as usize];
-                let (dist_tok, dist_eb, dist_ev) = dist_conf.encode_uint(best_raw_dist);
-                push_tok(
-                    &mut recorded,
-                    &mut frequencies,
-                    lz_dist_cluster,
-                    dist_tok as u16,
-                    dist_eb,
-                    dist_ev,
-                );
-                for step in 1..best_len {
-                    if idx + step + 2 < n {
-                        let h = hash3(
-                            self.raw_emissions[idx + step].value,
-                            self.raw_emissions[idx + step + 1].value,
-                            self.raw_emissions[idx + step + 2].value,
-                        );
-                        hash_table[h] = idx + step;
-                    }
-                }
-                idx += best_len;
-            } else {
-                let conf = &self.configs[cur.cluster as usize];
-                let (tok, eb, ev) = conf.encode_uint(cur.value);
-                push_tok(
-                    &mut recorded,
-                    &mut frequencies,
-                    cur.cluster,
-                    tok as u16,
-                    eb,
-                    ev,
-                );
-                idx += 1;
-            }
+            post_group_counts.push(recorded.len() - start_recorded);
         }
 
-        (recorded, frequencies)
+        Ok((recorded, frequencies, post_group_counts, min_symbol, true))
     }
 
     /// Writes the complete entropy-coded header and body to `writer`.
@@ -1620,9 +1741,15 @@ impl EntropyEncoder {
     /// Encodes the header (distributions) and symbol stream into two separate
     /// [`BitWriter`] buffers.
     pub fn encode_split(&self) -> Result<(BitWriter, BitWriter), JxlError> {
-        let (recorded, frequencies) = self.build_final_tokens();
+        let raw_len = if self.lz77_enabled {
+            self.raw_emissions.len()
+        } else {
+            self.recorded.len()
+        };
+        let (recorded, frequencies, post_counts, min_symbol, emit_lz77) =
+            self.build_final_tokens_for_groups(&[raw_len])?;
         let (header, mut bodies) =
-            self.encode_from_tokens(&recorded, &frequencies, &[recorded.len()])?;
+            self.encode_from_tokens(&recorded, &frequencies, &post_counts, min_symbol, emit_lz77)?;
         let body = bodies.pop().unwrap_or_default();
         Ok((header, body))
     }
@@ -1633,8 +1760,9 @@ impl EntropyEncoder {
         &self,
         group_token_counts: &[usize],
     ) -> Result<(BitWriter, Vec<BitWriter>), JxlError> {
-        let (recorded, frequencies) = self.build_final_tokens();
-        self.encode_from_tokens(&recorded, &frequencies, group_token_counts)
+        let (recorded, frequencies, post_counts, min_symbol, emit_lz77) =
+            self.build_final_tokens_for_groups(group_token_counts)?;
+        self.encode_from_tokens(&recorded, &frequencies, &post_counts, min_symbol, emit_lz77)
     }
 
     fn encode_from_tokens(
@@ -1642,13 +1770,28 @@ impl EntropyEncoder {
         recorded: &[RecordedToken],
         frequencies: &[Vec<u64>],
         group_token_counts: &[usize],
+        min_symbol: u32,
+        emit_lz77: bool,
     ) -> Result<(BitWriter, Vec<BitWriter>), JxlError> {
+        let (clusters_slice, configs_slice) = if self.lz77_enabled && !emit_lz77 {
+            (
+                &self.clusters[..self.clusters.len() - 1],
+                &self.configs[..self.configs.len() - 1],
+            )
+        } else {
+            (self.clusters.as_slice(), self.configs.as_slice())
+        };
+        if configs_slice.len() > 256 {
+            return Err(JxlError::InvalidConfig(
+                "number of entropy clusters exceeds 256",
+            ));
+        }
+
         let mut header = BitWriter::new();
-        if self.lz77_enabled {
+        if emit_lz77 {
             header.write_bool(true);
-            // min_symbol = 224 (selector 0 -> c(224))
             header.write_u32(
-                224,
+                min_symbol,
                 U32Specifier::c(224),
                 U32Specifier::c(512),
                 U32Specifier::c(4096),
@@ -1667,7 +1810,7 @@ impl EntropyEncoder {
             header.write_bool(false);
         }
 
-        write_clusters(&mut header, &self.clusters)?;
+        write_clusters(&mut header, clusters_slice)?;
 
         // Check if all tokens fit in 8-bit alphabet (<= 255) when Ans mode is requested.
         let max_sym = frequencies.iter().map(|f| f.len()).max().unwrap_or(1);
@@ -1677,11 +1820,11 @@ impl EntropyEncoder {
             JxlEntropyMode::Prefix
         };
 
-        let num_clusters = self.configs.len();
+        let num_clusters = configs_slice.len();
         match effective_mode {
             JxlEntropyMode::Prefix => {
                 header.write_bool(true); // use_prefix_code = true
-                for conf in &self.configs {
+                for conf in configs_slice {
                     conf.write(&mut header, 15);
                 }
                 let mut codebooks: Vec<Vec<(u32, u8)>> = Vec::with_capacity(num_clusters);
@@ -1726,7 +1869,7 @@ impl EntropyEncoder {
             JxlEntropyMode::Ans => {
                 header.write_bool(false); // use_prefix_code = false
                 header.write_bits(2, 3); // log_alphabet_size = 5 + 3 = 8 (table_size = 256)
-                for conf in &self.configs {
+                for conf in configs_slice {
                     conf.write(&mut header, 8);
                 }
                 let mut ans_tables = Vec::with_capacity(num_clusters);
@@ -1752,9 +1895,9 @@ fn encode_lz77_raw_dist(distance: u32, dist_multiplier: u32) -> u32 {
     if dist_multiplier == 0 {
         distance.saturating_sub(1)
     } else {
-        let target_d = distance as i32;
+        let target_d = i64::from(distance);
         for (idx, &[offset, mult]) in SPECIAL_DISTANCES.iter().enumerate() {
-            let d = (i32::from(offset) + (dist_multiplier as i32) * i32::from(mult)).max(1);
+            let d = (i64::from(offset) + i64::from(dist_multiplier) * i64::from(mult)).max(1);
             if d == target_d {
                 return idx as u32;
             }
@@ -2078,10 +2221,27 @@ fn encode_ans_slice(recorded: &[RecordedToken], tables: &[AnsEncodeTable]) -> Bi
 /// Uses the simple `nbits` encoding when `num_clusters <= 8`, and falls back to
 /// an uncompressed prefix-coded cluster stream when `num_clusters > 8`.
 pub fn write_clusters(writer: &mut BitWriter, clusters: &[u8]) -> Result<(), JxlError> {
-    if clusters.len() <= 1 {
+    if clusters.is_empty() {
+        return Err(JxlError::InvalidConfig("cluster map cannot be empty"));
+    }
+    let max_cluster = *clusters.iter().max().unwrap();
+    let num_clusters = usize::from(max_cluster) + 1;
+    let mut seen = [false; 256];
+    let mut unique_count = 0usize;
+    for &c in clusters {
+        if !seen[c as usize] {
+            seen[c as usize] = true;
+            unique_count += 1;
+        }
+    }
+    if unique_count != num_clusters {
+        return Err(JxlError::InvalidConfig(
+            "cluster map contains a hole (non-contiguous cluster IDs)",
+        ));
+    }
+    if clusters.len() == 1 {
         return Ok(());
     }
-    let max_cluster = *clusters.iter().max().unwrap_or(&0);
     if max_cluster < 8 {
         // Simple clustering: 1 bit `true` + 2-bit `nbits` + `nbits` per entry.
         writer.write_bool(true);

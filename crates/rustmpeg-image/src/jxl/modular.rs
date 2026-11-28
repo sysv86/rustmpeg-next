@@ -413,6 +413,9 @@ pub struct ModularGrid {
     pub data: Vec<i32>,
 }
 
+/// Maximum number of samples allowed in a single decoded `ModularGrid` (256 Mi samples = 1 GiB).
+const MAX_MODULAR_GRID_PIXELS: usize = 1 << 28;
+
 impl ModularGrid {
     /// Allocates a zero-filled `ModularGrid` of `width x height`.
     #[must_use]
@@ -422,6 +425,33 @@ impl ModularGrid {
             height,
             data: vec![0i32; width * height],
         }
+    }
+
+    /// Allocates a zero-filled `ModularGrid` of `width x height` with overflow, budget,
+    /// and fallible reservation checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JxlError::LimitExceeded`] if `width * height` overflows, exceeds
+    /// [`MAX_MODULAR_GRID_PIXELS`], or fails to allocate.
+    pub fn try_new(width: usize, height: usize) -> Result<Self, JxlError> {
+        let len = width
+            .checked_mul(height)
+            .ok_or(JxlError::LimitExceeded("ModularGrid dimensions overflow"))?;
+        if len > MAX_MODULAR_GRID_PIXELS {
+            return Err(JxlError::LimitExceeded(
+                "ModularGrid pixel count exceeds allocation budget",
+            ));
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| JxlError::LimitExceeded("ModularGrid allocation failed"))?;
+        data.resize(len, 0i32);
+        Ok(Self {
+            width,
+            height,
+            data,
+        })
     }
 
     /// Reads sample at `(x, y)`.
@@ -603,7 +633,7 @@ impl<'a> PredictorState<'a> {
                 let y = self.y as usize;
                 let c = prev_ch.get(x, y);
                 match kind {
-                    0 => c.abs(),
+                    0 => c.unsigned_abs() as i32,
                     1 => c,
                     2 | 3 => {
                         let g = match (x, y) {
@@ -685,7 +715,7 @@ pub struct MaTreeLeaf {
 }
 
 /// Node in a Meta-Adaptive (MA) decision tree (ISO/IEC 18181-1 Annex G.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum MaTreeNode {
     /// Decision node branching on `property > value` (`left`) vs `property <= value` (`right`).
     Decision {
@@ -702,78 +732,179 @@ pub enum MaTreeNode {
     Leaf(MaTreeLeaf),
 }
 
+impl Clone for MaTreeNode {
+    fn clone(&self) -> Self {
+        enum Frame<'a> {
+            Visit(&'a MaTreeNode),
+            Build { property: u32, value: i32 },
+        }
+
+        let mut stack = vec![Frame::Visit(self)];
+        let mut results: Vec<MaTreeNode> = Vec::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Visit(node) => match node {
+                    Self::Decision {
+                        property,
+                        value,
+                        left,
+                        right,
+                    } => {
+                        stack.push(Frame::Build {
+                            property: *property,
+                            value: *value,
+                        });
+                        stack.push(Frame::Visit(right));
+                        stack.push(Frame::Visit(left));
+                    }
+                    Self::Leaf(leaf) => results.push(Self::Leaf(leaf.clone())),
+                },
+                Frame::Build { property, value } => {
+                    let right = Box::new(results.pop().unwrap());
+                    let left = Box::new(results.pop().unwrap());
+                    results.push(Self::Decision {
+                        property,
+                        value,
+                        left,
+                        right,
+                    });
+                }
+            }
+        }
+        results.pop().unwrap()
+    }
+}
+
+impl Drop for MaTreeNode {
+    fn drop(&mut self) {
+        let dummy = || {
+            Self::Leaf(MaTreeLeaf {
+                cluster: 0,
+                predictor: Predictor::Zero,
+                offset: 0,
+                multiplier: 1,
+            })
+        };
+        let mut stack = Vec::new();
+        if let Self::Decision { left, right, .. } = self {
+            if matches!(left.as_ref(), Self::Decision { .. }) {
+                stack.push(std::mem::replace(left.as_mut(), dummy()));
+            }
+            if matches!(right.as_ref(), Self::Decision { .. }) {
+                stack.push(std::mem::replace(right.as_mut(), dummy()));
+            }
+        }
+        while let Some(mut node) = stack.pop() {
+            if let Self::Decision { left, right, .. } = &mut node {
+                if matches!(left.as_ref(), Self::Decision { .. }) {
+                    stack.push(std::mem::replace(left.as_mut(), dummy()));
+                }
+                if matches!(right.as_ref(), Self::Decision { .. }) {
+                    stack.push(std::mem::replace(right.as_mut(), dummy()));
+                }
+            }
+        }
+    }
+}
+
 impl MaTreeNode {
     /// Returns whether any node in the subtree uses `Predictor::SelfCorrecting` or property 15.
     #[must_use]
     pub fn needs_self_correcting(&self) -> bool {
-        match self {
-            Self::Decision {
-                property,
-                left,
-                right,
-                ..
-            } => *property == 15 || left.needs_self_correcting() || right.needs_self_correcting(),
-            Self::Leaf(leaf) => leaf.predictor == Predictor::SelfCorrecting,
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Decision {
+                    property,
+                    left,
+                    right,
+                    ..
+                } => {
+                    if *property == 15 {
+                        return true;
+                    }
+                    stack.push(right);
+                    stack.push(left);
+                }
+                Self::Leaf(leaf) => {
+                    if leaf.predictor == Predictor::SelfCorrecting {
+                        return true;
+                    }
+                }
+            }
         }
+        false
     }
 
     /// Prunes branches that depend only on constant channel/stream properties `(0, 1)` or
     /// out-of-range previous channels.
     #[must_use]
     pub fn prune(&self, channel: u32, stream_idx: u32, prev_channels: u32) -> MaTreeNode {
-        match self {
-            Self::Decision {
-                property: prop @ (0 | 1),
-                value,
-                left,
-                right,
-            } => {
-                let target = if *prop == 0 {
-                    channel as i32
-                } else {
-                    stream_idx as i32
-                };
-                if target > *value {
-                    left.prune(channel, stream_idx, prev_channels)
-                } else {
-                    right.prune(channel, stream_idx, prev_channels)
-                }
-            }
-            Self::Decision {
-                property,
-                value,
-                left,
-                right,
-            } if *property >= 16 => {
-                let prev_idx = (*property - 16) / 4;
-                if prev_idx >= prev_channels {
-                    if 0 > *value {
-                        left.prune(channel, stream_idx, prev_channels)
-                    } else {
-                        right.prune(channel, stream_idx, prev_channels)
-                    }
-                } else {
-                    Self::Decision {
-                        property: *property,
-                        value: *value,
-                        left: Box::new(left.prune(channel, stream_idx, prev_channels)),
-                        right: Box::new(right.prune(channel, stream_idx, prev_channels)),
-                    }
-                }
-            }
-            Self::Decision {
-                property,
-                value,
-                left,
-                right,
-            } => Self::Decision {
-                property: *property,
-                value: *value,
-                left: Box::new(left.prune(channel, stream_idx, prev_channels)),
-                right: Box::new(right.prune(channel, stream_idx, prev_channels)),
-            },
-            Self::Leaf(leaf) => Self::Leaf(leaf.clone()),
+        enum Frame<'a> {
+            Visit(&'a MaTreeNode),
+            Build { property: u32, value: i32 },
         }
+
+        let mut stack = vec![Frame::Visit(self)];
+        let mut results: Vec<MaTreeNode> = Vec::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Visit(mut cur) => loop {
+                    match cur {
+                        Self::Decision {
+                            property: prop @ (0 | 1),
+                            value,
+                            left,
+                            right,
+                        } => {
+                            let target = if *prop == 0 {
+                                channel as i32
+                            } else {
+                                stream_idx as i32
+                            };
+                            cur = if target > *value { left } else { right };
+                        }
+                        Self::Decision {
+                            property,
+                            value,
+                            left,
+                            right,
+                        } if *property >= 16 && (*property - 16) / 4 >= prev_channels => {
+                            cur = if 0 > *value { left } else { right };
+                        }
+                        Self::Decision {
+                            property,
+                            value,
+                            left,
+                            right,
+                        } => {
+                            stack.push(Frame::Build {
+                                property: *property,
+                                value: *value,
+                            });
+                            stack.push(Frame::Visit(right));
+                            stack.push(Frame::Visit(left));
+                            break;
+                        }
+                        Self::Leaf(leaf) => {
+                            results.push(Self::Leaf(leaf.clone()));
+                            break;
+                        }
+                    }
+                },
+                Frame::Build { property, value } => {
+                    let right = Box::new(results.pop().unwrap());
+                    let left = Box::new(results.pop().unwrap());
+                    results.push(Self::Decision {
+                        property,
+                        value,
+                        left,
+                        right,
+                    });
+                }
+            }
+        }
+        results.pop().unwrap()
     }
 
     /// Traverses the decision tree to find the active [`MaTreeLeaf`] for the current pixel.
@@ -849,6 +980,9 @@ impl MaConfig {
             }
             nodes_left -= 1;
             let property = tree_decoder.read_varint(br, 1)?;
+            if property > 256 {
+                return Err(JxlError::InvalidBitstream("MA tree property > 256"));
+            }
             if let Some(prop) = property.checked_sub(1) {
                 let value = unpack_signed(tree_decoder.read_varint(br, 0)?);
                 nodes.push(FoldingTree::Decision(prop, value));
@@ -947,14 +1081,25 @@ impl MaConfig {
         has_palette_lead: bool,
         multiplier: u32,
     ) -> Result<MaTreeNode, JxlError> {
-        let mul = multiplier.max(1);
-        let mul_log = mul.trailing_zeros();
-        let mul_bits = (mul >> mul_log) - 1;
         let (p_left, t_left, p_right, t_right) = if has_palette_lead {
             (Predictor::Zero, 4i32, Predictor::West, 32i32)
         } else {
             (predictor, 16i32, predictor, 32i32)
         };
+        Self::write_adaptive_tree_params(bw, p_left, t_left, p_right, t_right, multiplier)
+    }
+
+    fn write_adaptive_tree_params(
+        bw: &mut BitWriter,
+        p_left: Predictor,
+        t_left: i32,
+        p_right: Predictor,
+        t_right: i32,
+        multiplier: u32,
+    ) -> Result<MaTreeNode, JxlError> {
+        let mul = multiplier.clamp(1, (1u32 << 31) - 1);
+        let mul_log = mul.trailing_zeros();
+        let mul_bits = (mul >> mul_log) - 1;
 
         let mut tree_enc = EntropyEncoder::single_cluster(6, HybridUintConfig::DEFAULT_4_2_0);
         // Node 0: Decision(prop = 0 [channel], val = 0) -> property + 1 = 1
@@ -1114,15 +1259,27 @@ impl ChannelShift {
                 (w, h)
             }
             Self::Shifts(s) => {
-                let add = (1u32 << s) - 1;
-                ((width + add) >> s, (height + add) >> s)
+                if s >= 32 {
+                    (u32::from(width > 0), u32::from(height > 0))
+                } else {
+                    let denom = 1u32 << s;
+                    (width.div_ceil(denom), height.div_ceil(denom))
+                }
             }
             Self::Raw(h, v) => {
                 let hs = h.max(0) as u32;
                 let vs = v.max(0) as u32;
-                let add_h = (1u32 << hs) - 1;
-                let add_v = (1u32 << vs) - 1;
-                ((width + add_h) >> hs, (height + add_v) >> vs)
+                let w = if hs >= 32 {
+                    u32::from(width > 0)
+                } else {
+                    width.div_ceil(1u32 << hs)
+                };
+                let h_out = if vs >= 32 {
+                    u32::from(height > 0)
+                } else {
+                    height.div_ceil(1u32 << vs)
+                };
+                (w, h_out)
             }
         }
     }
@@ -1256,12 +1413,20 @@ impl Rct {
         if end > channels.info.len() {
             return Err(JxlError::InvalidBitstream("RCT begin_c + 3 out of range"));
         }
+        let nb_meta = channels.nb_meta_channels as usize;
+        if begin < nb_meta && end > nb_meta {
+            return Err(JxlError::InvalidBitstream(
+                "RCT crosses meta-channel boundary",
+            ));
+        }
         let w = channels.info[begin].width;
         let h = channels.info[begin].height;
+        let hs = channels.info[begin].hshift;
+        let vs = channels.info[begin].vshift;
         for ch in &channels.info[begin + 1..end] {
-            if ch.width != w || ch.height != h {
+            if ch.width != w || ch.height != h || ch.hshift != hs || ch.vshift != vs {
                 return Err(JxlError::InvalidBitstream(
-                    "RCT channels have mismatched dimensions",
+                    "RCT channels have mismatched dimensions or shifts",
                 ));
             }
         }
@@ -1490,9 +1655,7 @@ impl Palette {
     /// if the number of unique colour tuples is `<= 256` and `< (width * height) / 2`.
     pub fn try_forward(grids: &mut Vec<ModularGrid>) -> Option<Self> {
         let num_c = match grids.len() {
-            1 => 1usize,
-            3 => 3usize,
-            4 => 4usize,
+            1..=4 => grids.len(),
             _ => return None,
         };
         let w = grids[0].width;
@@ -1574,12 +1737,20 @@ impl Palette {
             channels.nb_meta_channels += 1;
         }
 
+        let palette_width =
+            self.nb_colours
+                .checked_add(self.nb_deltas)
+                .ok_or(JxlError::InvalidBitstream(
+                    "Palette nb_colours + nb_deltas overflow",
+                ))?;
         let w = channels.info[begin as usize].width;
         let h = channels.info[begin as usize].height;
+        let hs = channels.info[begin as usize].hshift;
+        let vs = channels.info[begin as usize].vshift;
         for ch in &channels.info[(begin as usize + 1)..(end as usize)] {
-            if ch.width != w || ch.height != h {
+            if ch.width != w || ch.height != h || ch.hshift != hs || ch.vshift != vs {
                 return Err(JxlError::InvalidBitstream(
-                    "Palette channels have mismatched dimensions",
+                    "Palette channels have mismatched dimensions or shifts",
                 ));
             }
         }
@@ -1587,7 +1758,7 @@ impl Palette {
         channels.info.drain((begin as usize + 1)..(end as usize));
         channels.info.insert(
             0,
-            ModularChannelInfo::new_unshiftable(self.nb_colours, self.num_c),
+            ModularChannelInfo::new_unshiftable(palette_width, self.num_c),
         );
         Ok(())
     }
@@ -1600,8 +1771,9 @@ impl Palette {
         let index_grid = &grids[begin];
         let width = index_grid.width;
         let height = index_grid.height;
-        let nb_colors = self.nb_colours as i32;
+        let palette_size = palette_grid.width as i32;
         let nb_deltas = self.nb_deltas as i32;
+        let bd = bit_depth.min(24);
 
         let mut targets = vec![ModularGrid::new(width, height); num_c];
         let mut need_delta = Vec::new();
@@ -1612,23 +1784,30 @@ impl Palette {
                 if index < nb_deltas {
                     need_delta.push((x, y));
                 }
-                if (0..nb_colors).contains(&index) {
+                if (0..palette_size).contains(&index) {
                     for (c, target) in targets.iter_mut().enumerate() {
                         target.set(x, y, palette_grid.get(index as usize, c));
                     }
-                } else if index >= nb_colors {
-                    let idx = index - nb_colors;
+                } else if index >= palette_size {
+                    let idx = index - palette_size;
                     if idx < 64 {
                         for (c, target) in targets.iter_mut().enumerate() {
-                            let val = ((idx >> (2 * c)) % 4) * ((1i32 << bit_depth.min(24)) - 1)
-                                / 4
-                                + (1i32 << bit_depth.min(24).saturating_sub(3));
+                            if c >= 3 {
+                                target.set(x, y, 0);
+                                continue;
+                            }
+                            let val = ((idx >> (2 * c)) % 4) * ((1i32 << bd) - 1) / 4
+                                + (1i32 << bd.saturating_sub(3));
                             target.set(x, y, val);
                         }
                     } else {
                         let mut rem = idx - 64;
-                        for target in &mut targets {
-                            let val = (rem % 5) * ((1i32 << bit_depth.min(24)) - 1) / 4;
+                        for (c, target) in targets.iter_mut().enumerate() {
+                            if c >= 3 {
+                                target.set(x, y, 0);
+                                continue;
+                            }
+                            let val = (rem % 5) * ((1i32 << bd) - 1) / 4;
                             target.set(x, y, val);
                             rem /= 5;
                         }
@@ -1821,6 +2000,16 @@ impl Squeeze {
                     "Squeeze channel range out of bounds",
                 ));
             }
+            let new_total = channels
+                .info
+                .len()
+                .checked_add(sp.num_c as usize)
+                .ok_or(JxlError::LimitExceeded("Squeeze channel count overflow"))?;
+            if new_total > (1 << 16) {
+                return Err(JxlError::LimitExceeded(
+                    "Squeeze total channel count > 65536",
+                ));
+            }
             if begin < channels.nb_meta_channels {
                 if !sp.in_place || end > channels.nb_meta_channels {
                     return Err(JxlError::InvalidBitstream(
@@ -1945,36 +2134,35 @@ impl Squeeze {
 }
 
 #[inline]
-fn tendency_i32(a: i32, b: i32, c: i32) -> i32 {
-    let a = Wrapping(a);
-    let b = Wrapping(b);
-    let c = Wrapping(c);
-
-    let n1 = Wrapping(1);
-    let n2 = Wrapping(2);
-    let n3 = Wrapping(3);
-    let n4 = Wrapping(4);
-    let n6 = Wrapping(6);
-    let n12 = Wrapping(12);
-
+fn tendency_i64(a: i64, b: i64, c: i64) -> i64 {
     if a >= b && b >= c {
-        let mut x = (n4 * a - n3 * c - b + n6) / n12;
-        if x - (x & n1) > n2 * (a - b) {
-            x = n2 * (a - b) + n1;
+        let mut x = (4i64
+            .wrapping_mul(a)
+            .wrapping_sub(3i64.wrapping_mul(c))
+            .wrapping_sub(b)
+            .wrapping_add(6))
+            / 12;
+        if x - (x & 1) > 2 * (a - b) {
+            x = 2 * (a - b) + 1;
         }
-        if x + (x & n1) > n2 * (b - c) {
-            x = n2 * (b - c);
+        if x + (x & 1) > 2 * (b - c) {
+            x = 2 * (b - c);
         }
-        x.0
+        x
     } else if a <= b && b <= c {
-        let mut x = (n4 * a - n3 * c - b - n6) / n12;
-        if x + (x & n1) < n2 * (a - b) {
-            x = n2 * (a - b) - n1;
+        let mut x = (4i64
+            .wrapping_mul(a)
+            .wrapping_sub(3i64.wrapping_mul(c))
+            .wrapping_sub(b)
+            .wrapping_sub(6))
+            / 12;
+        if x + (x & 1) < 2 * (a - b) {
+            x = 2 * (a - b) - 1;
         }
-        if x - (x & n1) < n2 * (b - c) {
-            x = n2 * (b - c);
+        if x - (x & 1) < 2 * (b - c) {
+            x = 2 * (b - c);
         }
-        x.0
+        x
     } else {
         0
     }
@@ -1995,18 +2183,18 @@ fn inverse_squeeze_h(avg_grid: &ModularGrid, res_grid: &ModularGrid) -> ModularG
         let res_row = res_grid.row(y);
         let out_row = out.row_mut(y);
 
-        let mut avg = avg_row[0];
+        let mut avg = i64::from(avg_row[0]);
         let mut left = avg;
         for x in 0..res_w {
-            let residu = res_row[x];
-            let next_avg = avg_row.get(x + 1).copied().unwrap_or(avg);
-            let diff = residu.wrapping_add(tendency_i32(left, avg, next_avg));
+            let residu = i64::from(res_row[x]);
+            let next_avg = avg_row.get(x + 1).map(|&v| i64::from(v)).unwrap_or(avg);
+            let diff = residu.wrapping_add(tendency_i64(left, avg, next_avg));
             let first = avg.wrapping_add(diff / 2);
             let second = first.wrapping_sub(diff);
-            out_row[2 * x] = first;
-            out_row[2 * x + 1] = second;
+            out_row[2 * x] = first as i32;
+            out_row[2 * x + 1] = second as i32;
             avg = next_avg;
-            left = second;
+            left = i64::from(second as i32);
         }
         if width % 2 == 1 {
             out_row[width - 1] = avg_row[avg_w - 1];
@@ -2026,22 +2214,22 @@ fn inverse_squeeze_v(avg_grid: &ModularGrid, res_grid: &ModularGrid) -> ModularG
     }
 
     for x in 0..width {
-        let mut avg = avg_grid.get(x, 0);
+        let mut avg = i64::from(avg_grid.get(x, 0));
         let mut top = avg;
         for y in 0..res_h {
-            let residu = res_grid.get(x, y);
+            let residu = i64::from(res_grid.get(x, y));
             let next_avg = if y + 1 < avg_h {
-                avg_grid.get(x, y + 1)
+                i64::from(avg_grid.get(x, y + 1))
             } else {
                 avg
             };
-            let diff = residu.wrapping_add(tendency_i32(top, avg, next_avg));
+            let diff = residu.wrapping_add(tendency_i64(top, avg, next_avg));
             let first = avg.wrapping_add(diff / 2);
             let second = first.wrapping_sub(diff);
-            out.set(x, 2 * y, first);
-            out.set(x, 2 * y + 1, second);
+            out.set(x, 2 * y, first as i32);
+            out.set(x, 2 * y + 1, second as i32);
             avg = next_avg;
-            top = second;
+            top = i64::from(second as i32);
         }
         if height % 2 == 1 {
             out.set(x, height - 1, avg_grid.get(x, avg_h - 1));
@@ -2067,24 +2255,24 @@ fn forward_squeeze_h(src: &ModularGrid) -> (ModularGrid, ModularGrid) {
         let res_row = res_grid.row_mut(y);
 
         for x in 0..res_w {
-            let first = src_row[2 * x];
-            let second = src_row[2 * x + 1];
-            let diff = first.wrapping_sub(second);
-            avg_row[x] = first.wrapping_sub(diff / 2);
+            let first = i64::from(src_row[2 * x]);
+            let second = i64::from(src_row[2 * x + 1]);
+            let diff = first - second;
+            avg_row[x] = (first - diff / 2) as i32;
         }
         if width % 2 == 1 {
             avg_row[avg_w - 1] = src_row[width - 1];
         }
 
-        let mut avg = avg_row[0];
+        let mut avg = i64::from(avg_row[0]);
         let mut left = avg;
         for x in 0..res_w {
-            let first = src_row[2 * x];
-            let second = src_row[2 * x + 1];
-            let diff = first.wrapping_sub(second);
-            let next_avg = avg_row.get(x + 1).copied().unwrap_or(avg);
-            let tend = tendency_i32(left, avg, next_avg);
-            res_row[x] = diff.wrapping_sub(tend);
+            let first = i64::from(src_row[2 * x]);
+            let second = i64::from(src_row[2 * x + 1]);
+            let diff = first - second;
+            let next_avg = avg_row.get(x + 1).map(|&v| i64::from(v)).unwrap_or(avg);
+            let tend = tendency_i64(left, avg, next_avg);
+            res_row[x] = diff.wrapping_sub(tend) as i32;
             avg = next_avg;
             left = second;
         }
@@ -2105,28 +2293,28 @@ fn forward_squeeze_v(src: &ModularGrid) -> (ModularGrid, ModularGrid) {
 
     for x in 0..width {
         for y in 0..res_h {
-            let first = src.get(x, 2 * y);
-            let second = src.get(x, 2 * y + 1);
-            let diff = first.wrapping_sub(second);
-            avg_grid.set(x, y, first.wrapping_sub(diff / 2));
+            let first = i64::from(src.get(x, 2 * y));
+            let second = i64::from(src.get(x, 2 * y + 1));
+            let diff = first - second;
+            avg_grid.set(x, y, (first - diff / 2) as i32);
         }
         if height % 2 == 1 {
             avg_grid.set(x, avg_h - 1, src.get(x, height - 1));
         }
 
-        let mut avg = avg_grid.get(x, 0);
+        let mut avg = i64::from(avg_grid.get(x, 0));
         let mut top = avg;
         for y in 0..res_h {
-            let first = src.get(x, 2 * y);
-            let second = src.get(x, 2 * y + 1);
-            let diff = first.wrapping_sub(second);
+            let first = i64::from(src.get(x, 2 * y));
+            let second = i64::from(src.get(x, 2 * y + 1));
+            let diff = first - second;
             let next_avg = if y + 1 < avg_h {
-                avg_grid.get(x, y + 1)
+                i64::from(avg_grid.get(x, y + 1))
             } else {
                 avg
             };
-            let tend = tendency_i32(top, avg, next_avg);
-            res_grid.set(x, y, diff.wrapping_sub(tend));
+            let tend = tendency_i64(top, avg, next_avg);
+            res_grid.set(x, y, diff.wrapping_sub(tend) as i32);
             avg = next_avg;
             top = second;
         }
@@ -2268,7 +2456,7 @@ pub fn decode_modular_channels(
     for (i, info) in channel_info.iter().enumerate() {
         let width = info.width as usize;
         let height = info.height as usize;
-        let mut grid = ModularGrid::new(width, height);
+        let mut grid = ModularGrid::try_new(width, height)?;
         if width == 0 || height == 0 {
             grids.push(grid);
             continue;
@@ -2402,6 +2590,14 @@ fn decode_single_leaf_channel(
     Ok(())
 }
 
+/// Validates a Modular sample `bit_depth` (`1..=32`, with `32` permitted only for floating-point).
+pub fn validate_modular_bit_depth(bit_depth: u32, floating_point: bool) -> Result<(), JxlError> {
+    if bit_depth == 0 || bit_depth > 32 || (bit_depth == 32 && !floating_point) {
+        return Err(JxlError::InvalidBitstream("invalid Modular bit_depth"));
+    }
+    Ok(())
+}
+
 /// Decodes a standalone Modular sub-image (used for `LfCoeff`, `HfMetadata`, `LfGroup` modular,
 /// and `PassGroup` modular) and applies all inverse transforms.
 pub fn decode_modular_subimage(
@@ -2411,6 +2607,9 @@ pub fn decode_modular_subimage(
     global_ma_config: Option<&MaConfig>,
     stream_index: u32,
 ) -> Result<Vec<ModularGrid>, JxlError> {
+    if bit_depth == 0 || bit_depth > 32 {
+        return Err(JxlError::InvalidBitstream("invalid Modular bit_depth"));
+    }
     if initial_channels.is_empty() {
         return Ok(Vec::new());
     }
@@ -2425,28 +2624,41 @@ pub fn decode_modular_subimage(
         ));
     }
 
-    let local_ma;
-    let ma_ctx = if header.use_global_tree {
-        global_ma_config.ok_or(JxlError::InvalidBitstream(
-            "GlobalMaTree requested but not present",
-        ))?
+    // Per libjxl modular/encoding/encoding.cc:589-605, return early before parsing local
+    // MaConfig or entropy data when all transformed channels are empty.
+    let has_nonempty = tr_channels
+        .info
+        .iter()
+        .any(|ch| ch.width > 0 && ch.height > 0);
+    let mut grids = if !has_nonempty {
+        let mut empty_grids = Vec::with_capacity(tr_channels.info.len());
+        for ch in &tr_channels.info {
+            empty_grids.push(ModularGrid::try_new(ch.width as usize, ch.height as usize)?);
+        }
+        empty_grids
     } else {
-        let local_samples = tr_channels
-            .info
-            .iter()
-            .fold(0u64, |acc, ch| acc + ch.width as u64 * ch.height as u64);
-        let node_limit = (1024 + local_samples).min(1 << 20) as usize;
-        local_ma = MaConfig::parse(br, node_limit)?;
-        &local_ma
-    };
+        let local_ma;
+        let ma_ctx = if header.use_global_tree {
+            global_ma_config.ok_or(JxlError::InvalidBitstream(
+                "GlobalMaTree requested but not present",
+            ))?
+        } else {
+            let local_samples = tr_channels.info.iter().fold(0u64, |acc, ch| {
+                acc.saturating_add(ch.width as u64 * ch.height as u64)
+            });
+            let node_limit = 1024u64.saturating_add(local_samples).min(1 << 20) as usize;
+            local_ma = MaConfig::parse(br, node_limit)?;
+            &local_ma
+        };
 
-    let mut grids = decode_modular_channels(
-        br,
-        &tr_channels.info,
-        ma_ctx,
-        &header.wp_params,
-        stream_index,
-    )?;
+        decode_modular_channels(
+            br,
+            &tr_channels.info,
+            ma_ctx,
+            &header.wp_params,
+            stream_index,
+        )?
+    };
 
     for tr in header.transform.iter().rev() {
         tr.inverse(&mut grids, bit_depth);
@@ -2596,14 +2808,23 @@ pub fn encode_modular_subimage_v2(
     grids: &[ModularGrid],
     opts: &ModularEncodeOptions,
 ) -> Result<(), JxlError> {
+    if opts.residual_multiplier > (1u32 << 31) - 1 {
+        return Err(JxlError::InvalidConfig(
+            "Modular residual_multiplier exceeds (1 << 31) - 1",
+        ));
+    }
     if grids.is_empty() {
         return Ok(());
     }
+    let mul = opts.residual_multiplier.max(1);
     let mut work_grids = grids.to_vec();
     let mut transform = Vec::new();
     let mut has_palette_lead = false;
+    let mut has_squeeze = false;
 
+    // Disable Palette when lossy quantization (mul > 1) is active so palette indices are never quantized.
     if opts.enable_palette
+        && mul == 1
         && let Some(pal) = Palette::try_forward(&mut work_grids)
     {
         transform.push(TransformInfo::Palette(pal));
@@ -2649,6 +2870,7 @@ pub fn encode_modular_subimage_v2(
         };
         sq.forward(&mut work_grids);
         transform.push(TransformInfo::Squeeze(sq));
+        has_squeeze = true;
     }
 
     let wp_params = WpHeader::default();
@@ -2660,10 +2882,15 @@ pub fn encode_modular_subimage_v2(
     header.write(bw)?;
 
     let dist_multiplier = work_grids.iter().map(|g| g.width as u32).max().unwrap_or(0);
-    let mul = opts.residual_multiplier.max(1);
 
     if opts.adaptive_tree || has_palette_lead || mul > 1 {
-        let tree = MaConfig::write_adaptive_tree(bw, opts.predictor, has_palette_lead, mul)?;
+        let tree = if has_palette_lead {
+            MaConfig::write_adaptive_tree(bw, opts.predictor, true, mul)?
+        } else if has_squeeze {
+            MaConfig::write_adaptive_tree_params(bw, Predictor::Zero, 16, opts.predictor, 32, mul)?
+        } else {
+            MaConfig::write_adaptive_tree(bw, opts.predictor, false, mul)?
+        };
         let mut enc = EntropyEncoder::with_options(
             vec![0, 1, 2, 3],
             vec![HybridUintConfig::DEFAULT_4_2_0; 4],
@@ -2685,16 +2912,17 @@ pub fn encode_modular_subimage_v2(
                     let leaf = tree.eval(&pred_state, ch_idx as u32, 0, sc.as_ref());
                     let pred = leaf.predictor.predict(&pred_state, sc.as_ref());
                     let orig = grid.get(x, y);
-                    let raw_diff = orig.wrapping_sub(pred);
                     let q_diff = if mul > 1 {
-                        let m = mul as i32;
-                        if raw_diff >= 0 {
+                        let raw_diff = i64::from(orig) - i64::from(pred);
+                        let m = i64::from(mul);
+                        let q = if raw_diff >= 0 {
                             (raw_diff + m / 2) / m
                         } else {
                             (raw_diff - m / 2) / m
-                        }
+                        };
+                        q.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
                     } else {
-                        raw_diff
+                        orig.wrapping_sub(pred)
                     };
                     let recon = pred.wrapping_add(q_diff.wrapping_mul(mul as i32));
                     grid.set(x, y, recon);
@@ -2794,8 +3022,20 @@ impl GlobalModularState {
         frame_height: u32,
         pass_shifts: &BTreeMap<u32, (i32, i32)>,
     ) -> Result<Self, JxlError> {
+        if bit_depth == 0 || bit_depth > 32 {
+            return Err(JxlError::InvalidBitstream("invalid Modular bit_depth"));
+        }
+        if group_dim == 0 {
+            return Err(JxlError::InvalidBitstream("group_dim cannot be 0"));
+        }
         let num_channels = initial_channels.len() as u64;
-        let max_global_nodes = (1024 + frame_width as u64 * frame_height as u64 * num_channels / 16)
+        let max_global_nodes = 1024u64
+            .saturating_add(
+                (frame_width as u64)
+                    .saturating_mul(frame_height as u64)
+                    .saturating_mul(num_channels)
+                    / 16,
+            )
             .min(1 << 22) as usize;
         let global_ma_config = if br.read_bool()? {
             Some(MaConfig::parse(br, max_global_nodes)?)
@@ -2829,19 +3069,6 @@ impl GlobalModularState {
             ));
         }
 
-        let ma_ctx = if header.use_global_tree {
-            global_ma_config.clone().ok_or(JxlError::InvalidBitstream(
-                "GlobalModular requested global tree when none was present",
-            ))?
-        } else {
-            let local_samples = tr_channels
-                .info
-                .iter()
-                .fold(0u64, |acc, ch| acc + ch.width as u64 * ch.height as u64);
-            let node_limit = (1024 + local_samples).min(1 << 20) as usize;
-            MaConfig::parse(br, node_limit)?
-        };
-
         let nb_meta = tr_channels.nb_meta_channels as usize;
         let gmodular_count = tr_channels
             .info
@@ -2852,35 +3079,83 @@ impl GlobalModularState {
             })
             .count();
 
-        let gmodular_grids = decode_modular_channels(
-            br,
-            &tr_channels.info[..gmodular_count],
-            &ma_ctx,
-            &header.wp_params,
-            0,
-        )?;
+        // Per libjxl modular/encoding/encoding.cc:589-605, skip local MaConfig and channel
+        // decoding when no channel in `..gmodular_count` has non-zero dimensions.
+        let has_nonempty_gmodular = tr_channels.info[..gmodular_count]
+            .iter()
+            .any(|ch| ch.width > 0 && ch.height > 0);
+
+        let (ma_ctx, gmodular_grids) = if !has_nonempty_gmodular {
+            let mut empty_grids = Vec::with_capacity(gmodular_count);
+            for info in &tr_channels.info[..gmodular_count] {
+                empty_grids.push(ModularGrid::try_new(
+                    info.width as usize,
+                    info.height as usize,
+                )?);
+            }
+            (None, empty_grids)
+        } else {
+            let ma_ctx = if header.use_global_tree {
+                global_ma_config.clone().ok_or(JxlError::InvalidBitstream(
+                    "GlobalModular requested global tree when none was present",
+                ))?
+            } else {
+                let local_samples = tr_channels.info[..gmodular_count]
+                    .iter()
+                    .fold(0u64, |acc, ch| {
+                        acc.saturating_add(ch.width as u64 * ch.height as u64)
+                    });
+                let node_limit = 1024u64.saturating_add(local_samples).min(1 << 20) as usize;
+                MaConfig::parse(br, node_limit)?
+            };
+
+            let grids = decode_modular_channels(
+                br,
+                &tr_channels.info[..gmodular_count],
+                &ma_ctx,
+                &header.wp_params,
+                0,
+            )?;
+            (Some(ma_ctx), grids)
+        };
 
         let mut tr_grids = Vec::with_capacity(tr_channels.info.len());
         tr_grids.extend(gmodular_grids);
         for info in &tr_channels.info[gmodular_count..] {
-            tr_grids.push(ModularGrid::new(info.width as usize, info.height as usize));
+            tr_grids.push(ModularGrid::try_new(
+                info.width as usize,
+                info.height as usize,
+            )?);
         }
 
         let num_passes = pass_shifts
             .last_key_value()
             .map(|(&k, _)| k as usize + 1)
             .unwrap_or(1);
-        let group_dim_shift = group_dim.trailing_zeros();
-        let lf_dim = group_dim << 3;
+        let lf_dim = group_dim
+            .checked_shl(3)
+            .ok_or(JxlError::InvalidBitstream("lf_dim overflow"))?;
         let num_lf_cols = frame_width.div_ceil(lf_dim) as usize;
         let num_lf_rows = frame_height.div_ceil(lf_dim) as usize;
-        let num_lf_groups = num_lf_cols * num_lf_rows;
+        let num_lf_groups = num_lf_cols
+            .checked_mul(num_lf_rows)
+            .ok_or(JxlError::LimitExceeded("num_lf_groups overflow"))?;
         let num_cols = frame_width.div_ceil(group_dim) as usize;
         let num_rows = frame_height.div_ceil(group_dim) as usize;
-        let num_groups = num_cols * num_rows;
+        let num_groups = num_cols
+            .checked_mul(num_rows)
+            .ok_or(JxlError::LimitExceeded("num_groups overflow"))?;
 
         let mut lf_group_tiles = vec![Vec::new(); num_lf_groups];
         let mut pass_group_tiles = vec![vec![Vec::new(); num_groups]; num_passes];
+
+        let saturating_shl_u32 = |val: u32, shift: u32| -> u32 {
+            if shift >= 32 {
+                if val == 0 { 0 } else { u32::MAX }
+            } else {
+                val.saturating_mul(1u32 << shift)
+            }
+        };
 
         for (i, info) in tr_channels.info.iter().enumerate().skip(gmodular_count) {
             let hshift = info.hshift;
@@ -2895,18 +3170,18 @@ impl GlobalModularState {
                 let shift = hshift.min(vshift);
                 let pass_idx = pass_shifts
                     .iter()
-                    .find(|&(_, &(minshift, maxshift))| (minshift..maxshift).contains(&shift))
+                    .find(|&(_, &(minshift, maxshift))| (minshift..=maxshift).contains(&shift))
                     .map(|(&k, _)| k as usize)
                     .unwrap_or(0);
-                let gw = (group_dim >> hshift) as usize;
-                let gh = (group_dim >> vshift) as usize;
+                let gw = group_dim.checked_shr(hshift as u32).unwrap_or(0) as usize;
+                let gh = group_dim.checked_shr(vshift as u32).unwrap_or(0) as usize;
                 if gw == 0 || gh == 0 {
                     return Err(JxlError::InvalidBitstream(
                         "Pass group dimension became 0 after shift",
                     ));
                 }
-                let ch_cols = ((info.original_width + group_dim - 1) >> group_dim_shift) as usize;
-                let ch_rows = ((info.original_height + group_dim - 1) >> group_dim_shift) as usize;
+                let ch_cols = info.original_width.div_ceil(group_dim) as usize;
+                let ch_rows = info.original_height.div_ceil(group_dim) as usize;
                 for gy in 0..ch_rows.min(num_rows) {
                     for gx in 0..ch_cols.min(num_cols) {
                         let dst_x = gx * gw;
@@ -2924,8 +3199,8 @@ impl GlobalModularState {
                             tile_info: ModularChannelInfo {
                                 width: tw,
                                 height: th,
-                                original_width: tw << hshift,
-                                original_height: th << vshift,
+                                original_width: saturating_shl_u32(tw, hshift as u32),
+                                original_height: saturating_shl_u32(th, vshift as u32),
                                 hshift,
                                 vshift,
                                 original_shift: info.original_shift,
@@ -2934,17 +3209,15 @@ impl GlobalModularState {
                     }
                 }
             } else {
-                let lfw = (group_dim >> (hshift - 3)) as usize;
-                let lfh = (group_dim >> (vshift - 3)) as usize;
+                let lfw = group_dim.checked_shr((hshift - 3) as u32).unwrap_or(0) as usize;
+                let lfh = group_dim.checked_shr((vshift - 3) as u32).unwrap_or(0) as usize;
                 if lfw == 0 || lfh == 0 {
                     return Err(JxlError::InvalidBitstream(
                         "LF group dimension became 0 after shift",
                     ));
                 }
-                let ch_cols =
-                    ((info.original_width + lf_dim - 1) >> (group_dim_shift + 3)) as usize;
-                let ch_rows =
-                    ((info.original_height + lf_dim - 1) >> (group_dim_shift + 3)) as usize;
+                let ch_cols = info.original_width.div_ceil(lf_dim) as usize;
+                let ch_rows = info.original_height.div_ceil(lf_dim) as usize;
                 for gy in 0..ch_rows.min(num_lf_rows) {
                     for gx in 0..ch_cols.min(num_lf_cols) {
                         let dst_x = gx * lfw;
@@ -2962,8 +3235,8 @@ impl GlobalModularState {
                             tile_info: ModularChannelInfo {
                                 width: tw,
                                 height: th,
-                                original_width: tw << hshift,
-                                original_height: th << vshift,
+                                original_width: saturating_shl_u32(tw, hshift as u32),
+                                original_height: saturating_shl_u32(th, vshift as u32),
                                 hshift,
                                 vshift,
                                 original_shift: info.original_shift,
@@ -2977,7 +3250,7 @@ impl GlobalModularState {
         Ok(Self {
             global_ma_config,
             header: Some(header),
-            ma_ctx: Some(ma_ctx),
+            ma_ctx,
             bit_depth,
             extra_channel_from,
             tr_channels: tr_channels.info,
