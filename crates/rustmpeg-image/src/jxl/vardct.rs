@@ -10,8 +10,8 @@ use super::entropy::{
     read_permutation,
 };
 use super::headers::{
-    ColourEncoding, EdgePreservingFilter, EpfParams, FrameHeader, ImageHeader, OpsinInverseMatrix,
-    Primaries, TransferFunctionHeader, WhitePoint,
+    ColourEncoding, ColourSpace, EdgePreservingFilter, EpfParams, FrameHeader, ImageHeader,
+    OpsinInverseMatrix, Primaries, TransferFunctionHeader, WhitePoint,
 };
 use super::modular::{
     ChannelShift, MaConfig, ModularChannelInfo, ModularEncodeOptions, ModularGrid, Predictor,
@@ -54,7 +54,7 @@ impl LfChannelDequantization {
         let m_b_lf = br.read_f16()?;
         if [m_x_lf / 128.0, m_y_lf / 128.0, m_b_lf / 128.0]
             .into_iter()
-            .any(|v| v < 1e-8)
+            .any(|v| v.is_nan() || v < 1e-8)
         {
             return Err(JxlError::InvalidBitstream(
                 "Modular dequant weight is too small",
@@ -261,6 +261,11 @@ impl HfBlockContext {
             qf_thresholds.push(1 + t);
         }
         let (num_clusters, block_ctx_map) = read_clusters(br, bsize * 39)?;
+        if num_clusters > 16 {
+            return Err(JxlError::InvalidBitstream(
+                "HfBlockContext num_block_clusters > 16",
+            ));
+        }
         Ok(Self {
             qf_thresholds,
             lf_thresholds,
@@ -279,6 +284,21 @@ impl HfBlockContext {
         // Simple cluster map with nbits = 0 -> all 39 contexts map to cluster 0
         bw.write_bool(true);
         bw.write_bits(2, 0);
+    }
+
+    /// Writes a 2-cluster `HfBlockContext` separating Y (`cluster 0`) from X/B (`cluster 1`).
+    fn write_two_cluster(bw: &mut BitWriter) {
+        bw.write_bool(false); // use_default = false
+        for _ in 0..3 {
+            bw.write_bits(4, 0); // num_lf_thresholds = 0
+        }
+        bw.write_bits(4, 0); // num_qf_thresholds = 0
+        // Simple cluster map with nbits = 1: Y (0..13) -> 0, X/B (13..39) -> 1
+        bw.write_bool(true);
+        bw.write_bits(2, 1);
+        for i in 0..39 {
+            bw.write_bits(1, u32::from(i >= 13));
+        }
     }
 }
 
@@ -619,10 +639,13 @@ fn band_mult(x: f32) -> f32 {
 fn dct_quant_weights(params: &[f32], width: u32, height: u32) -> Result<Vec<f32>, JxlError> {
     let mut bands = Vec::with_capacity(params.len());
     let mut last_band = params[0];
+    if last_band.is_nan() || last_band <= 0.0 {
+        return Err(JxlError::InvalidBitstream("DCT dequant matrix band <= 0"));
+    }
     bands.push(last_band);
     for &val in &params[1..] {
         let band = last_band * band_mult(val);
-        if band <= 0.0 {
+        if band.is_nan() || band <= 0.0 {
             return Err(JxlError::InvalidBitstream("DCT dequant matrix band <= 0"));
         }
         bands.push(band);
@@ -786,7 +809,7 @@ fn default_dequant_matrix(dct_select: TransformType) -> Result<[Vec<f32>; 3], Jx
 
     for w in weights.iter_mut().flatten() {
         *w = 1.0 / *w;
-        if *w >= 1e8 || *w <= 0.0 {
+        if !(*w > 0.0 && *w < 1e8) {
             return Err(JxlError::InvalidBitstream("Invalid dequant weight"));
         }
     }
@@ -810,6 +833,11 @@ fn build_dct4_weights(
                 out[(y * 2 + 1) * 8 + x * 2 + 1] = v;
             }
         }
+        if p[0].is_nan() || p[0].abs() < 1e-8 || p[1].is_nan() || p[1].abs() < 1e-8 {
+            return Err(JxlError::InvalidBitstream(
+                "DCT4 dequant multiplier too small",
+            ));
+        }
         out[1] /= p[0];
         out[8] /= p[0];
         out[9] /= p[1];
@@ -832,6 +860,11 @@ fn build_dct4x8_weights(
             .flatten()
             .copied()
             .collect();
+        if p[0].is_nan() || p[0].abs() < 1e-8 {
+            return Err(JxlError::InvalidBitstream(
+                "DCT4x8 dequant multiplier too small",
+            ));
+        }
         out[8] /= p[0];
     }
     Ok(ret)
@@ -857,9 +890,15 @@ fn build_afv_weights(
         let w4x8 = dct_quant_weights(&dp8, 8, 4)?;
         let w4x4 = dct_quant_weights(&dp4, 4, 4)?;
         let mut bands = [p[5], 0.0, 0.0, 0.0];
+        if bands[0].is_nan() || bands[0] < 1e-8 {
+            return Err(JxlError::InvalidBitstream("AFV dequant band too small"));
+        }
         let mut prev = bands[0];
         for (b, &param) in bands[1..].iter_mut().zip(&p[6..]) {
             *b = prev * band_mult(param);
+            if b.is_nan() || *b < 1e-8 {
+                return Err(JxlError::InvalidBitstream("AFV dequant band too small"));
+            }
             prev = *b;
         }
         *out = vec![0.0f32; 64];
@@ -901,7 +940,7 @@ fn build_afv_weights(
 fn parse_one_dequant_matrix(
     br: &mut BitReader<'_>,
     dct_select: TransformType,
-    bit_depth: u32,
+    _bit_depth: u32,
     stream_index: u32,
     global_ma_config: Option<&MaConfig>,
 ) -> Result<[Vec<f32>; 3], JxlError> {
@@ -920,6 +959,11 @@ fn parse_one_dequant_matrix(
             *v = br.read_f16()?;
         }
         for c in &mut p {
+            if c[0].is_nan() || c[0] < 1e-8 {
+                return Err(JxlError::InvalidBitstream(
+                    "DCT dequant band seed too small",
+                ));
+            }
             c[0] *= 64.0;
         }
         Ok(p)
@@ -943,7 +987,13 @@ fn parse_one_dequant_matrix(
     let need_recip = mode != 7;
     let mut weights = match mode {
         1 => {
-            let p = read_fixed::<3>(br)?;
+            let mut p = read_fixed::<3>(br)?;
+            for v in p.iter_mut().flatten() {
+                if v.is_nan() || v.abs() < 1e-8 {
+                    return Err(JxlError::InvalidBitstream("ID dequant weight too small"));
+                }
+                *v *= 64.0;
+            }
             p.map(|params| {
                 let mut ret = vec![params[0]; 64];
                 ret[0] = 1.0;
@@ -954,7 +1004,13 @@ fn parse_one_dequant_matrix(
             })
         }
         2 => {
-            let p = read_fixed::<6>(br)?;
+            let mut p = read_fixed::<6>(br)?;
+            for v in p.iter_mut().flatten() {
+                if v.is_nan() || v.abs() < 1e-8 {
+                    return Err(JxlError::InvalidBitstream("DCT2 dequant weight too small"));
+                }
+                *v *= 64.0;
+            }
             p.map(|params| {
                 let mut ret = vec![0.0f32; 64];
                 ret[0] = 1.0;
@@ -1002,10 +1058,32 @@ fn parse_one_dequant_matrix(
         7 => {
             let (w, h) = dct_select.dequant_matrix_size();
             let denom = br.read_f16()?;
-            let ch_info = vec![ModularChannelInfo::new(w, h, ChannelShift::from_shift(0)); 3];
-            let grids =
-                decode_modular_subimage(br, ch_info, bit_depth, global_ma_config, stream_index)?;
-            [0usize, 1, 2].map(|c| grids[c].data.iter().map(|&v| v as f32 * denom).collect())
+            if !(denom.is_finite() && denom >= 1e-8) {
+                return Err(JxlError::InvalidBitstream(
+                    "Invalid RAW dequant matrix denominator",
+                ));
+            }
+            let ch_info = vec![ModularChannelInfo::new(h, w, ChannelShift::from_shift(0)); 3];
+            let grids = decode_modular_subimage(br, ch_info, 8, global_ma_config, stream_index)?;
+            let w_usize = w as usize;
+            let h_usize = h as usize;
+            let mut mats = [Vec::new(), Vec::new(), Vec::new()];
+            for c in 0..3 {
+                let mut mat = Vec::with_capacity(w_usize * h_usize);
+                for y in 0..h_usize {
+                    for x in 0..w_usize {
+                        let v = grids[c].get(y, x);
+                        if v <= 0 {
+                            return Err(JxlError::InvalidBitstream(
+                                "Non-positive RAW dequant matrix sample",
+                            ));
+                        }
+                        mat.push(v as f32 * denom);
+                    }
+                }
+                mats[c] = mat;
+            }
+            mats
         }
         _ => unreachable!(),
     };
@@ -1016,7 +1094,7 @@ fn parse_one_dequant_matrix(
         }
     }
     for w in weights.iter().flatten() {
-        if *w >= 1e8 || *w <= 0.0 {
+        if !(*w > 0.0 && *w < 1e8) {
             return Err(JxlError::InvalidBitstream(
                 "Dequant matrix element out of range",
             ));
@@ -1133,8 +1211,19 @@ impl DecodedLfGroup {
             bh = bh.div_ceil(2) * 2;
         }
 
-        let nb_blocks_bits = (bw * bh).next_power_of_two().trailing_zeros() as usize;
+        let total_blocks = bw
+            .checked_mul(bh)
+            .ok_or(JxlError::InvalidBitstream("LF group block count overflow"))?;
+        let nb_blocks_bits = total_blocks
+            .checked_next_power_of_two()
+            .ok_or(JxlError::InvalidBitstream("LF group block count overflow"))?
+            .trailing_zeros() as usize;
         let nb_blocks = 1 + br.read_bits(nb_blocks_bits)?;
+        if nb_blocks as usize > total_blocks {
+            return Err(JxlError::InvalidBitstream(
+                "nb_blocks exceeds LF group block count",
+            ));
+        }
 
         let hf_meta_channels = vec![
             ModularChannelInfo::new(
@@ -1159,8 +1248,14 @@ impl DecodedLfGroup {
         )?;
         let sharpness = meta_grids.pop().unwrap();
         let block_info_raw = meta_grids.pop().unwrap();
-        let b_from_y = meta_grids.pop().unwrap();
-        let x_from_y = meta_grids.pop().unwrap();
+        let mut b_from_y = meta_grids.pop().unwrap();
+        let mut x_from_y = meta_grids.pop().unwrap();
+        for v in &mut x_from_y.data {
+            *v = (*v).clamp(-128, 127);
+        }
+        for v in &mut b_from_y.data {
+            *v = (*v).clamp(-128, 127);
+        }
 
         let epf_cfg = match &frame_header.restoration_filter.epf {
             EdgePreservingFilter::Disabled => None,
@@ -1172,8 +1267,9 @@ impl DecodedLfGroup {
             )),
         };
 
-        let mut block_info = vec![BlockInfo::Uninit; bw * bh];
-        let mut epf_sigma = vec![0.0f32; bw * bh];
+        let group_dim_blocks = (frame_header.group_dim() / 8) as usize;
+        let mut block_info = vec![BlockInfo::Uninit; total_blocks];
+        let mut epf_sigma = vec![0.0f32; total_blocks];
         let mut data_idx = 0usize;
         for y in 0..bh {
             let mut x = 0usize;
@@ -1184,15 +1280,28 @@ impl DecodedLfGroup {
                             "BlockInfo does not fill LF group",
                         ));
                     }
-                    let dct_select = TransformType::from_u8(block_info_raw.get(data_idx, 0) as u8)?;
-                    let hf_mul = block_info_raw.get(data_idx, 1) + 1;
-                    if hf_mul <= 0 {
-                        return Err(JxlError::InvalidBitstream("non-positive HfMul"));
+                    let raw_dct = block_info_raw.get(data_idx, 0);
+                    if !(0..=26).contains(&raw_dct) {
+                        return Err(JxlError::InvalidBitstream("invalid TransformType enum"));
                     }
+                    let dct_select = TransformType::from_u8(raw_dct as u8)?;
+                    let hf_mul = block_info_raw
+                        .get(data_idx, 1)
+                        .saturating_add(1)
+                        .clamp(1, 256);
                     let (dw, dh) = dct_select.dct_select_size();
                     let dw = dw as usize;
                     let dh = dh as usize;
-                    if (x % 32) + dw > 32 || (y % 32) + dh > 32 || x + dw > bw || y + dh > bh {
+                    if (dw > 1 || dh > 1) && (h_upsample || v_upsample) {
+                        return Err(JxlError::InvalidBitstream(
+                            "multi-block varblock not allowed with chroma subsampling",
+                        ));
+                    }
+                    if (x % group_dim_blocks) + dw > group_dim_blocks
+                        || (y % group_dim_blocks) + dh > group_dim_blocks
+                        || x + dw > bw
+                        || y + dh > bh
+                    {
                         return Err(JxlError::InvalidBitstream(
                             "varblock crosses pass group or LF group border",
                         ));
@@ -1378,7 +1487,10 @@ impl HfPass {
             dec.finalize()?;
         }
 
-        let num_contexts = 495 * num_hf_presets * hf_block_ctx.num_block_clusters;
+        let num_contexts = 495u32
+            .checked_mul(num_hf_presets)
+            .and_then(|v| v.checked_mul(hf_block_ctx.num_block_clusters))
+            .ok_or(JxlError::InvalidBitstream("HF context count overflow"))?;
         let hf_dist = EntropyDecoder::parse(br, num_contexts)?;
         Ok(Self { orders, hf_dist })
     }
@@ -1418,8 +1530,14 @@ impl HfGlobal {
             global_ma_config,
         )?;
         let num_groups = frame_header.num_groups();
-        let preset_bits = num_groups.next_power_of_two().trailing_zeros() as usize;
+        let preset_bits = num_groups
+            .checked_next_power_of_two()
+            .ok_or(JxlError::InvalidBitstream("num_groups overflow"))?
+            .trailing_zeros() as usize;
         let num_hf_presets = br.read_bits(preset_bits)? + 1;
+        if num_hf_presets > num_groups {
+            return Err(JxlError::InvalidBitstream("num_hf_presets > num_groups"));
+        }
         let mut hf_passes = Vec::with_capacity(frame_header.passes.num_passes as usize);
         for _ in 0..frame_header.passes.num_passes {
             hf_passes.push(HfPass::parse(br, hf_block_ctx, num_hf_presets)?);
@@ -1465,6 +1583,9 @@ pub fn decode_hf_pass_group(
         .get(pass_idx as usize)
         .copied()
         .unwrap_or(0);
+    if coeff_shift >= 32 {
+        return Err(JxlError::InvalidBitstream("HF coeff_shift >= 32"));
+    }
 
     let group_col = group_idx % frame_header.groups_per_row();
     let group_row = group_idx / frame_header.groups_per_row();
@@ -1483,7 +1604,8 @@ pub fn decode_hf_pass_group(
     let mut dist = hf_pass.hf_dist.clone();
     let hfp_bits = hf_global
         .num_hf_presets
-        .next_power_of_two()
+        .checked_next_power_of_two()
+        .ok_or(JxlError::InvalidBitstream("num_hf_presets overflow"))?
         .trailing_zeros() as usize;
     let hfp = br.read_bits(hfp_bits)?;
     if hfp >= hf_global.num_hf_presets {
@@ -1565,16 +1687,8 @@ pub fn decode_hf_pass_group(
                 let vs = vshifts[c];
                 let sx = bx >> hs;
                 let sy = by >> vs;
-                if hs != 0 || vs != 0 {
-                    if (sx << hs) != bx || (sy << vs) != by {
-                        continue;
-                    }
-                    if !matches!(
-                        lf_group.block_info[(block_top + sy) * lf_group.bw + (block_left + sx)],
-                        BlockInfo::Data { .. }
-                    ) {
-                        continue;
-                    }
+                if (hs != 0 || vs != 0) && ((sx << hs) != bx || (sy << vs) != by) {
+                    continue;
                 }
 
                 let map_idx = (ch_idx * hf_idx_mul + hf_idx) * lf_idx_mul + lf_idx;
@@ -1635,7 +1749,7 @@ pub fn decode_hf_pass_group(
                         is_prev_nonzero = 0;
                         continue;
                     }
-                    let coeff = unpack_signed(ucoeff) << coeff_shift;
+                    let coeff = unpack_signed(ucoeff).wrapping_shl(coeff_shift);
                     let (mut dx, mut dy) = coord;
                     if dct_select.need_transpose() {
                         std::mem::swap(&mut dx, &mut dy);
@@ -1643,13 +1757,19 @@ pub fn decode_hf_pass_group(
                     let px = dst_bx * 8 + dx as usize;
                     let py = dst_by * 8 + dy as usize;
                     let prev = hf_coeff_grid[c].get(px, py);
-                    hf_coeff_grid[c].set(px, py, prev + coeff);
+                    let sum = prev
+                        .checked_add(coeff)
+                        .ok_or(JxlError::InvalidBitstream("HF coefficient overflow"))?;
+                    hf_coeff_grid[c].set(px, py, sum);
 
                     is_prev_nonzero = 1;
                     non_zeros -= 1;
                     if non_zeros == 0 {
                         break;
                     }
+                }
+                if non_zeros != 0 {
+                    return Err(JxlError::InvalidBitstream("HF non_zeros not exhausted"));
                 }
             }
         }
@@ -2231,10 +2351,13 @@ impl FloatGrid {
     /// Allocates a zero-initialized `FloatGrid` of `width x height`.
     #[must_use]
     pub fn new(width: usize, height: usize) -> Self {
+        let len = width
+            .checked_mul(height)
+            .expect("FloatGrid dimensions overflow usize");
         Self {
             width,
             height,
-            data: vec![0.0f32; width * height],
+            data: vec![0.0f32; len],
         }
     }
 
@@ -2291,12 +2414,6 @@ pub fn adaptive_lf_smoothing(
     const SCALE_SIDE: f32 = 0.2034514;
     const SCALE_DIAG: f32 = 0.03348292;
 
-    let width = lf_xyb[0].width;
-    let height = lf_xyb[0].height;
-    if width <= 2 || height <= 2 || lf_xyb[1].width != width || lf_xyb[2].width != width {
-        return;
-    }
-
     let scale_inv = (quantizer.global_scale as u64 * quantizer.quant_lf as u64) as f64;
     let lf_step = [
         (512.0 * lf_dequant.m_x_lf as f64 / scale_inv) as f32,
@@ -2304,26 +2421,66 @@ pub fn adaptive_lf_smoothing(
         (512.0 * lf_dequant.m_b_lf as f64 / scale_inv) as f32,
     ];
 
-    let orig = lf_xyb.clone();
-    for y in 1..(height - 1) {
-        for x in 1..(width - 1) {
-            let mut wa = [0.0f32; 3];
-            let mut gap = 0.5f32;
-            for c in 0..3 {
-                let g = &orig[c];
-                let me = g.get(x, y);
-                let side = g.get(x - 1, y) + g.get(x + 1, y) + g.get(x, y - 1) + g.get(x, y + 1);
-                let diag = g.get(x - 1, y - 1)
-                    + g.get(x + 1, y - 1)
-                    + g.get(x - 1, y + 1)
-                    + g.get(x + 1, y + 1);
-                wa[c] = me * SCALE_SELF + side * SCALE_SIDE + diag * SCALE_DIAG;
-                gap = gap.max((wa[c] - me).abs() / lf_step[c]);
+    let is_444 = lf_xyb[0].width == lf_xyb[1].width
+        && lf_xyb[0].height == lf_xyb[1].height
+        && lf_xyb[2].width == lf_xyb[1].width
+        && lf_xyb[2].height == lf_xyb[1].height;
+
+    if is_444 {
+        let width = lf_xyb[0].width;
+        let height = lf_xyb[0].height;
+        if width <= 2 || height <= 2 {
+            return;
+        }
+        let orig = lf_xyb.clone();
+        for y in 1..(height - 1) {
+            for x in 1..(width - 1) {
+                let mut wa = [0.0f32; 3];
+                let mut gap = 0.5f32;
+                for c in 0..3 {
+                    let g = &orig[c];
+                    let me = g.get(x, y);
+                    let side =
+                        g.get(x - 1, y) + g.get(x + 1, y) + g.get(x, y - 1) + g.get(x, y + 1);
+                    let diag = g.get(x - 1, y - 1)
+                        + g.get(x + 1, y - 1)
+                        + g.get(x - 1, y + 1)
+                        + g.get(x + 1, y + 1);
+                    wa[c] = me * SCALE_SELF + side * SCALE_SIDE + diag * SCALE_DIAG;
+                    gap = gap.max((wa[c] - me).abs() / lf_step[c]);
+                }
+                let gap_scale = (3.0 - 4.0 * gap).max(0.0);
+                for c in 0..3 {
+                    let me = orig[c].get(x, y);
+                    lf_xyb[c].set(x, y, (wa[c] - me) * gap_scale + me);
+                }
             }
-            let gap_scale = (3.0 - 4.0 * gap).max(0.0);
-            for c in 0..3 {
-                let me = orig[c].get(x, y);
-                lf_xyb[c].set(x, y, (wa[c] - me) * gap_scale + me);
+        }
+    } else {
+        for c in 0..3 {
+            let width = lf_xyb[c].width;
+            let height = lf_xyb[c].height;
+            if width <= 2 || height <= 2 {
+                continue;
+            }
+            let orig = lf_xyb[c].clone();
+            let step = lf_step[c];
+            for y in 1..(height - 1) {
+                for x in 1..(width - 1) {
+                    let me = orig.get(x, y);
+                    let side = orig.get(x - 1, y)
+                        + orig.get(x + 1, y)
+                        + orig.get(x, y - 1)
+                        + orig.get(x, y + 1);
+                    let diag = orig.get(x - 1, y - 1)
+                        + orig.get(x + 1, y - 1)
+                        + orig.get(x - 1, y + 1)
+                        + orig.get(x + 1, y + 1);
+                    let wa = me * SCALE_SELF + side * SCALE_SIDE + diag * SCALE_DIAG;
+                    let gap = 0.5f32.max((wa - me).abs() / step);
+                    let gap_scale = (3.0 - 4.0 * gap).max(0.0);
+                    lf_xyb[c].set(x, y, (wa - me) * gap_scale + me);
+                }
             }
         }
     }
@@ -2400,6 +2557,13 @@ pub fn reconstruct_vardct_xyb_with_lf_frame(
     let group_dim_blocks = (frame_header.group_dim() / 8) as usize;
     let lf_dim_blocks = group_dim_blocks * 8;
     let lf_cols = (frame_header.lf_groups_per_row()) as usize;
+    if lf_cols == 0 {
+        return [
+            FloatGrid::new(width, height),
+            FloatGrid::new(width, height),
+            FloatGrid::new(width, height),
+        ];
+    }
     let m_lfs = [lf_dequant.m_x_lf, lf_dequant.m_y_lf, lf_dequant.m_b_lf];
     let scale_inv = (quantizer.global_scale as u64 * quantizer.quant_lf as u64) as f64;
 
@@ -2485,21 +2649,30 @@ pub fn reconstruct_vardct_xyb_with_lf_frame(
                 let bh = bh as usize;
                 let need_tr = dct_select.need_transpose();
 
-                for c in 0..3 {
+                let (kx, kb) = if !subsampled {
+                    let cfl_x = (bx / 8).min(lfg.x_from_y.width.saturating_sub(1));
+                    let cfl_y = (by / 8).min(lfg.x_from_y.height.saturating_sub(1));
+                    let kx = lf_chan_corr.base_correlation_x
+                        + (lfg.x_from_y.get(cfl_x, cfl_y) as f32
+                            / lf_chan_corr.colour_factor as f32);
+                    let kb = lf_chan_corr.base_correlation_b
+                        + (lfg.b_from_y.get(cfl_x, cfl_y) as f32
+                            / lf_chan_corr.colour_factor as f32);
+                    (kx, kb)
+                } else {
+                    (0.0, 0.0)
+                };
+
+                // Dequantize Y first so X and B can apply per-varblock CfL using the top-left tile.
+                for c in [1usize, 0, 2] {
                     let hs = shifts[c].hshift();
                     let vs = shifts[c].vshift();
                     let sbx = (base_bx + bx) >> hs;
                     let sby = (base_by + by) >> vs;
-                    if hs != 0 || vs != 0 {
-                        if ((bx >> hs) << hs) != bx || ((by >> vs) << vs) != by {
-                            continue;
-                        }
-                        if !matches!(
-                            lfg.block_info[(by >> vs) * lfg.bw + (bx >> hs)],
-                            BlockInfo::Data { .. }
-                        ) {
-                            continue;
-                        }
+                    if (hs != 0 || vs != 0)
+                        && (((bx >> hs) << hs) != bx || ((by >> vs) << vs) != by)
+                    {
+                        continue;
                     }
 
                     let quant_bias = oim.quant_bias[c];
@@ -2509,6 +2682,15 @@ pub fn reconstruct_vardct_xyb_with_lf_frame(
                         hf_global.dequant_matrices.get_transposed(c, dct_select)
                     } else {
                         hf_global.dequant_matrices.get(c, dct_select)
+                    };
+                    let cfl_k = if subsampled {
+                        0.0
+                    } else if c == 0 {
+                        kx
+                    } else if c == 2 {
+                        kb
+                    } else {
+                        0.0
                     };
 
                     let w_px = bw * 8;
@@ -2525,35 +2707,13 @@ pub fn reconstruct_vardct_xyb_with_lf_frame(
                             } else {
                                 q -= oim.quant_bias_numerator / q;
                             }
-                            out_xyb[c].set(px, py, q * m * mul);
+                            let mut val = q * m * mul;
+                            if !subsampled && c != 1 {
+                                val += cfl_k * out_xyb[1].get(px, py);
+                            }
+                            out_xyb[c].set(px, py, val);
                         }
                     }
-                }
-            }
-        }
-
-        if !subsampled {
-            let px_left = base_bx * 8;
-            let px_top = base_by * 8;
-            let px_w = lfg.bw * 8;
-            let px_h = lfg.bh * 8;
-            for dy in 0..px_h {
-                let cfl_y = dy / 64;
-                for dx in 0..px_w {
-                    let cfl_x = dx / 64;
-                    let kx = lf_chan_corr.base_correlation_x
-                        + (lfg.x_from_y.get(cfl_x, cfl_y) as f32
-                            / lf_chan_corr.colour_factor as f32);
-                    let kb = lf_chan_corr.base_correlation_b
-                        + (lfg.b_from_y.get(cfl_x, cfl_y) as f32
-                            / lf_chan_corr.colour_factor as f32);
-                    let px = px_left + dx;
-                    let py = px_top + dy;
-                    let cy = out_xyb[1].get(px, py);
-                    let cx = out_xyb[0].get(px, py) + kx * cy;
-                    let cb = out_xyb[2].get(px, py) + kb * cy;
-                    out_xyb[0].set(px, py, cx);
-                    out_xyb[2].set(px, py, cb);
                 }
             }
         }
@@ -2574,16 +2734,10 @@ pub fn reconstruct_vardct_xyb_with_lf_frame(
                     let vs = shifts[c].vshift();
                     let sbx = (base_bx + bx) >> hs;
                     let sby = (base_by + by) >> vs;
-                    if hs != 0 || vs != 0 {
-                        if ((bx >> hs) << hs) != bx || ((by >> vs) << vs) != by {
-                            continue;
-                        }
-                        if !matches!(
-                            lfg.block_info[(by >> vs) * lfg.bw + (bx >> hs)],
-                            BlockInfo::Data { .. }
-                        ) {
-                            continue;
-                        }
+                    if (hs != 0 || vs != 0)
+                        && (((bx >> hs) << hs) != bx || ((by >> vs) << vs) != by)
+                    {
+                        continue;
                     }
 
                     if bw * bh == 1 {
@@ -2627,14 +2781,53 @@ pub fn reconstruct_vardct_xyb_with_lf_frame(
     for c in 0..3 {
         let hs = shifts[c].hshift() as usize;
         let vs = shifts[c].vshift() as usize;
-        if hs != 0 || vs != 0 || out_xyb[c].width != width || out_xyb[c].height != height {
-            let mut cropped = FloatGrid::new(width, height);
-            for y in 0..height {
-                let sy = (y >> vs).min(out_xyb[c].height.saturating_sub(1));
-                for x in 0..width {
-                    let sx = (x >> hs).min(out_xyb[c].width.saturating_sub(1));
-                    cropped.set(x, y, out_xyb[c].get(sx, sy));
+        // Normative separable 3-tap [0.25, 0.75] / [0.75, 0.25] chroma upsampling with mirrored borders.
+        for _ in 0..hs {
+            let in_w = out_xyb[c].width;
+            let in_h = out_xyb[c].height;
+            if in_w == 0 || in_h == 0 {
+                break;
+            }
+            let mut up = FloatGrid::new(in_w * 2, in_h);
+            for y in 0..in_h {
+                let src_row = out_xyb[c].row(y);
+                let dst_row = up.row_mut(y);
+                for x in 0..in_w {
+                    let prev = src_row[mirror_coord(x as isize - 1, in_w)];
+                    let curr = src_row[x];
+                    let next = src_row[mirror_coord(x as isize + 1, in_w)];
+                    let c_scaled = 0.75 * curr;
+                    dst_row[x * 2] = 0.25 * prev + c_scaled;
+                    dst_row[x * 2 + 1] = 0.25 * next + c_scaled;
                 }
+            }
+            out_xyb[c] = up;
+        }
+        for _ in 0..vs {
+            let in_w = out_xyb[c].width;
+            let in_h = out_xyb[c].height;
+            if in_w == 0 || in_h == 0 {
+                break;
+            }
+            let mut up = FloatGrid::new(in_w, in_h * 2);
+            for y in 0..in_h {
+                let top = out_xyb[c].row(mirror_coord(y as isize - 1, in_h));
+                let mid = out_xyb[c].row(y);
+                let bot = out_xyb[c].row(mirror_coord(y as isize + 1, in_h));
+                for x in 0..in_w {
+                    let m_scaled = 0.75 * mid[x];
+                    up.set(x, y * 2, 0.25 * top[x] + m_scaled);
+                    up.set(x, y * 2 + 1, 0.25 * bot[x] + m_scaled);
+                }
+            }
+            out_xyb[c] = up;
+        }
+        if out_xyb[c].width != width || out_xyb[c].height != height {
+            let mut cropped = FloatGrid::new(width, height);
+            let copy_w = width.min(out_xyb[c].width);
+            let copy_h = height.min(out_xyb[c].height);
+            for y in 0..copy_h {
+                cropped.row_mut(y)[..copy_w].copy_from_slice(&out_xyb[c].row(y)[..copy_w]);
             }
             out_xyb[c] = cropped;
         }
@@ -2668,8 +2861,12 @@ pub fn apply_gaborish(channels: &mut [FloatGrid; 3], weights: [[f32; 2]; 3]) {
         if w == 0 || h == 0 {
             continue;
         }
+        let denom = 1.0 + w0 * 4.0 + w1 * 4.0;
+        if denom.abs() < 1e-6 {
+            continue;
+        }
         let orig = grid.clone();
-        let inv = (1.0 + w0 * 4.0 + w1 * 4.0).recip();
+        let inv = denom.recip();
         let vw0 = f32x4::splat(w0);
         let vw1 = f32x4::splat(w1);
         let vinv = f32x4::splat(inv);
@@ -2723,10 +2920,15 @@ pub fn apply_inverse_gaborish(channels: &mut [FloatGrid; 3], weights: [[f32; 2];
         if w == 0 || h == 0 {
             continue;
         }
+        let denom = 1.0 + 4.0 * (w0 + w1);
+        if denom.abs() < 1e-6 {
+            continue;
+        }
         let orig = grid.clone();
-        // Damped sharpening factor (0.55 of full inverse) to prevent ringing on step edges.
-        let s0 = w0 * 0.55;
-        let s1 = w1 * 0.55;
+        // Normalize forward kernel weights by `denom = 1 + 4*(w0 + w1)` and damp
+        // to avoid ringing while preserving DC gain.
+        let s0 = (w0 / denom) * 0.55;
+        let s1 = (w1 / denom) * 0.55;
         let center_w = 1.0 + 4.0 * (s0 + s1);
         for y in 0..h {
             let ym1 = mirror_coord(y as isize - 1, h);
@@ -2765,7 +2967,12 @@ pub fn apply_epf(
     if let Some(lfg_list) = lf_groups {
         let lf_dim_blocks = (frame_header.group_dim() as usize / 8) * 8;
         let lf_cols = frame_header.lf_groups_per_row() as usize;
-        for (lf_idx, lfg) in lfg_list.iter().enumerate() {
+        for (lf_idx, lfg) in
+            lfg_list
+                .iter()
+                .enumerate()
+                .take(if lf_cols == 0 { 0 } else { lfg_list.len() })
+        {
             let gx = lf_idx % lf_cols;
             let gy = lf_idx / lf_cols;
             let base_bx = gx * lf_dim_blocks;
@@ -2847,7 +3054,7 @@ fn run_epf_stage<const STEP: usize>(
 
         for x in 0..width {
             let sigma_val = sigma_row[x / 8];
-            if sigma_val < 0.3 {
+            if sigma_val.is_nan() || sigma_val < 0.3 {
                 continue;
             }
             let sm = sm_row[x & 7];
@@ -2919,37 +3126,39 @@ pub fn apply_forward_tf(x: f32, tf: TransferFunctionHeader, intensity_target: f3
         TransferFunctionHeader::Linear | TransferFunctionHeader::Unknown => x,
         TransferFunctionHeader::Srgb => linear_to_srgb_f32(x),
         TransferFunctionHeader::Gamma(g) => {
-            if x <= 1e-7 {
+            let a = x.abs();
+            let v = if a <= 1e-7 {
                 0.0
             } else {
-                x.powf(1e7 / g as f32)
-            }
+                a.powf(g as f32 / 1e7)
+            };
+            v.copysign(x)
         }
         TransferFunctionHeader::Bt709 => {
             let a = x.abs();
-            let v = if a < 0.018_053_97 {
+            let v = if a <= 0.018 {
                 4.5 * a
             } else {
-                1.0992968 * a.powf(0.45) - 0.09929682
+                1.099 * a.powf(0.45) - 0.099
             };
             v.copysign(x)
         }
         TransferFunctionHeader::Dci => {
-            if x <= 1e-7 {
-                0.0
-            } else {
-                x.powf(1.0 / 2.6)
-            }
+            let a = x.abs();
+            let v = if a <= 1e-7 { 0.0 } else { a.powf(1.0 / 2.6) };
+            v.copysign(x)
         }
         TransferFunctionHeader::Pq => {
-            let y = (x * (intensity_target / 10000.0)).max(0.0);
+            let a = x.abs();
+            let y = a * (intensity_target.max(1e-6) / 10000.0);
             let m1 = 2610.0 / 16384.0;
             let m2 = 2523.0 / 4096.0 * 128.0;
             let c1 = 3424.0 / 4096.0;
             let c2 = 2413.0 / 4096.0 * 32.0;
             let c3 = 2392.0 / 4096.0 * 32.0;
             let ym1 = y.powf(m1);
-            ((c1 + c2 * ym1) / (1.0 + c3 * ym1)).powf(m2)
+            let v = ((c1 + c2 * ym1) / (1.0 + c3 * ym1)).powf(m2);
+            v.copysign(x)
         }
         TransferFunctionHeader::Hlg => {
             let a = x.abs();
@@ -2971,19 +3180,23 @@ pub fn apply_inverse_tf(x: f32, tf: TransferFunctionHeader, intensity_target: f3
         TransferFunctionHeader::Linear | TransferFunctionHeader::Unknown => x,
         TransferFunctionHeader::Srgb => srgb_to_linear_f32(x),
         TransferFunctionHeader::Gamma(g) => {
+            if g == 0 {
+                return x;
+            }
             let a = x.abs();
-            if a <= 1e-7 {
+            let v = if a <= 1e-7 {
                 0.0
             } else {
-                a.powf(1e7 / (g as f32)).copysign(x)
-            }
+                a.powf(1e7 / (g as f32))
+            };
+            v.copysign(x)
         }
         TransferFunctionHeader::Bt709 => {
             let a = x.abs();
-            let v = if a < 0.081_242_86 {
+            let v = if a < 0.081 {
                 a / 4.5
             } else {
-                ((a + 0.09929682) / 1.0992968).powf(1.0 / 0.45)
+                ((a + 0.099) / 1.099).powf(1.0 / 0.45)
             };
             v.copysign(x)
         }
@@ -2992,7 +3205,8 @@ pub fn apply_inverse_tf(x: f32, tf: TransferFunctionHeader, intensity_target: f3
             a.powf(2.6).copysign(x)
         }
         TransferFunctionHeader::Pq => {
-            let p = x.clamp(0.0, 1.0);
+            let a = x.abs();
+            let p = a.min(1.0);
             let m1 = 2610.0 / 16384.0;
             let m2 = 2523.0 / 4096.0 * 128.0;
             let c1 = 3424.0 / 4096.0;
@@ -3001,11 +3215,13 @@ pub fn apply_inverse_tf(x: f32, tf: TransferFunctionHeader, intensity_target: f3
             let pm = p.powf(1.0 / m2);
             let num = (pm - c1).max(0.0);
             let den = c2 - c3 * pm;
-            if den <= 1e-7 {
-                1.0
+            let scale = 10000.0 / intensity_target.max(1e-6);
+            let v = if den <= 1e-7 {
+                scale
             } else {
-                (num / den).powf(1.0 / m1) * (10000.0 / intensity_target.max(1.0))
-            }
+                (num / den).powf(1.0 / m1) * scale
+            };
+            v.copysign(x)
         }
         TransferFunctionHeader::Hlg => {
             let a = x.abs();
@@ -3113,6 +3329,9 @@ fn adapt_mat(from_xy: [f32; 2], to_xy: [f32; 2]) -> [f32; 9] {
     let to_w = illuminant_to_xyz(to_xy);
     let from_lms = matmul3vec(&MAT_BRADFORD, &from_w);
     let to_lms = matmul3vec(&MAT_BRADFORD, &to_w);
+    if from_lms.iter().any(|&v| v.abs() < 1e-12) {
+        return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    }
     let mul = [
         to_lms[0] / from_lms[0],
         to_lms[1] / from_lms[1],
@@ -3158,8 +3377,11 @@ fn xyz_to_primaries_mat(p: [[f32; 2]; 3], wp: [f32; 2]) -> [f32; 9] {
     let mut inv = matinv3(&m);
     let w_xyz = illuminant_to_xyz(wp);
     let mul = matmul3vec(&inv, &w_xyz);
+    if mul.iter().any(|&v| v.abs() < 1e-12) {
+        return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    }
     for (idx, val) in inv.iter_mut().enumerate() {
-        *val /= mul[idx % 3];
+        *val /= mul[idx / 3];
     }
     inv
 }
@@ -3203,19 +3425,28 @@ pub fn xyb_to_target_rgb(
     intensity_target: f32,
     colour_encoding: &ColourEncoding,
 ) {
-    let itscale = 255.0 / intensity_target;
+    let safe_intensity_target = intensity_target.max(1e-6);
+    let itscale = 255.0 / safe_intensity_target;
     let ob = oim.opsin_bias;
     let cbrt_ob = ob.map(|v| v.cbrt());
     let inv = oim.inv_mat;
 
-    let (tf, gamut_mat) = match colour_encoding {
-        ColourEncoding::Enum(e) => (
-            e.tf,
-            srgb_to_target_gamut_matrix(e.primaries, e.white_point),
-        ),
+    let (tf, gamut_mat, is_grey) = match colour_encoding {
+        ColourEncoding::Enum(e) => {
+            if e.colour_space == ColourSpace::Grey {
+                (e.tf, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], true)
+            } else {
+                (
+                    e.tf,
+                    srgb_to_target_gamut_matrix(e.primaries, e.white_point),
+                    false,
+                )
+            }
+        }
         ColourEncoding::IccProfile(_) => (
-            TransferFunctionHeader::Srgb,
+            TransferFunctionHeader::Linear,
             [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            false,
         ),
     };
     let is_identity_gamut = gamut_mat == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
@@ -3238,6 +3469,15 @@ pub fn xyb_to_target_rgb(
         let mut g_lin = inv[1][0] * ml + inv[1][1] * mm + inv[1][2] * ms;
         let mut b_lin = inv[2][0] * ml + inv[2][1] * mm + inv[2][2] * ms;
 
+        if is_grey {
+            let luma = 0.2126 * r_lin + 0.7152 * g_lin + 0.0722 * b_lin;
+            let v = apply_forward_tf(luma, tf, safe_intensity_target);
+            xyb[0].data[i] = v;
+            xyb[1].data[i] = v;
+            xyb[2].data[i] = v;
+            continue;
+        }
+
         if !is_identity_gamut {
             let [rt, gt, bt] = matmul3vec(&gamut_mat, &[r_lin, g_lin, b_lin]);
             r_lin = rt;
@@ -3245,9 +3485,9 @@ pub fn xyb_to_target_rgb(
             b_lin = bt;
         }
 
-        xyb[0].data[i] = apply_forward_tf(r_lin, tf, intensity_target);
-        xyb[1].data[i] = apply_forward_tf(g_lin, tf, intensity_target);
-        xyb[2].data[i] = apply_forward_tf(b_lin, tf, intensity_target);
+        xyb[0].data[i] = apply_forward_tf(r_lin, tf, safe_intensity_target);
+        xyb[1].data[i] = apply_forward_tf(g_lin, tf, safe_intensity_target);
+        xyb[2].data[i] = apply_forward_tf(b_lin, tf, safe_intensity_target);
     }
 }
 
@@ -3330,14 +3570,7 @@ pub fn encode_vardct_frame_sections_v2(
     let prec_scale = (1i32 << (9 - extra_precision)) as f64;
 
     let lf_dequant = LfChannelDequantization::default();
-    let lf_corr = LfChannelCorrelation {
-        all_default: false,
-        colour_factor: 84,
-        base_correlation_x: 0.0,
-        base_correlation_b: 0.0,
-        x_factor_lf: 128,
-        b_factor_lf: 128,
-    };
+    let lf_corr = LfChannelCorrelation::default();
     let dequant_set = DequantMatrixSet::default();
     let oim = OpsinInverseMatrix::default();
 
@@ -3424,7 +3657,9 @@ pub fn encode_vardct_frame_sections_v2(
             let dh = dh as usize;
 
             let v_local = block_var[by * bw_total + bx];
-            let hf_mul = if opts.enable_adaptive_quant && v_local > 0.008 && q_clamped >= 50.0 {
+            // Higher `hf_mul` produces finer quantization; allocate finer steps to smooth blocks
+            // and coarser steps to high-variance textured blocks.
+            let hf_mul = if opts.enable_adaptive_quant && v_local <= 0.008 && q_clamped >= 50.0 {
                 2i32
             } else {
                 1i32
@@ -3469,7 +3704,8 @@ pub fn encode_vardct_frame_sections_v2(
             let logbw = bw.trailing_zeros() as usize;
             let logbh = bh.trailing_zeros() as usize;
 
-            for c in 0..3 {
+            // Quantize Y first so B DC can subtract `base_correlation_b * Y` (`1.0 * Y`).
+            for c in [1usize, 0, 2] {
                 let lf_step = lf_scales[c];
                 let mut block = vec![0.0f32; w_px * h_px];
                 for dy in 0..h_px {
@@ -3487,7 +3723,12 @@ pub fn encode_vardct_frame_sections_v2(
                 }
 
                 if bw * bh == 1 {
-                    let q_dc = (block[0] / lf_step).round() as i32;
+                    let mut dc_val = block[0];
+                    if c == 2 {
+                        dc_val -= lf_corr.base_correlation_b
+                            * (dc_grids[1].get(bx, by) as f32 * lf_scales[1]);
+                    }
+                    let q_dc = (dc_val / lf_step).round() as i32;
                     dc_grids[c].set(bx, by, q_dc);
                 } else {
                     let mut llf = vec![0.0f32; bw * bh];
@@ -3500,7 +3741,12 @@ pub fn encode_vardct_frame_sections_v2(
                     dct_2d(&mut llf, bw, bh, DctDirection::Inverse);
                     for y in 0..bh {
                         for x in 0..bw {
-                            let q_dc = (llf[y * bw + x] / lf_step).round() as i32;
+                            let mut dc_val = llf[y * bw + x];
+                            if c == 2 {
+                                dc_val -= lf_corr.base_correlation_b
+                                    * (dc_grids[1].get(bx + x, by + y) as f32 * lf_scales[1]);
+                            }
+                            let q_dc = (dc_val / lf_step).round() as i32;
                             dc_grids[c].set(bx + x, by + y, q_dc);
                         }
                     }
@@ -3599,7 +3845,9 @@ pub fn encode_vardct_frame_sections_v2(
                 }
                 if sum_yy > 1e-5 {
                     let kx = ((sum_xy / sum_yy) * 84.0).round().clamp(-64.0, 64.0) as i32;
-                    let kb = ((sum_by / sum_yy) * 84.0).round().clamp(-64.0, 64.0) as i32;
+                    let kb = (((sum_by / sum_yy) - 1.0) * 84.0)
+                        .round()
+                        .clamp(-64.0, 64.0) as i32;
                     x_from_y_full.set(cx_tile, cy_tile, kx);
                     b_from_y_full.set(cx_tile, cy_tile, kb);
                 }
@@ -3631,9 +3879,11 @@ pub fn encode_vardct_frame_sections_v2(
                         let px = bx * 8 + dx;
                         let py = by * 8 + dy;
                         let cfl_k = if c == 0 {
-                            x_from_y_full.get(px / 64, py / 64) as f32 / 84.0
+                            lf_corr.base_correlation_x
+                                + x_from_y_full.get(bx / 8, by / 8) as f32 / 84.0
                         } else {
-                            b_from_y_full.get(px / 64, py / 64) as f32 / 84.0
+                            lf_corr.base_correlation_b
+                                + b_from_y_full.get(bx / 8, by / 8) as f32 / 84.0
                         };
                         let step = mat[dy * w_px + dx] * mul;
                         let coeff = freq_grids[c].get(px, py) - cfl_k * deq_y_grid.get(px, py);
@@ -3654,7 +3904,7 @@ pub fn encode_vardct_frame_sections_v2(
     let mut lf_global_bw = BitWriter::new();
     lf_dequant.write(&mut lf_global_bw)?;
     quantizer.write(&mut lf_global_bw)?;
-    HfBlockContext::write_single_cluster(&mut lf_global_bw);
+    HfBlockContext::write_two_cluster(&mut lf_global_bw);
     lf_corr.write(&mut lf_global_bw)?;
     lf_global_bw.write_bool(false); // GlobalModular: has_global_tree = false
 
@@ -3678,16 +3928,13 @@ pub fn encode_vardct_frame_sections_v2(
         lz77: opts.lz77,
         residual_multiplier: 1,
     };
-    let mod_opts_zero = ModularEncodeOptions {
-        predictor: Predictor::Zero,
-        ..mod_opts_grad
-    };
 
-    let gmod_ec_count = extra_channels
+    let gmod_ecs: Vec<&ModularGrid> = extra_channels
         .iter()
-        .take_while(|g| g.width <= group_dim && g.height <= group_dim)
-        .count();
-    if !extra_channels.is_empty() {
+        .filter(|g| g.width <= group_dim && g.height <= group_dim)
+        .collect();
+    let gmod_ec_count = gmod_ecs.len();
+    if gmod_ec_count > 0 {
         let header = super::modular::ModularHeader {
             use_global_tree: false,
             wp_params: super::modular::WpHeader::default(),
@@ -3695,18 +3942,15 @@ pub fn encode_vardct_frame_sections_v2(
         };
         header.write(&mut lf_global_bw)?;
         MaConfig::write_single_leaf_tree(&mut lf_global_bw, Predictor::Gradient)?;
+        let gmod_tokens: usize = gmod_ecs.iter().map(|g| g.data.len()).sum();
         let mut enc = EntropyEncoder::single_cluster_with_options(
             1,
             HybridUintConfig::DEFAULT_4_2_0,
             opts.entropy_mode,
-            opts.lz77,
+            opts.lz77 && gmod_tokens >= 256,
         );
-        let dist_multiplier = extra_channels[..gmod_ec_count]
-            .iter()
-            .map(|g| g.width as u32)
-            .max()
-            .unwrap_or(0);
-        for grid in &extra_channels[..gmod_ec_count] {
+        let dist_multiplier = gmod_ecs.iter().map(|g| g.width as u32).max().unwrap_or(0);
+        for grid in &gmod_ecs {
             record_gradient_channel(&mut enc, grid, dist_multiplier);
         }
         enc.finish(&mut lf_global_bw)?;
@@ -3728,7 +3972,12 @@ pub fn encode_vardct_frame_sections_v2(
         let y_sub = dc_grids[1].extract_rect(bx0, by0, lfw_b, lfh_b);
         let x_sub = dc_grids[0].extract_rect(bx0, by0, lfw_b, lfh_b);
         let b_sub = dc_grids[2].extract_rect(bx0, by0, lfw_b, lfh_b);
-        encode_modular_subimage_v2(&mut bw, &[y_sub, x_sub, b_sub], &mod_opts_grad)?;
+        let lf_tokens = y_sub.data.len() + x_sub.data.len() + b_sub.data.len();
+        let lf_opts = ModularEncodeOptions {
+            lz77: opts.lz77 && lf_tokens >= 256,
+            ..mod_opts_grad
+        };
+        encode_modular_subimage_v2(&mut bw, &[y_sub, x_sub, b_sub], &lf_opts)?;
 
         // Collect `block_info_raw` entries for this `LfGroup` in raster order.
         let mut block_entries: Vec<(i32, i32)> = Vec::with_capacity(lfw_b * lfh_b);
@@ -3755,19 +4004,36 @@ pub fn encode_vardct_frame_sections_v2(
             block_info_raw.set(idx, 1, qm);
         }
         let sharpness = sharpness_grid.extract_rect(bx0, by0, lfw_b, lfh_b);
-        encode_modular_subimage_v2(
+        encode_hf_metadata_subimage(
             &mut bw,
-            &[x_from_y, b_from_y, block_info_raw, sharpness],
-            &mod_opts_zero,
+            &x_from_y,
+            &b_from_y,
+            &block_info_raw,
+            &sharpness,
+            opts.entropy_mode,
+            opts.lz77,
         )?;
         lf_group_bws.push(bw);
     }
 
-    // 3. Collect HF coefficient tokens for all `num_groups` pass groups using 1 block cluster (`495` contexts).
+    // 3. Collect HF coefficient tokens for all `num_groups` pass groups using 2 block clusters
+    // (`990` contexts) mapped to 4 entropy clusters:
+    // cluster 0 = Y non_zeros, cluster 1 = X/B non_zeros,
+    // cluster 2 = Y AC residuals, cluster 3 = X/B AC residuals.
     let dct16_natural_order = compute_natural_order((16, 16));
-    let mut hf_enc = EntropyEncoder::single_cluster_with_options(
-        495,
-        HybridUintConfig::DEFAULT_4_2_0,
+    let mut hf_clusters = vec![0u8; 495 * 2];
+    for (ctx, cl) in hf_clusters.iter_mut().enumerate() {
+        *cl = if ctx < 74 {
+            (ctx % 2) as u8
+        } else if ctx < 74 + 458 {
+            2
+        } else {
+            3
+        };
+    }
+    let mut hf_enc = EntropyEncoder::with_options(
+        hf_clusters,
+        vec![HybridUintConfig::DEFAULT_4_2_0; 4],
         opts.entropy_mode,
         false,
     );
@@ -3802,6 +4068,7 @@ pub fn encode_vardct_frame_sections_v2(
 
                 for c_iter in 0..3 {
                     let c = [1usize, 0, 2][c_iter]; // Y, X, B
+                    let block_ctx = if c_iter == 0 { 0u32 } else { 1u32 };
                     let predicted = if by == 0 {
                         if bx == 0 {
                             32
@@ -3818,7 +4085,7 @@ pub fn encode_vardct_frame_sections_v2(
                     } else {
                         predicted
                     };
-                    let non_zeros_ctx = nz_bucket;
+                    let non_zeros_ctx = block_ctx + nz_bucket * 2;
 
                     let ac_order = &order_slice[num_blocks as usize..];
                     let mut ac_vals = Vec::with_capacity(ac_order.len());
@@ -3850,7 +4117,7 @@ pub fn encode_vardct_frame_sections_v2(
                     }
 
                     let mut is_prev_nonzero = (non_zeros <= num_blocks * 4) as u32;
-                    let coeff_ctx_base = 37u32;
+                    let coeff_ctx_base = block_ctx * 458 + 37 * 2;
                     let mut rem_nz = non_zeros;
                     for (idx, &v) in ac_vals.iter().enumerate() {
                         let nz_norm = ((rem_nz - 1) >> num_blocks_log) as usize;
@@ -3895,20 +4162,29 @@ pub fn encode_vardct_frame_sections_v2(
 
     // Since `num_hf_presets == 1`, `ceil(log2(num_hf_presets)) == 0`, so `hfp` takes 0 bits.
 
-    if gmod_ec_count < extra_channels.len() {
+    let group_ecs: Vec<&ModularGrid> = extra_channels
+        .iter()
+        .filter(|g| g.width > group_dim || g.height > group_dim)
+        .collect();
+    if !group_ecs.is_empty() {
         for (g_idx, pg_bw) in pass_group_bws.iter_mut().enumerate() {
             let gx = g_idx % num_cols;
             let gy = g_idx / num_cols;
             let x0 = gx * group_dim;
             let y0 = gy * group_dim;
             let mut tiles = Vec::new();
-            for ec in &extra_channels[gmod_ec_count..] {
+            for ec in &group_ecs {
                 if x0 < ec.width && y0 < ec.height {
                     tiles.push(ec.extract_rect(x0, y0, group_dim, group_dim));
                 }
             }
             if !tiles.is_empty() {
-                encode_modular_subimage_v2(pg_bw, &tiles, &mod_opts_grad)?;
+                let tile_tokens: usize = tiles.iter().map(|g| g.data.len()).sum();
+                let tile_opts = ModularEncodeOptions {
+                    lz77: opts.lz77 && tile_tokens >= 256,
+                    ..mod_opts_grad
+                };
+                encode_modular_subimage_v2(pg_bw, &tiles, &tile_opts)?;
             }
         }
     }
@@ -4040,11 +4316,12 @@ pub fn encode_vardct_frame_sections(
     let num_rows = bh_total.div_ceil(group_dim_blocks);
     let num_groups = num_cols * num_rows;
 
-    let gmod_ec_count = extra_channels
+    let gmod_ecs: Vec<&ModularGrid> = extra_channels
         .iter()
-        .take_while(|g| g.width <= group_dim && g.height <= group_dim)
-        .count();
-    if !extra_channels.is_empty() {
+        .filter(|g| g.width <= group_dim && g.height <= group_dim)
+        .collect();
+    let gmod_ec_count = gmod_ecs.len();
+    if gmod_ec_count > 0 {
         let header = super::modular::ModularHeader {
             use_global_tree: false,
             wp_params: super::modular::WpHeader::default(),
@@ -4053,12 +4330,8 @@ pub fn encode_vardct_frame_sections(
         header.write(&mut lf_global_bw)?;
         MaConfig::write_single_leaf_tree(&mut lf_global_bw, Predictor::Gradient)?;
         let mut enc = EntropyEncoder::single_cluster(1, HybridUintConfig::DEFAULT_4_2_0);
-        let dist_multiplier = extra_channels[..gmod_ec_count]
-            .iter()
-            .map(|g| g.width as u32)
-            .max()
-            .unwrap_or(0);
-        for grid in &extra_channels[..gmod_ec_count] {
+        let dist_multiplier = gmod_ecs.iter().map(|g| g.width as u32).max().unwrap_or(0);
+        for grid in &gmod_ecs {
             record_gradient_channel(&mut enc, grid, dist_multiplier);
         }
         enc.finish(&mut lf_global_bw)?;
@@ -4207,14 +4480,18 @@ pub fn encode_vardct_frame_sections(
     // Note: each pass group starts with `hfp = 0` (`preset_bits` bits), followed by the HF tokens.
     // Since `num_hf_presets == 1`, `ceil(log2(num_hf_presets)) == 0`, so `hfp` takes 0 bits.
 
-    if gmod_ec_count < extra_channels.len() {
+    let group_ecs: Vec<&ModularGrid> = extra_channels
+        .iter()
+        .filter(|g| g.width > group_dim || g.height > group_dim)
+        .collect();
+    if !group_ecs.is_empty() {
         for (g_idx, pg_bw) in pass_group_bws.iter_mut().enumerate() {
             let gx = g_idx % num_cols;
             let gy = g_idx / num_cols;
             let x0 = gx * group_dim;
             let y0 = gy * group_dim;
             let mut tiles = Vec::new();
-            for ec in &extra_channels[gmod_ec_count..] {
+            for ec in &group_ecs {
                 if x0 < ec.width && y0 < ec.height {
                     tiles.push(ec.extract_rect(x0, y0, group_dim, group_dim));
                 }
@@ -4247,6 +4524,70 @@ pub fn encode_vardct_frame_sections(
         }
         Ok(sections)
     }
+}
+
+/// Encodes the 4-channel `HfMetadata` Modular subimage using `Predictor::Zero` for
+/// `x_from_y`, `b_from_y`, and `block_info_raw` (channels `0..=2`), and `Predictor::Gradient`
+/// for the 2D `sharpness` map (channel `3`).
+fn encode_hf_metadata_subimage(
+    bw: &mut BitWriter,
+    x_from_y: &ModularGrid,
+    b_from_y: &ModularGrid,
+    block_info_raw: &ModularGrid,
+    sharpness: &ModularGrid,
+    entropy_mode: JxlEntropyMode,
+    lz77: bool,
+) -> Result<(), JxlError> {
+    let header = super::modular::ModularHeader {
+        use_global_tree: false,
+        wp_params: super::modular::WpHeader::default(),
+        transform: Vec::new(),
+    };
+    header.write(bw)?;
+
+    // 2-leaf MA tree splitting on property 0 (`channel > 2`):
+    // - Left child (`channel == 3`, `sharpness`): ctx 0, `Predictor::Gradient`
+    // - Right child (`channel <= 2`, metadata):   ctx 1, `Predictor::Zero`
+    let mut tree_enc = EntropyEncoder::single_cluster(6, HybridUintConfig::DEFAULT_4_2_0);
+    tree_enc.record_varint(1, 1); // Decision: property = 0 (`channel`), encoded as `property + 1`
+    tree_enc.record_varint(0, pack_signed(2)); // threshold = 2
+    // Leaf 0 (left: sharpness, channel > 2)
+    tree_enc.record_varint(1, 0);
+    tree_enc.record_varint(2, Predictor::Gradient as u32);
+    tree_enc.record_varint(3, 0);
+    tree_enc.record_varint(4, 0);
+    tree_enc.record_varint(5, 0);
+    // Leaf 1 (right: x_from_y, b_from_y, block_info_raw, channel <= 2)
+    tree_enc.record_varint(1, 0);
+    tree_enc.record_varint(2, Predictor::Zero as u32);
+    tree_enc.record_varint(3, 0);
+    tree_enc.record_varint(4, 0);
+    tree_enc.record_varint(5, 0);
+    tree_enc.finish(bw)?;
+
+    let total_tokens = x_from_y.data.len()
+        + b_from_y.data.len()
+        + block_info_raw.data.len()
+        + sharpness.data.len();
+    let dist_multiplier = [x_from_y, b_from_y, block_info_raw, sharpness]
+        .iter()
+        .map(|g| g.width as u32)
+        .max()
+        .unwrap_or(0);
+    let mut enc = EntropyEncoder::with_options(
+        vec![0, 1],
+        vec![HybridUintConfig::DEFAULT_4_2_0; 2],
+        entropy_mode,
+        lz77 && total_tokens >= 256,
+    );
+
+    for grid in [x_from_y, b_from_y, block_info_raw] {
+        for &v in &grid.data {
+            enc.record_varint_with_multiplier(1, pack_signed(v), dist_multiplier);
+        }
+    }
+    record_gradient_channel(&mut enc, sharpness, dist_multiplier);
+    enc.finish(bw)
 }
 
 fn record_gradient_channel(enc: &mut EntropyEncoder, grid: &ModularGrid, dist_multiplier: u32) {
