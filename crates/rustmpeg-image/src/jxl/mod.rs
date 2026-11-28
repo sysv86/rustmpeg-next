@@ -348,7 +348,15 @@ impl JxlFrame {
         layout: JxlPixelLayout,
         data: Vec<u8>,
     ) -> Result<Self, JxlError> {
-        let expected = (width as usize) * (height as usize) * layout.channels();
+        if width == 0 || height == 0 {
+            return Err(JxlError::InvalidConfig(
+                "JxlFrame width and height must be non-zero",
+            ));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(layout.channels()))
+            .ok_or(JxlError::InvalidConfig("JxlFrame dimensions overflow"))?;
         if data.len() != expected {
             return Err(JxlError::InvalidConfig(
                 "data length does not match width * height * channels",
@@ -373,13 +381,25 @@ impl JxlFrame {
         nominal_bits: u8,
         samples: &[u16],
     ) -> Result<Self, JxlError> {
-        let expected = (width as usize) * (height as usize) * layout.channels();
+        if width == 0 || height == 0 {
+            return Err(JxlError::InvalidConfig(
+                "JxlFrame width and height must be non-zero",
+            ));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(layout.channels()))
+            .ok_or(JxlError::InvalidConfig("JxlFrame dimensions overflow"))?;
         if samples.len() != expected || !(9..=16).contains(&nominal_bits) {
             return Err(JxlError::InvalidConfig(
                 "invalid sample count or nominal_bits for 16-bit JxlFrame",
             ));
         }
-        let mut data = Vec::with_capacity(samples.len() * 2);
+        let byte_len = samples
+            .len()
+            .checked_mul(2)
+            .ok_or(JxlError::InvalidConfig("JxlFrame buffer size overflow"))?;
+        let mut data = Vec::with_capacity(byte_len);
         for &s in samples {
             data.extend_from_slice(&s.to_le_bytes());
         }

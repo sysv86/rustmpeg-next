@@ -177,20 +177,55 @@ impl BitDepthHeader {
                 let mantissa_mask = (1u32 << mantissa_bits) - 1;
                 let exp_mask = ((1u32 << (bits_per_sample - 1)) - 1) ^ mantissa_mask;
                 let is_signed = (sample & (1u32 << (bits_per_sample - 1))) != 0;
+                let sign = u32::from(is_signed);
                 let mantissa = sample & mantissa_mask;
                 let exp = ((sample & exp_mask) >> mantissa_bits) as i32;
-                if exp == 0 && mantissa == 0 {
-                    return if is_signed { -0.0 } else { 0.0 };
-                }
-                let unbiased_exp = exp - ((1i32 << (exp_bits - 1)) - 1);
+                let max_exp = (1i32 << exp_bits) - 1;
+                let bias = (1i32 << (exp_bits - 1)) - 1;
                 let f32_mant_bits = 23u32;
+
+                if exp == 0 && mantissa == 0 {
+                    return f32::from_bits(sign << 31);
+                }
+                if exp == max_exp {
+                    let f32_mant = if mantissa == 0 {
+                        0
+                    } else if mantissa_bits <= f32_mant_bits {
+                        mantissa << (f32_mant_bits - mantissa_bits)
+                    } else {
+                        (mantissa >> (mantissa_bits - f32_mant_bits)) | 1
+                    };
+                    return f32::from_bits((sign << 31) | (0xffu32 << 23) | f32_mant);
+                }
+                if exp == 0 {
+                    if exp_bits == 8 {
+                        let f32_mant = if mantissa_bits <= f32_mant_bits {
+                            mantissa << (f32_mant_bits - mantissa_bits)
+                        } else {
+                            mantissa >> (mantissa_bits - f32_mant_bits)
+                        };
+                        return f32::from_bits((sign << 31) | f32_mant);
+                    }
+                    let msb = 31 - mantissa.leading_zeros();
+                    let shift = mantissa_bits - msb;
+                    let norm_mant = (mantissa << shift) & mantissa_mask;
+                    let unbiased_exp = (1 - bias) - (shift as i32);
+                    let f32_exp = (unbiased_exp + 127) as u32;
+                    let f32_mant = if mantissa_bits <= f32_mant_bits {
+                        norm_mant << (f32_mant_bits - mantissa_bits)
+                    } else {
+                        norm_mant >> (mantissa_bits - f32_mant_bits)
+                    };
+                    return f32::from_bits((sign << 31) | (f32_exp << 23) | f32_mant);
+                }
+
+                let unbiased_exp = exp - bias;
                 let f32_mant = if mantissa_bits < f32_mant_bits {
                     mantissa << (f32_mant_bits - mantissa_bits)
                 } else {
                     mantissa >> (mantissa_bits - f32_mant_bits)
                 };
                 let f32_exp = (unbiased_exp + 127).clamp(0, 255) as u32;
-                let sign = u32::from(is_signed);
                 f32::from_bits((sign << 31) | (f32_exp << 23) | f32_mant)
             }
         }
@@ -356,6 +391,9 @@ impl ExtraChannelInfo {
             U32Specifier::c(4),
             U32Specifier::u(1, 3),
         )?;
+        if dim_shift > 3 {
+            return Err(JxlError::InvalidBitstream("ExtraChannelInfo dim_shift > 3"));
+        }
         let name = reader.read_name()?;
         let ty = match raw_ty {
             0 => ExtraChannelType::Alpha {
@@ -379,7 +417,11 @@ impl ExtraChannelInfo {
                 )?,
             },
             6 => ExtraChannelType::Thermal,
-            15 => ExtraChannelType::NonOptional,
+            15 => {
+                return Err(JxlError::Unsupported(
+                    "unknown non-optional ExtraChannelType",
+                ));
+            }
             16 => ExtraChannelType::Optional,
             _ => {
                 return Err(JxlError::InvalidBitstream("unknown ExtraChannelType enum"));
@@ -622,7 +664,7 @@ impl TransferFunctionHeader {
     fn parse(reader: &mut BitReader<'_>) -> Result<Self, JxlError> {
         if reader.read_bool()? {
             let g = reader.read_bits(24)?;
-            if g == 0 || g > 10_000_000 {
+            if g == 0 || g > 10_000_000 || u64::from(g) * 8192 < 10_000_000 {
                 return Err(JxlError::InvalidBitstream("invalid custom gamma value"));
             }
             Ok(Self::Gamma(g))
@@ -775,6 +817,11 @@ impl ColourEncoding {
         if want_icc {
             return Ok(Self::IccProfile(colour_space));
         }
+        if colour_space == ColourSpace::Unknown {
+            return Err(JxlError::InvalidBitstream(
+                "Unknown ColourSpace without ICC profile",
+            ));
+        }
         let white_point = if colour_space == ColourSpace::Xyb {
             WhitePoint::D65
         } else {
@@ -785,7 +832,16 @@ impl ColourEncoding {
         } else {
             Primaries::parse(reader)?
         };
-        let tf = TransferFunctionHeader::parse(reader)?;
+        let tf = if colour_space == ColourSpace::Xyb {
+            TransferFunctionHeader::Gamma(3_333_333)
+        } else {
+            TransferFunctionHeader::parse(reader)?
+        };
+        if tf == TransferFunctionHeader::Unknown {
+            return Err(JxlError::InvalidBitstream(
+                "Unknown TransferFunction without ICC profile",
+            ));
+        }
         let rendering_intent = RenderingIntent::from_raw(reader.read_enum_raw()?)?;
         Ok(Self::Enum(EnumColourEncoding {
             colour_space,
@@ -817,7 +873,9 @@ impl ColourEncoding {
                 if !matches!(e.colour_space, ColourSpace::Xyb | ColourSpace::Grey) {
                     e.primaries.write(writer)?;
                 }
-                e.tf.write(writer)?;
+                if e.colour_space != ColourSpace::Xyb {
+                    e.tf.write(writer)?;
+                }
                 writer.write_enum_raw(e.rendering_intent as u32)
             }
         }
@@ -946,6 +1004,26 @@ impl OpsinInverseMatrix {
             quant_bias_numerator,
         })
     }
+
+    fn write(&self, writer: &mut BitWriter) -> Result<(), JxlError> {
+        if *self == Self::default() {
+            writer.write_bool(true);
+            return Ok(());
+        }
+        writer.write_bool(false);
+        for row in &self.inv_mat {
+            for &cell in row {
+                writer.write_f16(cell)?;
+            }
+        }
+        for &b in &self.opsin_bias {
+            writer.write_f16(b)?;
+        }
+        for &q in &self.quant_bias {
+            writer.write_f16(q)?;
+        }
+        writer.write_f16(self.quant_bias_numerator)
+    }
 }
 
 /// Animation timing header (`AnimationHeader` in ISO/IEC 18181-1 Annex D.3.3).
@@ -1066,7 +1144,342 @@ impl PreviewHeader {
         };
         Ok(Self { width, height })
     }
+
+    fn write(&self, writer: &mut BitWriter) -> Result<(), JxlError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(JxlError::InvalidConfig(
+                "PreviewHeader dimensions must be non-zero",
+            ));
+        }
+        let div8_d0 = U32Specifier::c(16);
+        let div8_d1 = U32Specifier::c(32);
+        let div8_d2 = U32Specifier::u(1, 5);
+        let div8_d3 = U32Specifier::u(33, 9);
+        if self.width.is_multiple_of(8)
+            && self.height.is_multiple_of(8)
+            && (self.width / 8) <= 544
+            && (self.height / 8) <= 544
+        {
+            writer.write_bool(true);
+            writer.write_u32(self.height / 8, div8_d0, div8_d1, div8_d2, div8_d3)?;
+            if self.width == self.height {
+                writer.write_bits(3, 1);
+            } else {
+                writer.write_bits(3, 0);
+                writer.write_u32(self.width / 8, div8_d0, div8_d1, div8_d2, div8_d3)?;
+            }
+            return Ok(());
+        }
+        writer.write_bool(false);
+        let d0 = U32Specifier::u(1, 6);
+        let d1 = U32Specifier::u(65, 8);
+        let d2 = U32Specifier::u(321, 10);
+        let d3 = U32Specifier::u(1345, 12);
+        writer.write_u32(self.height, d0, d1, d2, d3)?;
+        if self.width == self.height {
+            writer.write_bits(3, 1);
+        } else {
+            writer.write_bits(3, 0);
+            writer.write_u32(self.width, d0, d1, d2, d3)?;
+        }
+        Ok(())
+    }
 }
+
+/// Default 2x upsampling kernel weights (ISO/IEC 18181-1 Table D.6).
+#[allow(clippy::excessive_precision)]
+pub const DEFAULT_UPSAMPLING2_WEIGHTS: [f32; 15] = [
+    -0.01716200,
+    -0.03452303,
+    -0.04022174,
+    -0.02921014,
+    -0.00624645,
+    0.14111091,
+    0.28896755,
+    0.00278718,
+    -0.01610267,
+    0.56661550,
+    0.03777607,
+    -0.01986694,
+    -0.03144731,
+    -0.01185068,
+    -0.00213539,
+];
+
+/// Default 4x upsampling kernel weights (ISO/IEC 18181-1 Table D.7).
+#[allow(clippy::excessive_precision)]
+pub const DEFAULT_UPSAMPLING4_WEIGHTS: [f32; 55] = [
+    -0.02419067,
+    -0.03491987,
+    -0.03693351,
+    -0.03094285,
+    -0.00529785,
+    -0.01663432,
+    -0.03556863,
+    -0.03888905,
+    -0.03516850,
+    -0.00989469,
+    0.23651958,
+    0.33392945,
+    -0.01073543,
+    -0.01313181,
+    -0.03556694,
+    0.13048175,
+    0.40103025,
+    0.03951150,
+    -0.02077584,
+    0.46914198,
+    -0.00209270,
+    -0.01484589,
+    -0.04064806,
+    0.18942530,
+    0.56279892,
+    0.06674400,
+    -0.02335494,
+    -0.03551682,
+    -0.00754830,
+    -0.02267919,
+    -0.02363578,
+    0.00315804,
+    -0.03399098,
+    -0.01359519,
+    -0.00091653,
+    -0.00335467,
+    -0.01163294,
+    -0.01610294,
+    -0.00974088,
+    -0.00191622,
+    -0.01095446,
+    -0.03198464,
+    -0.04455121,
+    -0.02799790,
+    -0.00645912,
+    0.06390599,
+    0.22963888,
+    0.00630981,
+    -0.01897349,
+    0.67537268,
+    0.08483369,
+    -0.02534994,
+    -0.02205197,
+    -0.01667999,
+    -0.00384443,
+];
+
+/// Default 8x upsampling kernel weights (ISO/IEC 18181-1 Table D.8).
+#[allow(clippy::excessive_precision)]
+pub const DEFAULT_UPSAMPLING8_WEIGHTS: [f32; 210] = [
+    -0.02928613,
+    -0.03706353,
+    -0.03783812,
+    -0.03324558,
+    -0.00447632,
+    -0.02519406,
+    -0.03752601,
+    -0.03901508,
+    -0.03663285,
+    -0.00646649,
+    -0.02066407,
+    -0.03838633,
+    -0.04002101,
+    -0.03900035,
+    -0.00901973,
+    -0.01626393,
+    -0.03954148,
+    -0.04046620,
+    -0.03979621,
+    -0.01224485,
+    0.29895328,
+    0.35757708,
+    -0.02447552,
+    -0.01081748,
+    -0.04314594,
+    0.23903219,
+    0.41119301,
+    -0.00573046,
+    -0.01450239,
+    -0.04246845,
+    0.17567618,
+    0.45220643,
+    0.02287757,
+    -0.01936783,
+    -0.03583255,
+    0.11572472,
+    0.47416733,
+    0.06284440,
+    -0.02685066,
+    0.42720050,
+    -0.02248939,
+    -0.01155273,
+    -0.04562755,
+    0.28689496,
+    0.49093869,
+    -0.00007891,
+    -0.01545926,
+    -0.04562659,
+    0.21238920,
+    0.53980934,
+    0.03369474,
+    -0.02070211,
+    -0.03866988,
+    0.14229550,
+    0.56593398,
+    0.08045181,
+    -0.02888298,
+    -0.03680918,
+    -0.00542229,
+    -0.02920477,
+    -0.02788574,
+    -0.02118180,
+    -0.03942402,
+    -0.00775547,
+    -0.02433614,
+    -0.03193943,
+    -0.02030828,
+    -0.04044014,
+    -0.01074016,
+    -0.01930822,
+    -0.03620399,
+    -0.01974125,
+    -0.03919545,
+    -0.01456093,
+    -0.00045072,
+    -0.00360110,
+    -0.01020207,
+    -0.01231907,
+    -0.00638988,
+    -0.00071592,
+    -0.00279122,
+    -0.00957115,
+    -0.01288327,
+    -0.00730937,
+    -0.00107783,
+    -0.00210156,
+    -0.00890705,
+    -0.01317668,
+    -0.00813895,
+    -0.00153491,
+    -0.02128481,
+    -0.04173044,
+    -0.04831487,
+    -0.03293190,
+    -0.00525260,
+    -0.01720322,
+    -0.04052736,
+    -0.05045706,
+    -0.03607317,
+    -0.00738030,
+    -0.01341764,
+    -0.03965629,
+    -0.05151616,
+    -0.03814886,
+    -0.01005819,
+    0.18968273,
+    0.33063684,
+    -0.01300105,
+    -0.01372950,
+    -0.04017465,
+    0.13727832,
+    0.36402234,
+    0.01027890,
+    -0.01832107,
+    -0.03365072,
+    0.08734506,
+    0.38194295,
+    0.04338228,
+    -0.02525993,
+    0.56408126,
+    0.00458352,
+    -0.01648227,
+    -0.04887868,
+    0.24585519,
+    0.62026135,
+    0.04314807,
+    -0.02213737,
+    -0.04158014,
+    0.16637289,
+    0.65027023,
+    0.09621636,
+    -0.03101388,
+    -0.04082742,
+    -0.00904519,
+    -0.02790922,
+    -0.02117818,
+    0.00798662,
+    -0.03995711,
+    -0.01243427,
+    -0.02231705,
+    -0.02946266,
+    0.00992055,
+    -0.03600283,
+    -0.01684920,
+    -0.00111684,
+    -0.00411204,
+    -0.01297130,
+    -0.01723725,
+    -0.01022545,
+    -0.00165306,
+    -0.00313110,
+    -0.01218016,
+    -0.01763266,
+    -0.01125620,
+    -0.00231663,
+    -0.01374149,
+    -0.03797620,
+    -0.05142937,
+    -0.03117307,
+    -0.00581914,
+    -0.01064003,
+    -0.03608089,
+    -0.05272168,
+    -0.03375670,
+    -0.00795586,
+    0.09628104,
+    0.27129991,
+    -0.00353779,
+    -0.01734151,
+    -0.03153981,
+    0.05686230,
+    0.28500998,
+    0.02230594,
+    -0.02374955,
+    0.68214326,
+    0.05018048,
+    -0.02320852,
+    -0.04383616,
+    0.18459474,
+    0.71517975,
+    0.10805613,
+    -0.03263677,
+    -0.03637639,
+    -0.01394373,
+    -0.02511203,
+    -0.01728636,
+    0.05407331,
+    -0.02867568,
+    -0.01893131,
+    -0.00240854,
+    -0.00446511,
+    -0.01636187,
+    -0.02377053,
+    -0.01522848,
+    -0.00333334,
+    -0.00819975,
+    -0.02964169,
+    -0.04499287,
+    -0.02745350,
+    -0.00612408,
+    0.02727416,
+    0.19446600,
+    0.00159832,
+    -0.02232473,
+    0.74982506,
+    0.11452620,
+    -0.03348048,
+    -0.01605681,
+    -0.02070339,
+    -0.00458223,
+];
 
 /// Image metadata bundle (`ImageMetadata` in ISO/IEC 18181-1 Annex D.3).
 #[derive(Debug, Clone, PartialEq)]
@@ -1093,6 +1506,12 @@ pub struct ImageMetadata {
     pub tone_mapping: ToneMapping,
     /// Opsin inverse matrix for XYB decoding.
     pub opsin_inverse_matrix: OpsinInverseMatrix,
+    /// Custom 2x upsampling weights (15 unique kernel entries).
+    pub upsampling2_weights: [f32; 15],
+    /// Custom 4x upsampling weights (55 unique kernel entries).
+    pub upsampling4_weights: [f32; 55],
+    /// Custom 8x upsampling weights (210 unique kernel entries).
+    pub upsampling8_weights: [f32; 210],
 }
 
 impl Default for ImageMetadata {
@@ -1109,6 +1528,9 @@ impl Default for ImageMetadata {
             colour_encoding: ColourEncoding::default(),
             tone_mapping: ToneMapping::default(),
             opsin_inverse_matrix: OpsinInverseMatrix::default(),
+            upsampling2_weights: DEFAULT_UPSAMPLING2_WEIGHTS,
+            upsampling4_weights: DEFAULT_UPSAMPLING4_WEIGHTS,
+            upsampling8_weights: DEFAULT_UPSAMPLING8_WEIGHTS,
         }
     }
 }
@@ -1179,18 +1601,18 @@ impl ImageMetadata {
             }
             let cw_mask = reader.read_bits(3)?;
             if (cw_mask & 1) != 0 {
-                for _ in 0..15 {
-                    let _ = reader.read_f16()?;
+                for w in &mut meta.upsampling2_weights {
+                    *w = reader.read_f16()?;
                 }
             }
             if (cw_mask & 2) != 0 {
-                for _ in 0..55 {
-                    let _ = reader.read_f16()?;
+                for w in &mut meta.upsampling4_weights {
+                    *w = reader.read_f16()?;
                 }
             }
             if (cw_mask & 4) != 0 {
-                for _ in 0..210 {
-                    let _ = reader.read_f16()?;
+                for w in &mut meta.upsampling8_weights {
+                    *w = reader.read_f16()?;
                 }
             }
         }
@@ -1199,56 +1621,97 @@ impl ImageMetadata {
 
     /// Writes `ImageMetadata` to `writer`.
     pub fn write(&self, writer: &mut BitWriter) -> Result<(), JxlError> {
-        let is_all_default = *self == Self::default();
-        if is_all_default {
-            writer.write_bool(true); // all_default = true
-            writer.write_bool(true); // default_m = true
-            return Ok(());
-        }
-        writer.write_bool(false); // all_default = false
         let need_extra = self.orientation != 1
             || self.intrinsic_size.is_some()
             || self.preview.is_some()
             || self.animation.is_some()
             || self.tone_mapping != ToneMapping::default();
-        writer.write_bool(need_extra);
-        if need_extra {
-            writer.write_bits(3, self.orientation.saturating_sub(1));
-            if let Some(intr) = &self.intrinsic_size {
-                writer.write_bool(true);
-                intr.write(writer)?;
-            } else {
-                writer.write_bool(false);
+        let main_all_default = !need_extra
+            && self.bit_depth == BitDepthHeader::default()
+            && self.modular_16bit_buffers
+            && self.ec_info.is_empty()
+            && self.xyb_encoded
+            && self.colour_encoding == ColourEncoding::default();
+
+        if main_all_default {
+            writer.write_bool(true); // all_default = true
+        } else {
+            writer.write_bool(false); // all_default = false
+            writer.write_bool(need_extra);
+            if need_extra {
+                writer.write_bits(3, self.orientation.saturating_sub(1));
+                if let Some(intr) = &self.intrinsic_size {
+                    writer.write_bool(true);
+                    intr.write(writer)?;
+                } else {
+                    writer.write_bool(false);
+                }
+                if let Some(prev) = &self.preview {
+                    writer.write_bool(true);
+                    prev.write(writer)?;
+                } else {
+                    writer.write_bool(false);
+                }
+                if let Some(anim) = &self.animation {
+                    writer.write_bool(true);
+                    anim.write(writer)?;
+                } else {
+                    writer.write_bool(false);
+                }
             }
-            writer.write_bool(false); // have_preview = false
-            if let Some(anim) = &self.animation {
-                writer.write_bool(true);
-                anim.write(writer)?;
-            } else {
-                writer.write_bool(false);
+            self.bit_depth.write(writer)?;
+            writer.write_bool(self.modular_16bit_buffers);
+            let num_extra = u32::try_from(self.ec_info.len())
+                .map_err(|_| JxlError::InvalidConfig("too many extra channels"))?;
+            writer.write_u32(
+                num_extra,
+                U32Specifier::c(0),
+                U32Specifier::c(1),
+                U32Specifier::u(2, 4),
+                U32Specifier::u(1, 12),
+            )?;
+            for ec in &self.ec_info {
+                ec.write(writer)?;
+            }
+            writer.write_bool(self.xyb_encoded);
+            self.colour_encoding.write(writer)?;
+            if need_extra {
+                self.tone_mapping.write(writer)?;
+            }
+            writer.write_u64(0); // extensions = 0
+        }
+
+        let custom_opsin =
+            self.xyb_encoded && self.opsin_inverse_matrix != OpsinInverseMatrix::default();
+        let custom_w2 = self.upsampling2_weights != DEFAULT_UPSAMPLING2_WEIGHTS;
+        let custom_w4 = self.upsampling4_weights != DEFAULT_UPSAMPLING4_WEIGHTS;
+        let custom_w8 = self.upsampling8_weights != DEFAULT_UPSAMPLING8_WEIGHTS;
+        let default_m = !custom_opsin && !custom_w2 && !custom_w4 && !custom_w8;
+
+        writer.write_bool(default_m);
+        if !default_m {
+            if self.xyb_encoded {
+                self.opsin_inverse_matrix.write(writer)?;
+            }
+            let cw_mask =
+                u32::from(custom_w2) | (u32::from(custom_w4) << 1) | (u32::from(custom_w8) << 2);
+            writer.write_bits(3, cw_mask);
+            if custom_w2 {
+                for &w in &self.upsampling2_weights {
+                    writer.write_f16(w)?;
+                }
+            }
+            if custom_w4 {
+                for &w in &self.upsampling4_weights {
+                    writer.write_f16(w)?;
+                }
+            }
+            if custom_w8 {
+                for &w in &self.upsampling8_weights {
+                    writer.write_f16(w)?;
+                }
             }
         }
-        self.bit_depth.write(writer)?;
-        writer.write_bool(self.modular_16bit_buffers);
-        let num_extra = u32::try_from(self.ec_info.len())
-            .map_err(|_| JxlError::InvalidConfig("too many extra channels"))?;
-        writer.write_u32(
-            num_extra,
-            U32Specifier::c(0),
-            U32Specifier::c(1),
-            U32Specifier::u(2, 4),
-            U32Specifier::u(1, 12),
-        )?;
-        for ec in &self.ec_info {
-            ec.write(writer)?;
-        }
-        writer.write_bool(self.xyb_encoded);
-        self.colour_encoding.write(writer)?;
-        if need_extra {
-            self.tone_mapping.write(writer)?;
-        }
-        writer.write_u64(0); // extensions = 0
-        writer.write_bool(true); // default_m = true
         Ok(())
     }
 }
@@ -1305,19 +1768,19 @@ fn skip_extensions(reader: &mut BitReader<'_>) -> Result<(), JxlError> {
     if ext_bits == 0 {
         return Ok(());
     }
-    let mut lengths = Vec::with_capacity(ext_bits.count_ones() as usize);
+    let mut total_bits = 0u64;
     for _ in 0..64 {
         if (ext_bits & 1) != 0 {
-            lengths.push(reader.read_u64()?);
+            let len = reader.read_u64()?;
+            total_bits = total_bits
+                .checked_add(len)
+                .ok_or(JxlError::LimitExceeded("extension bit length overflow"))?;
         }
         ext_bits >>= 1;
     }
-    for len in lengths {
-        let bits = usize::try_from(len)
-            .map_err(|_| JxlError::LimitExceeded("extension bit length overflow"))?;
-        reader.skip_bits(bits)?;
-    }
-    Ok(())
+    let skip = usize::try_from(total_bits)
+        .map_err(|_| JxlError::LimitExceeded("extension bit length overflow"))?;
+    reader.skip_bits(skip)
 }
 
 // ============================================================================
@@ -1336,18 +1799,19 @@ pub fn read_icc(reader: &mut BitReader<'_>) -> Result<Vec<u8>, JxlError> {
     }
     let mut decoder = EntropyDecoder::parse(reader, 41)?;
     let enc_len = enc_size as usize;
-    let mut encoded = vec![0u8; enc_len];
+    let mut encoded = Vec::with_capacity(enc_len.min(1024));
     let mut b1 = 0u8;
     let mut b2 = 0u8;
     decoder.begin(reader)?;
-    for (idx, slot) in encoded.iter_mut().enumerate() {
+    for idx in 0..enc_len {
         let sym = decoder.read_varint(reader, icc_context(idx, b1, b2))?;
         if sym >= 256 {
             return Err(JxlError::InvalidBitstream("ICC stream byte symbol >= 256"));
         }
-        *slot = sym as u8;
+        let byte = sym as u8;
+        encoded.push(byte);
         b2 = b1;
-        b1 = *slot;
+        b1 = byte;
     }
     decoder.finalize()?;
     decode_icc(&encoded)
@@ -1375,7 +1839,7 @@ pub fn encode_icc(icc_bytes: &[u8]) -> Vec<u8> {
     let header_size = output_size.min(128);
     let mut header_data = vec![0u8; header_size];
     for idx in 0..header_size {
-        let p = predict_icc_header(idx, output_size as u32, &header_data);
+        let p = predict_icc_header(idx, output_size as u32, icc_bytes);
         header_data[idx] = icc_bytes[idx].wrapping_sub(p);
     }
 
@@ -1435,18 +1899,26 @@ fn icc_context(idx: usize, b1: u8, b2: u8) -> u32 {
 
 fn read_icc_varint(cursor: &mut Cursor<&[u8]>) -> Result<u64, JxlError> {
     let mut value = 0u64;
-    let mut shift = 0u32;
     let mut b = 0u8;
-    while shift < 63 {
+    for i in 0..9u32 {
         cursor
             .read_exact(std::slice::from_mut(&mut b))
             .map_err(|_| JxlError::InvalidBitstream("truncated ICC varint"))?;
-        value |= u64::from(b & 0x7f) << shift;
+        value |= u64::from(b & 0x7f) << (7 * i);
         if (b & 0x80) == 0 {
-            break;
+            return Ok(value);
         }
-        shift += 7;
     }
+    cursor
+        .read_exact(std::slice::from_mut(&mut b))
+        .map_err(|_| JxlError::InvalidBitstream("truncated ICC varint (10th byte)"))?;
+    if (b & 0x80) != 0 {
+        return Err(JxlError::InvalidBitstream("ICC varint exceeds 10 bytes"));
+    }
+    if (b & 0x7e) != 0 {
+        return Err(JxlError::InvalidBitstream("ICC varint overflows u64"));
+    }
+    value |= u64::from(b & 0x01) << 63;
     Ok(value)
 }
 
@@ -1475,39 +1947,19 @@ fn predict_icc_header(idx: usize, output_size: u32, header: &[u8]) -> u8 {
     }
 }
 
-fn icc_shuffle2(bytes: &[u8]) -> Vec<u8> {
-    let len = bytes.len();
-    let mut out = Vec::with_capacity(len);
-    let height = len / 2;
-    let odd = len % 2;
-    for idx in 0..height {
-        out.push(bytes[idx]);
-        out.push(bytes[idx + height + odd]);
-    }
-    if odd != 0 {
-        out.push(bytes[height]);
-    }
-    out
-}
-
-fn icc_shuffle4(bytes: &[u8]) -> Vec<u8> {
-    let len = bytes.len();
-    let mut out = Vec::with_capacity(len);
-    let step = len / 4;
-    let wide_count = len % 4;
-    for idx in 0..step {
-        let mut base = idx;
-        for _ in 0..wide_count {
-            out.push(bytes[base]);
-            base += step + 1;
+fn icc_shuffle(bytes: &[u8], width: usize) -> Vec<u8> {
+    let size = bytes.len();
+    let height = size.div_ceil(width);
+    let mut out = Vec::with_capacity(size);
+    let mut s = 0usize;
+    let mut j = 0usize;
+    for _ in 0..size {
+        out.push(bytes[j]);
+        j += height;
+        if j >= size {
+            s += 1;
+            j = s;
         }
-        for _ in wide_count..4 {
-            out.push(bytes[base]);
-            base += step;
-        }
-    }
-    for idx in 1..=wide_count {
-        out.push(bytes[(step + 1) * idx - 1]);
     }
     out
 }
@@ -1527,14 +1979,18 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
     let output_size = read_icc_varint(&mut tmp)?;
     let commands_size = read_icc_varint(&mut tmp)?;
     let offset = tmp.position();
-    if offset + commands_size > stream.len() as u64 {
+    let commands_end = offset
+        .checked_add(commands_size)
+        .ok_or(JxlError::InvalidBitstream("ICC commands_size overflow"))?;
+    if commands_end > stream.len() as u64 {
         return Err(JxlError::InvalidBitstream("invalid ICC commands_size"));
     }
     if output_size > (1u64 << 24) {
         return Err(JxlError::LimitExceeded("ICC output_size too large"));
     }
+    let output_size_usize = output_size as usize;
     let (commands, data) = stream[offset as usize..].split_at(commands_size as usize);
-    let header_size = output_size.min(128) as usize;
+    let header_size = output_size_usize.min(128);
     if data.len() < header_size {
         return Err(JxlError::InvalidBitstream(
             "ICC data stream shorter than header",
@@ -1542,13 +1998,18 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
     }
     let (header_data, mut data) = data.split_at(header_size);
     let mut commands_stream = Cursor::new(commands);
-    let mut out = Vec::with_capacity(output_size as usize);
+    let mut out = Vec::with_capacity(output_size_usize.min(4096));
 
     for (idx, &e) in header_data.iter().enumerate() {
-        let p = predict_icc_header(idx, output_size as u32, header_data);
+        let p = predict_icc_header(idx, output_size as u32, &out);
         out.push(p.wrapping_add(e));
     }
     if output_size <= 128 {
+        if !commands.is_empty() || !data.is_empty() {
+            return Err(JxlError::InvalidBitstream(
+                "unconsumed ICC commands or data",
+            ));
+        }
         return Ok(out);
     }
 
@@ -1557,18 +2018,25 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
         if (output_size - 128) / 12 < num_tags {
             return Err(JxlError::InvalidBitstream("ICC num_tags too large"));
         }
-        let num_tags = num_tags as u32;
+        let num_tags = u32::try_from(num_tags)
+            .map_err(|_| JxlError::InvalidBitstream("ICC num_tags exceeds u32"))?;
         out.extend_from_slice(&num_tags.to_be_bytes());
-        let mut prev_tagstart = num_tags * 12 + 128;
+        let mut prev_tagstart = num_tags
+            .checked_mul(12)
+            .and_then(|v| v.checked_add(128))
+            .ok_or(JxlError::InvalidBitstream("ICC tagstart overflow"))?;
         let mut prev_tagsize = 0u32;
 
         loop {
+            if out.len() > output_size_usize {
+                return Err(JxlError::InvalidBitstream("ICC output exceeds output_size"));
+            }
             let mut command = 0u8;
             if commands_stream
                 .read_exact(std::slice::from_mut(&mut command))
                 .is_err()
             {
-                return Ok(out);
+                break;
             }
             let tagcode = command & 63;
             let tag = match tagcode {
@@ -1585,12 +2053,16 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
                 _ => return Err(JxlError::InvalidBitstream("invalid ICC tagcode")),
             };
             let tagstart = if (command & 64) == 0 {
-                prev_tagstart + prev_tagsize
+                prev_tagstart
+                    .checked_add(prev_tagsize)
+                    .ok_or(JxlError::InvalidBitstream("ICC tagstart overflow"))?
             } else {
-                read_icc_varint(&mut commands_stream)? as u32
+                u32::try_from(read_icc_varint(&mut commands_stream)?)
+                    .map_err(|_| JxlError::InvalidBitstream("ICC tagstart exceeds u32"))?
             };
             let tagsize = match tag {
-                _ if (command & 128) != 0 => read_icc_varint(&mut commands_stream)? as u32,
+                _ if (command & 128) != 0 => u32::try_from(read_icc_varint(&mut commands_stream)?)
+                    .map_err(|_| JxlError::InvalidBitstream("ICC tagsize exceeds u32"))?,
                 b"rXYZ" | b"gXYZ" | b"bXYZ" | b"kXYZ" | b"wtpt" | b"bkpt" | b"lumi" => 20,
                 _ => prev_tagsize,
             };
@@ -1610,12 +2082,21 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
                     out.extend_from_slice(&tagsize.to_be_bytes());
                 }
             } else if tagcode == 3 {
+                let g_start = tagstart
+                    .checked_add(tagsize)
+                    .ok_or(JxlError::InvalidBitstream("ICC gXYZ tagstart overflow"))?;
+                let b_start = g_start
+                    .checked_add(tagsize)
+                    .ok_or(JxlError::InvalidBitstream("ICC bXYZ tagstart overflow"))?;
                 out.extend_from_slice(b"gXYZ");
-                out.extend_from_slice(&(tagstart + tagsize).to_be_bytes());
+                out.extend_from_slice(&g_start.to_be_bytes());
                 out.extend_from_slice(&tagsize.to_be_bytes());
                 out.extend_from_slice(b"bXYZ");
-                out.extend_from_slice(&(tagstart + tagsize * 2).to_be_bytes());
+                out.extend_from_slice(&b_start.to_be_bytes());
                 out.extend_from_slice(&tagsize.to_be_bytes());
+            }
+            if out.len() > output_size_usize {
+                return Err(JxlError::InvalidBitstream("ICC output exceeds output_size"));
             }
         }
     }
@@ -1625,9 +2106,12 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
         .read_exact(std::slice::from_mut(&mut command))
         .is_ok()
     {
+        if out.len() > output_size_usize {
+            return Err(JxlError::InvalidBitstream("ICC output exceeds output_size"));
+        }
         match command {
             1 => {
-                let num = read_icc_varint(&mut commands_stream)? as usize;
+                let num = usize::try_from(read_icc_varint(&mut commands_stream)?).map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
                 if num > data.len() {
                     return Err(JxlError::InvalidBitstream("ICC literal run out of bounds"));
                 }
@@ -1636,17 +2120,14 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
                 out.extend_from_slice(bytes);
             }
             2 | 3 => {
-                let num = read_icc_varint(&mut commands_stream)? as usize;
+                let num = usize::try_from(read_icc_varint(&mut commands_stream)?).map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
                 if num > data.len() {
                     return Err(JxlError::InvalidBitstream("ICC shuffle run out of bounds"));
                 }
                 let (bytes, rest) = data.split_at(num);
                 data = rest;
-                let shuffled = if command == 2 {
-                    icc_shuffle2(bytes)
-                } else {
-                    icc_shuffle4(bytes)
-                };
+                let width = if command == 2 { 2 } else { 4 };
+                let shuffled = icc_shuffle(bytes, width);
                 out.extend_from_slice(&shuffled);
             }
             4 => {
@@ -1664,7 +2145,7 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
                 let stride = if (flags & 16) == 0 {
                     width
                 } else {
-                    let s = read_icc_varint(&mut commands_stream)? as usize;
+                    let s = usize::try_from(read_icc_varint(&mut commands_stream)?).map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
                     if s < width {
                         return Err(JxlError::InvalidBitstream("ICC stride < width"));
                     }
@@ -1673,24 +2154,18 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
                 if stride.saturating_mul(4) >= out.len() {
                     return Err(JxlError::InvalidBitstream("ICC stride * 4 >= out.len()"));
                 }
-                let num = read_icc_varint(&mut commands_stream)? as usize;
+                let num = usize::try_from(read_icc_varint(&mut commands_stream)?).map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
                 if data.len() < num {
                     return Err(JxlError::InvalidBitstream("ICC command 4 data truncated"));
                 }
                 let (bytes, rest) = data.split_at(num);
                 data = rest;
                 let shuffled;
-                let bytes = match width {
-                    1 => bytes,
-                    2 => {
-                        shuffled = icc_shuffle2(bytes);
-                        &shuffled
-                    }
-                    4 => {
-                        shuffled = icc_shuffle4(bytes);
-                        &shuffled
-                    }
-                    _ => unreachable!(),
+                let bytes = if width > 1 {
+                    shuffled = icc_shuffle(bytes, width);
+                    &shuffled
+                } else {
+                    bytes
                 };
                 for i in (0..num).step_by(width) {
                     let mut prev = [Wrapping(0u32); 3];
@@ -1730,8 +2205,19 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
                 return Err(JxlError::InvalidBitstream("unknown ICC command opcode"));
             }
         }
+        if out.len() > output_size_usize {
+            return Err(JxlError::InvalidBitstream("ICC output exceeds output_size"));
+        }
     }
-    if out.len() != output_size as usize {
+    let remaining_commands = commands
+        .len()
+        .saturating_sub(commands_stream.position() as usize);
+    if remaining_commands != 0 || !data.is_empty() {
+        return Err(JxlError::InvalidBitstream(
+            "unconsumed ICC commands or data",
+        ));
+    }
+    if out.len() != output_size_usize {
         return Err(JxlError::InvalidBitstream("decoded ICC size mismatch"));
     }
     Ok(out)
@@ -1870,27 +2356,45 @@ impl Passes {
             U32Specifier::c(2),
             U32Specifier::u(3, 1),
         )?;
+        if num_ds > num_passes {
+            return Err(JxlError::InvalidBitstream("Passes num_ds > num_passes"));
+        }
         let mut shift = Vec::with_capacity((num_passes - 1) as usize);
         for _ in 0..(num_passes - 1) {
             shift.push(reader.read_bits(2)?);
         }
         let mut downsample = Vec::with_capacity(num_ds as usize);
-        for _ in 0..num_ds {
-            downsample.push(reader.read_u32(
+        for i in 0..num_ds {
+            let ds = reader.read_u32(
                 U32Specifier::c(1),
                 U32Specifier::c(2),
                 U32Specifier::c(4),
                 U32Specifier::c(8),
-            )?);
+            )?;
+            if i > 0 && ds >= downsample[(i - 1) as usize] {
+                return Err(JxlError::InvalidBitstream(
+                    "Passes downsample sequence must be strictly decreasing",
+                ));
+            }
+            downsample.push(ds);
         }
         let mut last_pass = Vec::with_capacity(num_ds as usize);
-        for _ in 0..num_ds {
-            last_pass.push(reader.read_u32(
+        for i in 0..num_ds {
+            let lp = reader.read_u32(
                 U32Specifier::c(0),
                 U32Specifier::c(1),
                 U32Specifier::c(2),
                 U32Specifier::u(0, 3),
-            )?);
+            )?;
+            if i > 0 && lp <= last_pass[(i - 1) as usize] {
+                return Err(JxlError::InvalidBitstream(
+                    "Passes last_pass sequence must be strictly increasing",
+                ));
+            }
+            if lp >= num_passes {
+                return Err(JxlError::InvalidBitstream("Passes last_pass >= num_passes"));
+            }
+            last_pass.push(lp);
         }
         Ok(Self {
             num_passes,
@@ -2013,6 +2517,10 @@ pub struct EpfParams {
     pub sharp_lut: [f32; 8],
     /// Per-channel distance weights (default `[40.0, 5.0, 3.5]`).
     pub channel_scale: [f32; 3],
+    /// Pass 1 zero-flush threshold (default `0.45`).
+    pub epf_pass1_zeroflush: f32,
+    /// Pass 2 zero-flush threshold (default `0.6`).
+    pub epf_pass2_zeroflush: f32,
     /// Sigma scaling parameters.
     pub sigma: EpfSigma,
     /// Constant sigma for Modular frames (default `1.0`).
@@ -2034,6 +2542,8 @@ impl Default for EpfParams {
                 1.0,
             ],
             channel_scale: [40.0, 5.0, 3.5],
+            epf_pass1_zeroflush: 0.45,
+            epf_pass2_zeroflush: 0.6,
             sigma: EpfSigma::default(),
             sigma_for_modular: 1.0,
         }
@@ -2094,7 +2604,7 @@ impl RestorationFilter {
                     for v in chan.iter_mut() {
                         *v = reader.read_f16()?;
                     }
-                    if (1.0 + (chan[0] + chan[1]) * 4.0).abs() < f32::EPSILON {
+                    if (1.0 + (chan[0] + chan[1]) * 4.0).abs() < 1e-8 {
                         return Err(JxlError::InvalidBitstream("degenerate Gaborish weights"));
                     }
                 }
@@ -2128,7 +2638,8 @@ impl RestorationFilter {
                 for v in &mut params.channel_scale {
                     *v = reader.read_f16()?;
                 }
-                let _ = reader.read_bits(32)?;
+                params.epf_pass1_zeroflush = reader.read_f16()?;
+                params.epf_pass2_zeroflush = reader.read_f16()?;
             }
             if reader.read_bool()? {
                 params.sigma = EpfSigma {
@@ -2144,6 +2655,11 @@ impl RestorationFilter {
             }
             if encoding == FrameEncoding::Modular {
                 params.sigma_for_modular = reader.read_f16()?;
+                if params.sigma_for_modular < 1e-8 {
+                    return Err(JxlError::InvalidBitstream(
+                        "EPF sigma_for_modular is too small",
+                    ));
+                }
             }
             EdgePreservingFilter::Enabled(params)
         };
@@ -2151,7 +2667,12 @@ impl RestorationFilter {
         Ok(Self { gab, epf })
     }
 
-    fn write(&self, writer: &mut BitWriter) -> Result<(), JxlError> {
+    /// Writes `RestorationFilter` for the given `encoding` mode (`VarDct` or `Modular`).
+    pub fn write_for_encoding(
+        &self,
+        writer: &mut BitWriter,
+        encoding: FrameEncoding,
+    ) -> Result<(), JxlError> {
         if *self == Self::default() {
             writer.write_bool(true);
             return Ok(());
@@ -2178,10 +2699,41 @@ impl RestorationFilter {
                 writer.write_bits(2, 0);
             }
             EdgePreservingFilter::Enabled(params) => {
+                let default_epf = EpfParams::default();
                 writer.write_bits(2, params.iters.clamp(1, 3));
-                writer.write_bool(false); // sharp_custom = false (VarDCT)
-                writer.write_bool(false); // custom channel_scale = false
-                writer.write_bool(false); // custom sigma = false
+                if encoding == FrameEncoding::VarDct {
+                    let sharp_custom = params.sharp_lut != default_epf.sharp_lut;
+                    writer.write_bool(sharp_custom);
+                    if sharp_custom {
+                        for &v in &params.sharp_lut {
+                            writer.write_f16(v)?;
+                        }
+                    }
+                }
+                let weight_custom = params.channel_scale != default_epf.channel_scale
+                    || params.epf_pass1_zeroflush != default_epf.epf_pass1_zeroflush
+                    || params.epf_pass2_zeroflush != default_epf.epf_pass2_zeroflush;
+                writer.write_bool(weight_custom);
+                if weight_custom {
+                    for &v in &params.channel_scale {
+                        writer.write_f16(v)?;
+                    }
+                    writer.write_f16(params.epf_pass1_zeroflush)?;
+                    writer.write_f16(params.epf_pass2_zeroflush)?;
+                }
+                let sigma_custom = params.sigma != default_epf.sigma;
+                writer.write_bool(sigma_custom);
+                if sigma_custom {
+                    if encoding == FrameEncoding::VarDct {
+                        writer.write_f16(params.sigma.quant_mul)?;
+                    }
+                    writer.write_f16(params.sigma.pass0_sigma_scale)?;
+                    writer.write_f16(params.sigma.pass2_sigma_scale)?;
+                    writer.write_f16(params.sigma.border_sad_mul)?;
+                }
+                if encoding == FrameEncoding::Modular {
+                    writer.write_f16(params.sigma_for_modular)?;
+                }
             }
         }
         writer.write_u64(0); // extensions = 0
@@ -2320,15 +2872,27 @@ impl FrameHeader {
             1
         };
 
-        let mut ec_upsampling = vec![1u32; num_ec];
+        let mut ec_upsampling: Vec<u32> = meta
+            .ec_info
+            .iter()
+            .map(|ec| 1u32 << ec.dim_shift)
+            .collect();
         if !all_default && !flags.use_lf_frame() {
-            for slot in &mut ec_upsampling {
-                *slot = reader.read_u32(
+            for (i, slot) in ec_upsampling.iter_mut().enumerate() {
+                let raw_u = reader.read_u32(
                     U32Specifier::c(1),
                     U32Specifier::c(2),
                     U32Specifier::c(4),
                     U32Specifier::c(8),
                 )?;
+                let dim_shift = meta.ec_info[i].dim_shift;
+                let ec_u = raw_u << dim_shift;
+                if ec_u < upsampling || ec_u > 8 {
+                    return Err(JxlError::InvalidBitstream(
+                        "invalid extra channel upsampling factor",
+                    ));
+                }
+                *slot = ec_u;
             }
         }
 
@@ -2401,9 +2965,8 @@ impl FrameHeader {
                 && (i64::from(x0) + i64::from(width) >= i64::from(image_header.size.width))
                 && (i64::from(y0) + i64::from(height) >= i64::from(image_header.size.height)));
 
-        let has_extra = num_ec > 0;
         let blending_info = if !all_default && frame_type.is_normal_frame() {
-            parse_blending_info(reader, has_extra, None, full_image)?
+            parse_blending_info(reader, num_ec, full_image)?
         } else {
             BlendingInfo::default()
         };
@@ -2411,8 +2974,7 @@ impl FrameHeader {
         let mut ec_blending_info = vec![BlendingInfo::default(); num_ec];
         if !all_default && frame_type.is_normal_frame() {
             for slot in &mut ec_blending_info {
-                *slot =
-                    parse_blending_info(reader, has_extra, Some(blending_info.mode), full_image)?;
+                *slot = parse_blending_info(reader, num_ec, full_image)?;
             }
         }
 
@@ -2460,6 +3022,18 @@ impl FrameHeader {
         } else {
             !frame_type.is_normal_frame()
         };
+
+        if frame_type == FrameType::ReferenceOnly
+            && !save_before_ct
+            && (width < image_header.size.width
+                || height < image_header.size.height
+                || x0 != 0
+                || y0 != 0)
+        {
+            return Err(JxlError::InvalidBitstream(
+                "ReferenceOnly frame with !save_before_ct has invalid crop bounds",
+            ));
+        }
 
         let name = if !all_default {
             reader.read_name()?
@@ -2537,9 +3111,11 @@ impl FrameHeader {
                 U32Specifier::c(4),
                 U32Specifier::c(8),
             )?;
-            for &ecu in &self.ec_upsampling {
+            for (i, &ecu) in self.ec_upsampling.iter().enumerate() {
+                let dim_shift = meta.ec_info.get(i).map_or(0, |ec| ec.dim_shift);
+                let raw_u = ecu >> dim_shift;
                 writer.write_u32(
-                    ecu,
+                    raw_u,
                     U32Specifier::c(1),
                     U32Specifier::c(2),
                     U32Specifier::c(4),
@@ -2613,7 +3189,8 @@ impl FrameHeader {
             writer.write_bool(self.save_before_ct);
         }
         writer.write_name(&self.name)?;
-        self.restoration_filter.write(writer)?;
+        self.restoration_filter
+            .write_for_encoding(writer, self.encoding)?;
         writer.write_u64(0); // extensions = 0
         Ok(())
     }
@@ -2711,7 +3288,13 @@ impl FrameHeader {
     #[inline]
     pub const fn num_groups(&self) -> u32 {
         let gd = self.group_dim();
-        self.color_sample_width().div_ceil(gd) * self.color_sample_height().div_ceil(gd)
+        let count = (self.color_sample_width().div_ceil(gd) as u64)
+            .saturating_mul(self.color_sample_height().div_ceil(gd) as u64);
+        if count > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            count as u32
+        }
     }
 
     /// Total number of LF groups in the frame.
@@ -2719,7 +3302,13 @@ impl FrameHeader {
     #[inline]
     pub const fn num_lf_groups(&self) -> u32 {
         let lgd = self.lf_group_dim();
-        self.color_sample_width().div_ceil(lgd) * self.color_sample_height().div_ceil(lgd)
+        let count = (self.color_sample_width().div_ceil(lgd) as u64)
+            .saturating_mul(self.color_sample_height().div_ceil(lgd) as u64);
+        if count > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            count as u32
+        }
     }
 
     /// Dimensions `(width, height)` of pass group `group_idx`.
@@ -2738,18 +3327,17 @@ impl FrameHeader {
         let w = self.color_sample_width();
         let h = self.color_sample_height();
         let cols = w.div_ceil(dim);
+        if cols == 0 {
+            return (0, 0);
+        }
         let row = idx / cols;
         let col = idx % cols;
-        let gw = if (col + 1) * dim <= w {
-            dim
-        } else {
-            w - col * dim
-        };
-        let gh = if (row + 1) * dim <= h {
-            dim
-        } else {
-            h - row * dim
-        };
+        let x0 = col.saturating_mul(dim);
+        let y0 = row.saturating_mul(dim);
+        let rem_w = w.saturating_sub(x0);
+        let rem_h = h.saturating_sub(y0);
+        let gw = if rem_w < dim { rem_w } else { dim };
+        let gh = if rem_h < dim { rem_h } else { dim };
         (gw, gh)
     }
 
@@ -2757,31 +3345,46 @@ impl FrameHeader {
     #[must_use]
     pub fn pass_shifts(&self) -> BTreeMap<u32, (i32, i32)> {
         let mut map = BTreeMap::new();
-        let mut maxshift = 3i32;
-        for (&ds, &lp) in self.passes.downsample.iter().zip(&self.passes.last_pass) {
-            let minshift = ds.trailing_zeros() as i32;
-            map.insert(lp, (minshift, maxshift));
-            maxshift = minshift;
+        let mut max_shift = 2i32;
+        let mut min_shift = 3i32;
+        for pass in 0..self.passes.num_passes {
+            for (&ds, &lp) in self.passes.downsample.iter().zip(&self.passes.last_pass) {
+                if pass == lp {
+                    min_shift = ds.trailing_zeros() as i32;
+                }
+            }
+            if pass == self.passes.num_passes - 1 {
+                min_shift = 0;
+            }
+            if min_shift <= max_shift {
+                map.insert(pass, (min_shift, max_shift));
+            }
+            max_shift = min_shift - 1;
         }
-        map.insert(self.passes.num_passes - 1, (0, maxshift));
         map
     }
 }
 
 fn parse_blending_info(
     reader: &mut BitReader<'_>,
-    has_extra: bool,
-    color_mode: Option<BlendMode>,
+    num_ec: usize,
     full_image: bool,
 ) -> Result<BlendingInfo, JxlError> {
+    let has_extra = num_ec > 0;
     let mode = BlendMode::parse(reader)?;
     let alpha_channel = if has_extra && mode.use_alpha() {
-        reader.read_u32(
+        let ch = reader.read_u32(
             U32Specifier::c(0),
             U32Specifier::c(1),
             U32Specifier::c(2),
             U32Specifier::u(3, 3),
-        )?
+        )?;
+        if (ch as usize) >= num_ec {
+            return Err(JxlError::InvalidBitstream(
+                "blending alpha_channel out of range",
+            ));
+        }
+        ch
     } else {
         0
     };
@@ -2790,8 +3393,7 @@ fn parse_blending_info(
     } else {
         false
     };
-    let effective_mode = color_mode.unwrap_or(mode);
-    let resets_canvas = effective_mode == BlendMode::Replace && full_image;
+    let resets_canvas = mode == BlendMode::Replace && full_image;
     let source = if !resets_canvas {
         reader.read_bits(2)?
     } else {
@@ -2853,18 +3455,38 @@ impl Toc {
     /// Parses `Toc` from `reader` and leaves `reader` byte-aligned at the start
     /// of the first group's bitstream bytes.
     pub fn parse(reader: &mut BitReader<'_>, frame_header: &FrameHeader) -> Result<Self, JxlError> {
-        let num_groups = frame_header.num_groups();
+        let gd = frame_header.group_dim();
+        let lgd = frame_header.lf_group_dim();
+        let csw = frame_header.color_sample_width();
+        let csh = frame_header.color_sample_height();
+        let num_groups_u64 = u64::from(csw.div_ceil(gd))
+            .checked_mul(u64::from(csh.div_ceil(gd)))
+            .ok_or(JxlError::LimitExceeded("num_groups overflow"))?;
+        let num_lf_groups_u64 = u64::from(csw.div_ceil(lgd))
+            .checked_mul(u64::from(csh.div_ceil(lgd)))
+            .ok_or(JxlError::LimitExceeded("num_lf_groups overflow"))?;
         let num_passes = frame_header.passes.num_passes;
-        let num_lf_groups = frame_header.num_lf_groups();
+        let num_passes_u64 = u64::from(num_passes);
 
-        let entry_count = if num_groups == 1 && num_passes == 1 {
-            1u32
+        let entry_count_u64 = if num_groups_u64 == 1 && num_passes_u64 == 1 {
+            1u64
         } else {
-            1 + num_lf_groups + 1 + num_groups * num_passes
+            num_groups_u64
+                .checked_mul(num_passes_u64)
+                .and_then(|v| v.checked_add(num_lf_groups_u64))
+                .and_then(|v| v.checked_add(2))
+                .ok_or(JxlError::LimitExceeded("TOC entry count overflow"))?
         };
-        if entry_count > 65_536 {
-            return Err(JxlError::LimitExceeded("TOC entry count > 65536"));
+        if entry_count_u64 == 0 || entry_count_u64 > 65_536 {
+            return Err(JxlError::LimitExceeded("TOC entry count out of range"));
         }
+        let min_toc_bits = entry_count_u64 * 12;
+        if (reader.remaining_bits() as u64) < min_toc_bits {
+            return Err(JxlError::UnexpectedEof);
+        }
+        let entry_count = entry_count_u64 as u32;
+        let num_groups = num_groups_u64 as u32;
+        let num_lf_groups = num_lf_groups_u64 as u32;
 
         let permuted = reader.read_bool()?;
         let permutation = if permuted {
@@ -2878,6 +3500,9 @@ impl Toc {
         };
 
         reader.zero_pad_to_byte()?;
+        if (reader.remaining_bits() as u64) < min_toc_bits {
+            return Err(JxlError::UnexpectedEof);
+        }
         let d0 = U32Specifier::u(0, 10);
         let d1 = U32Specifier::u(1024, 14);
         let d2 = U32Specifier::u(17408, 22);

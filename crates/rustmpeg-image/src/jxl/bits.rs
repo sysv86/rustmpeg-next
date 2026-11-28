@@ -134,13 +134,19 @@ pub fn f32_to_f16_bits(val: f32) -> Result<u16, JxlError> {
     if exp32 > 15 {
         return Err(JxlError::InvalidConfig("value overflows F16 range"));
     }
-    if exp32 < -24 {
+    if exp32 < -25 {
         return Ok(sign);
     }
     if exp32 < -14 {
-        let shift = -14 - exp32;
-        let full_mant = (mant32 | 0x0080_0000) >> (shift + 13);
-        return Ok(sign | (full_mant as u16));
+        let shift = (-14 - exp32) as u32 + 13;
+        let full_mant = mant32 | 0x0080_0000;
+        let mut mant16 = (full_mant >> shift) as u16;
+        let round_bit = (full_mant >> (shift - 1)) & 1;
+        let sticky = (full_mant & ((1u32 << (shift - 1)) - 1)) != 0;
+        if round_bit != 0 && (sticky || (mant16 & 1) != 0) {
+            mant16 += 1;
+        }
+        return Ok(sign | mant16);
     }
     let exp16 = ((exp32 + 15) as u16) << 10;
     let round_bit = (mant32 >> 12) & 1;
@@ -196,11 +202,21 @@ impl<'a> BitReader<'a> {
         self.num_read_bits / 8
     }
 
+    /// Total number of unread bits remaining in the buffer and underlying slice.
+    #[must_use]
+    #[inline]
+    pub const fn remaining_bits(&self) -> usize {
+        self.bytes
+            .len()
+            .saturating_mul(8)
+            .saturating_add(self.remaining_buf_bits)
+    }
+
     /// Refills the internal 64-bit reservoir so at least 56 bits are available
     /// whenever the underlying slice has remaining bytes.
     #[inline]
     pub fn refill(&mut self) {
-        while self.remaining_buf_bits <= 56 {
+        while self.remaining_buf_bits < 56 {
             let Some((&b, rest)) = self.bytes.split_first() else {
                 break;
             };
@@ -263,7 +279,7 @@ impl<'a> BitReader<'a> {
             .checked_sub(n)
             .ok_or(JxlError::UnexpectedEof)?;
         self.num_read_bits += n;
-        self.buf >>= n;
+        self.buf = if n >= 64 { 0 } else { self.buf >> n };
         Ok(())
     }
 
@@ -301,7 +317,7 @@ impl<'a> BitReader<'a> {
         if let Some(rem) = self.remaining_buf_bits.checked_sub(n) {
             self.num_read_bits += n;
             self.remaining_buf_bits = rem;
-            self.buf >>= n;
+            self.buf = if n >= 64 { 0 } else { self.buf >> n };
             return Ok(());
         }
         n -= self.remaining_buf_bits;
@@ -326,8 +342,8 @@ impl<'a> BitReader<'a> {
     ///
     /// Returns [`JxlError::InvalidBitstream`] if any padding bit is non-zero.
     pub fn zero_pad_to_byte(&mut self) -> Result<(), JxlError> {
-        let byte_boundary = self.num_read_bits.div_ceil(8) * 8;
-        let pad_bits = byte_boundary - self.num_read_bits;
+        let rem = self.num_read_bits & 7;
+        let pad_bits = if rem == 0 { 0 } else { 8 - rem };
         if pad_bits > 0 && self.read_bits(pad_bits)? != 0 {
             return Err(JxlError::InvalidBitstream(
                 "non-zero byte alignment padding",

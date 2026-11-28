@@ -154,16 +154,29 @@ pub fn parse_container(input: &[u8]) -> Result<ParsedContainer<'_>, JxlError> {
                         "ftyp box must immediately follow the JXL signature box",
                     ));
                 }
-                if payload.len() < 8 || &payload[0..4] != b"jxl " {
+                if payload.len() < 12 || !(payload.len() - 8).is_multiple_of(4) {
+                    return Err(JxlError::InvalidContainer("invalid ftyp box length"));
+                }
+                let has_jxl_compat = payload[8..].as_chunks::<4>().0.iter().any(|b| b == b"jxl ");
+                if &payload[0..4] != b"jxl " || !has_jxl_compat {
                     return Err(JxlError::InvalidContainer("invalid ftyp brand"));
                 }
                 seen_ftyp = true;
             }
             b"jxll" => {
+                if !seen_ftyp {
+                    return Err(JxlError::InvalidContainer("jxll box precedes ftyp"));
+                }
+                if level.is_some() {
+                    return Err(JxlError::InvalidContainer("duplicate jxll box"));
+                }
                 if payload.len() != 1 {
                     return Err(JxlError::InvalidContainer(
                         "jxll box payload must be 1 byte",
                     ));
+                }
+                if payload[0] != 5 && payload[0] != 10 {
+                    return Err(JxlError::InvalidContainer("jxll level must be 5 or 10"));
                 }
                 level = Some(payload[0]);
             }
@@ -219,13 +232,22 @@ pub fn parse_container(input: &[u8]) -> Result<ParsedContainer<'_>, JxlError> {
                 if payload.len() < 4 {
                     return Err(JxlError::InvalidContainer("brob box smaller than 4 bytes"));
                 }
-                if &payload[0..4] == b"jbrd" {
+                let inner_type = &payload[0..4];
+                if inner_type == b"jbrd" {
                     return Err(JxlError::Unsupported(
                         "legacy JPEG bitstream reconstruction (jbrd) is excluded by architecture policy",
                     ));
                 }
+                if matches!(
+                    inner_type,
+                    b"JXL " | b"ftyp" | b"jxlc" | b"jxlp" | b"jxll" | b"brob"
+                ) {
+                    return Err(JxlError::InvalidContainer(
+                        "forbidden inner box type inside brob box",
+                    ));
+                }
                 tracing::debug!(
-                    inner_type = ?std::str::from_utf8(&payload[0..4]),
+                    inner_type = ?std::str::from_utf8(inner_type),
                     "skipping Brotli-compressed auxiliary metadata box"
                 );
             }
@@ -254,6 +276,10 @@ pub fn parse_container(input: &[u8]) -> Result<ParsedContainer<'_>, JxlError> {
                 tracing::trace!(?box_type, len = payload.len(), "ignoring auxiliary box");
             }
         }
+    }
+
+    if next_jxlp_index.is_some() && !jxlp_finished {
+        return Err(JxlError::InvalidContainer("missing final jxlp box marker"));
     }
 
     let codestream = if let Some(cs) = single_jxlc {
