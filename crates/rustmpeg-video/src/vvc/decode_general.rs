@@ -3001,7 +3001,7 @@ fn reconstruct_inter_cu(
                         super::inter::Mv::default()
                     },
                     if params.ref_idx[1] >= 0 && params.inter_dir & 2 != 0 {
-                        m
+                        super::inter::Mv::new(-m.hor, -m.ver)
                     } else {
                         super::inter::Mv::default()
                     },
