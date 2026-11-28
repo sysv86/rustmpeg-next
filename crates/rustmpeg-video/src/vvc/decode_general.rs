@@ -110,6 +110,53 @@ fn split_code(split: Split) -> u8 {
     if split == Split::None { 0 } else { split as u8 }
 }
 
+/// Affine motion parameters of one CU in internal 1/16-pel units.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct AffineParams {
+    valid: bool,
+    six: bool,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mv0: super::inter::Mv,
+    dvx: super::inter::Mv,
+    dvy: super::inter::Mv,
+    dvxy: super::inter::Mv,
+    ref_idx: [i8; 2],
+    inter_dir: u8,
+    bcw: u8,
+}
+
+impl AffineParams {
+    fn mv_at(&self, px: usize, py: usize) -> super::inter::Mv {
+        let dx = px as i64 - self.x as i64;
+        let dy = py as i64 - self.y as i64;
+        let cross = if self.six {
+            i64::from(self.dvxy.hor) * dx * dy / (self.w.max(1) * self.h.max(1)) as i64
+        } else {
+            0
+        };
+        let cross_v = if self.six {
+            i64::from(self.dvxy.ver) * dx * dy / (self.w.max(1) * self.h.max(1)) as i64
+        } else {
+            0
+        };
+        let h = i64::from(self.mv0.hor)
+            + i64::from(self.dvx.hor) * dx
+            + i64::from(self.dvy.hor) * dy
+            + cross;
+        let v = i64::from(self.mv0.ver)
+            + i64::from(self.dvx.ver) * dx
+            + i64::from(self.dvy.ver) * dy
+            + cross_v;
+        super::inter::Mv::new(
+            h.clamp(-131072, 131071) as i32,
+            v.clamp(-131072, 131071) as i32,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct LumaCell {
     valid: bool,
@@ -136,6 +183,8 @@ struct LumaCell {
     ref_idx: [i8; 2],
     /// Motion vectors in 1/16-pel units.
     mv: [super::inter::Mv; 2],
+    /// Affine parameters of the owning CU when it is affine coded.
+    affine_params: Option<AffineParams>,
     /// CU-level BCW weight index for bi-prediction.
     bcw: u8,
 }
@@ -479,6 +528,7 @@ impl<'a> Gen<'a> {
             inter_dir: c.inter_dir,
             ref_idx: c.ref_idx,
             mv: c.mv,
+            affine_params: c.affine_params,
             bcw: c.bcw,
             cu_w: c.cu_w,
             cu_h: c.cu_h,
@@ -1562,6 +1612,8 @@ struct InterCu {
     /// `mvp_flag` per list.
     mvp_idx: [u8; 2],
     mvd: [super::inter::Mv; 2],
+    /// Affine MVDs per list and control point (`mvdAffi`, VTM `PredictionUnit`).
+    mvd_affi: [[super::inter::Mv; 3]; 2],
     /// `sym_mvd_flag` + 1 (`0` = absent).
     smvd: u8,
     /// `amvr_flag`/`amvr_precision_idx` result (`0` = 1/4 pel).
@@ -1587,6 +1639,7 @@ impl Default for InterCu {
             ref_idx: [-1, -1],
             mvp_idx: [0, 0],
             mvd: [super::inter::Mv::default(); 2],
+            mvd_affi: [[super::inter::Mv::default(); 3]; 2],
             smvd: 0,
             imv: 0,
             bcw: 2,
@@ -1738,6 +1791,7 @@ struct MotionInfo {
     inter_dir: u8,
     ref_idx: [i8; 2],
     mv: [super::inter::Mv; 2],
+    affine_params: Option<AffineParams>,
     bcw: u8,
     skip: bool,
     affine: bool,
@@ -2362,8 +2416,9 @@ fn decode_inter_cu(
         if cu.inter_dir != 2 {
             cu.ref_idx[0] = ref_idx(dec, ctx, g.num_ref_idx[0], cu.smvd != 0, 0);
             for i in 0..num_mv {
-                cu.mvd[0] = super::slice::decode_mvd(dec, ctx);
-                let _ = i;
+                let d = super::slice::decode_mvd(dec, ctx);
+                cu.mvd_affi[0][i] = d;
+                cu.mvd[0] = d;
             }
             cu.mvp_idx[0] = u8::from(bit_is_on(dec, ctx, ctx::MVP_IDX));
         }
@@ -2373,8 +2428,9 @@ fn decode_inter_cu(
                 // `ph_mvd_l1_zero_flag` suppresses the list-1 MVD for BI CUs.
                 if !(g.ph.mvd_l1_zero && cu.inter_dir == 3) {
                     for i in 0..num_mv {
-                        cu.mvd[1] = super::slice::decode_mvd(dec, ctx);
-                        let _ = i;
+                        let d = super::slice::decode_mvd(dec, ctx);
+                        cu.mvd_affi[1][i] = d;
+                        cu.mvd[1] = d;
                     }
                 }
             }
@@ -2666,6 +2722,177 @@ fn write_prediction(g: &mut Gen<'_>, node: &Node, py: &[i32], pcb: &[i32], pcr: 
     }
 }
 
+/// Subtract two motion vectors in internal 1/16-pel units.
+fn mv_diff(a: super::inter::Mv, b: super::inter::Mv) -> super::inter::Mv {
+    super::inter::Mv::new(a.hor - b.hor, a.ver - b.ver)
+}
+
+/// Divide an internal MV by a positive integer, truncating toward zero.
+fn mv_div(a: super::inter::Mv, d: i32) -> super::inter::Mv {
+    super::inter::Mv::new(a.hor / d, a.ver / d)
+}
+
+/// Build affine parameters from the MVs at the CU's control points.
+fn affine_from_corners(
+    node: &Node,
+    lt: super::inter::Mv,
+    rt: super::inter::Mv,
+    lb: super::inter::Mv,
+    rb: Option<super::inter::Mv>,
+    ref_idx: [i8; 2],
+    inter_dir: u8,
+    bcw: u8,
+) -> AffineParams {
+    let six = rb.is_some();
+    let dvx = mv_div(mv_diff(rt, lt), node.w.max(1) as i32);
+    let dvy = mv_div(mv_diff(lb, lt), node.h.max(1) as i32);
+    let dvxy = rb.map_or(super::inter::Mv::default(), |r| {
+        let total = mv_diff(r, lt);
+        super::inter::Mv::new(
+            total.hor - dvx.hor * node.w as i32 - dvy.hor * node.h as i32,
+            total.ver - dvx.ver * node.w as i32 - dvy.ver * node.h as i32,
+        )
+    });
+    AffineParams {
+        valid: true,
+        six,
+        x: node.x,
+        y: node.y,
+        w: node.w,
+        h: node.h,
+        mv0: lt,
+        dvx,
+        dvy,
+        dvxy,
+        ref_idx,
+        inter_dir,
+        bcw,
+    }
+}
+
+/// `PU::getAffineMergeCand` (`UnitTools.cpp:3377-...`): SbTMVP, inheritted
+/// affine neighbours, constructed corner candidates, pruning and zero padding.
+fn derive_affine_merge_list(g: &Gen<'_>, node: &Node, is_b: bool) -> Vec<AffineParams> {
+    let cap = g.sps.max_num_affine_merge_cand.clamp(1, 5) as usize;
+    let mut list: Vec<AffineParams> = Vec::with_capacity(cap);
+    let (x, y, w, h) = (node.x, node.y, node.w, node.h);
+    let target = g.ref_poc(0, 0);
+    let is_b = is_b && g.sh.slice_type == super::hls::VvcSliceType::B;
+
+    // SbTMVP: the collocated subblock MV grid supplies the control point MVs.
+    if g.ph.temporal_mvp_enabled && w + h > 12 {
+        if let Some(col) = &g.collocated {
+            let corners = [
+                (x, y),
+                (x + w - 1, y),
+                (x, y + h - 1),
+                (x + w - 1, y + h - 1),
+            ];
+            let mvs: Vec<_> = corners
+                .iter()
+                .filter_map(|&(px, py)| col.mv_grid.get_at_luma(px, py))
+                .map(|c| c.mv_field[0].mv)
+                .collect();
+            if mvs.len() >= 3 {
+                let params = affine_from_corners(
+                    node,
+                    mvs[0],
+                    mvs[1],
+                    mvs[2],
+                    mvs.get(3).copied(),
+                    [0, -1],
+                    1,
+                    super::inter::BCW_DEFAULT,
+                );
+                list.push(params);
+            }
+        }
+    }
+
+    // Inherited affine candidates: the neighbour's affine field is evaluated
+    // at this CU's control points (`xInheritedAffineMv`).
+    for (nx, ny) in [
+        (x - 1, y - 1),
+        (x + w - 1, y - 1),
+        (x + w, y - 1),
+        (x - 1, y + h - 1),
+        (x - 1, y + h),
+    ] {
+        if list.len() >= cap {
+            break;
+        }
+        let Some(m) = g.motion(nx, ny) else { continue };
+        let Some(p) = m.affine_params else { continue };
+        if target.is_some() && g.ref_poc(0, p.ref_idx[0]) != target {
+            continue;
+        }
+        let lt = p.mv_at(x, y);
+        let rt = p.mv_at(x + w - 1, y);
+        let lb = p.mv_at(x, y + h - 1);
+        let rb = p.mv_at(x + w - 1, y + h - 1);
+        let params = affine_from_corners(node, lt, rt, lb, Some(rb), p.ref_idx, p.inter_dir, p.bcw);
+        if !list.contains(&params) {
+            list.push(params);
+        }
+    }
+
+    // Constructed candidates from translational corner MVs.
+    let corner = |positions: &[(usize, usize)]| -> Option<super::inter::Mv> {
+        for &(px, py) in positions {
+            let m = g.motion(px, py)?;
+            if m.has(0) && g.ref_poc(0, m.ref_idx[0]) == target {
+                return Some(m.mv[0]);
+            }
+        }
+        None
+    };
+    if list.len() < cap {
+        let lt = corner(&[
+            (x.saturating_sub(1), y.saturating_sub(1)),
+            (x, y.saturating_sub(1)),
+            (x.saturating_sub(1), y),
+        ]);
+        let rt = corner(&[
+            (x + w - 1, y.saturating_sub(1)),
+            (x + w, y.saturating_sub(1)),
+        ]);
+        let lb = corner(&[
+            (x.saturating_sub(1), y + h - 1),
+            (x.saturating_sub(1), y + h),
+        ]);
+        if let (Some(lt), Some(rt), Some(lb)) = (lt, rt, lb) {
+            let params = affine_from_corners(
+                node,
+                lt,
+                rt,
+                lb,
+                None,
+                [0, -1],
+                1,
+                super::inter::BCW_DEFAULT,
+            );
+            if !list.contains(&params) {
+                list.push(params);
+            }
+        }
+    }
+    while list.len() < cap {
+        list.push(AffineParams {
+            valid: true,
+            x,
+            y,
+            w,
+            h,
+            ref_idx: [0, if is_b { 0 } else { -1 }],
+            inter_dir: if is_b { 3 } else { 1 },
+            bcw: super::inter::BCW_DEFAULT,
+            ..AffineParams::default()
+        });
+    }
+    list.truncate(cap);
+    list
+}
+
 /// Resolve the motion vector(s) of an inter coding unit, run motion
 /// compensation into `pred_{y,u,v}` and reconstruct the residual on top.
 fn reconstruct_inter_cu(
@@ -2678,11 +2905,18 @@ fn reconstruct_inter_cu(
     let is_b_slice = g.sh.slice_type == super::hls::VvcSliceType::B;
     let trace_cu = std::env::var_os("VVC_MV_TRACE").is_some() && node.y < 128 && node.x < 128;
     if cu.affine {
-        // Subblock merge (`H.266 §8.5.3`). The candidate list starts with
-        // SbTMVP (requires a collocated *inter* picture) and the inherited
-        // affine candidates of the neighbours; when none is available VTM pads
-        // with zero MVs and reference index 0 (`UnitTools.cpp`, zero padding in
-        // `PU::getAffineMergeCand`).
+        let params = if cu.merge {
+            let list = derive_affine_merge_list(g, node, is_b_slice);
+            list.get(usize::from(cu.merge_idx))
+                .copied()
+                .unwrap_or_else(|| list[0])
+        } else {
+            let r0 = cu.ref_idx[0].max(0) as usize;
+            let mvp = derive_amvp_list(g, node, 0, r0, &g.hmvp, cu.imv)[0];
+            let d = mvd_to_internal(cu.mvd_affi[0][0], cu.imv);
+            let mv0 = super::inter::Mv::new(mvp.hor + d.hor, mvp.ver + d.ver);
+            affine_from_corners(node, mv0, mv0, mv0, None, cu.ref_idx, cu.inter_dir, cu.bcw)
+        };
         let cand = super::inter::InterMergeCand {
             inter_dir: if is_b_slice { 3 } else { 1 },
             mv_field: [
@@ -2694,19 +2928,37 @@ fn reconstruct_inter_cu(
         };
         let (py, pcb, pcr) = mc_block(g, node, &cand, false, false)?;
         write_prediction(g, node, &py, &pcb, &pcr);
-        g.set_lcell_inter(
-            node.x,
-            node.y,
-            node.w,
-            node.h,
-            node.qt_depth,
-            cu.skip,
-            true,
-            cand.inter_dir,
-            [0, 0],
-            [cand.mv_field[0].mv, cand.mv_field[1].mv],
-            cand.bcw_idx,
-        );
+        for gy in (node.y / 4)..((node.y + node.h).div_ceil(4)).min(g.tu_y_h) {
+            for gx in (node.x / 4)..((node.x + node.w).div_ceil(4)).min(g.lgrid_w) {
+                let cell = &mut g.lgrid[gy * g.lgrid_w + gx];
+                cell.valid = true;
+                cell.cu_w = node.w as u16;
+                cell.cu_h = node.h as u16;
+                cell.qt_depth = node.qt_depth;
+                cell.cu_x = node.x as u16;
+                cell.cu_y = node.y as u16;
+                cell.intra = false;
+                cell.skip = cu.skip;
+                cell.affine = true;
+                cell.inter_dir = params.inter_dir;
+                cell.ref_idx = params.ref_idx;
+                cell.bcw = params.bcw;
+                cell.affine_params = Some(params);
+                let m = round_to_amvr(params.mv_at(gx * 4, gy * 4), cu.imv);
+                cell.mv = [
+                    if params.ref_idx[0] >= 0 {
+                        m
+                    } else {
+                        super::inter::Mv::default()
+                    },
+                    if params.ref_idx[1] >= 0 && params.inter_dir & 2 != 0 {
+                        m
+                    } else {
+                        super::inter::Mv::default()
+                    },
+                ];
+            }
+        }
         return finish_inter(g, node, plan, tus);
     }
     if cu.ciip {
