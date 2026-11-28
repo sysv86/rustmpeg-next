@@ -16,18 +16,19 @@
 
 use rustmpeg_core::{PixelFormat, VideoFrame};
 
+use crate::cms::{CmsProfile, CmsRenderingIntent, CmsTransform};
+
 use super::bits::BitWriter;
 use super::container::{JxlContainerKind, write_container};
-use super::entropy::{EntropyEncoder, HybridUintConfig};
 use super::headers::{
-    BitDepthHeader, BlendingInfo, ColourEncoding, ColourSpace, EdgePreservingFilter,
-    EnumColourEncoding, EpfParams, ExtraChannelInfo, ExtraChannelType, FrameEncoding, FrameFlags,
-    FrameHeader, FrameType, GaborFilter, ImageHeader, ImageMetadata, OpsinInverseMatrix, Passes,
-    Primaries, RenderingIntent, RestorationFilter, SizeHeader, Toc, ToneMapping,
-    TransferFunctionHeader, WhitePoint, write_icc,
+    AnimationHeader, BitDepthHeader, BlendingInfo, ColourEncoding, ColourSpace,
+    EdgePreservingFilter, EnumColourEncoding, EpfParams, ExtraChannelInfo, ExtraChannelType,
+    FrameEncoding, FrameFlags, FrameHeader, FrameType, GaborFilter, ImageHeader, ImageMetadata,
+    OpsinInverseMatrix, Passes, Primaries, RenderingIntent, RestorationFilter, SizeHeader, Toc,
+    ToneMapping, TransferFunctionHeader, WhitePoint, write_icc,
 };
 use super::modular::{
-    MaConfig, ModularEncodeOptions, ModularGrid, ModularHeader, Predictor, WpHeader,
+    ModularEncodeOptions, ModularGrid, ModularHeader, Predictor, WpHeader,
     encode_modular_subimage_v2,
 };
 use super::vardct::{
@@ -71,6 +72,18 @@ impl JxlEncoder {
                 "image must contain at least one frame",
             ));
         }
+        for frame in &image.frames {
+            if frame.width != image.width || frame.height != image.height {
+                return Err(JxlError::InvalidConfig(
+                    "frame dimensions must match image dimensions",
+                ));
+            }
+            if frame.layout != image.layout || frame.bit_depth != image.bit_depth {
+                return Err(JxlError::InvalidConfig(
+                    "frame layout and bit depth must match image metadata",
+                ));
+            }
+        }
 
         let is_vardct = matches!(self.config.mode, JxlEncodingMode::VarDctLossy { .. });
         let is_gray = matches!(
@@ -80,12 +93,26 @@ impl JxlEncoder {
         let has_alpha = image.layout.has_alpha();
 
         let bit_depth_header = match image.bit_depth {
-            JxlBitDepth::Uint8(bits) => BitDepthHeader::IntegerSample {
-                bits_per_sample: u32::from(bits),
-            },
-            JxlBitDepth::Uint16(bits) => BitDepthHeader::IntegerSample {
-                bits_per_sample: u32::from(bits),
-            },
+            JxlBitDepth::Uint8(bits) => {
+                if bits == 0 || bits > 8 {
+                    return Err(JxlError::InvalidConfig(
+                        "Uint8 bit depth must be in 1..=8",
+                    ));
+                }
+                BitDepthHeader::IntegerSample {
+                    bits_per_sample: u32::from(bits),
+                }
+            }
+            JxlBitDepth::Uint16(bits) => {
+                if bits == 0 || bits > 16 {
+                    return Err(JxlError::InvalidConfig(
+                        "Uint16 bit depth must be in 1..=16",
+                    ));
+                }
+                BitDepthHeader::IntegerSample {
+                    bits_per_sample: u32::from(bits),
+                }
+            }
             JxlBitDepth::Float32 => BitDepthHeader::FloatSample {
                 bits_per_sample: 32,
                 exp_bits: 8,
@@ -106,7 +133,7 @@ impl JxlEncoder {
 
         let (colour_encoding, icc_bytes_opt) = match &image.color_encoding {
             JxlColorEncoding::Icc(icc) if !icc.is_empty() => {
-                let cs = if is_gray && !is_vardct {
+                let cs = if is_gray {
                     ColourSpace::Grey
                 } else {
                     ColourSpace::Rgb
@@ -114,14 +141,14 @@ impl JxlEncoder {
                 (ColourEncoding::IccProfile(cs), Some(icc.as_slice()))
             }
             JxlColorEncoding::Srgb | JxlColorEncoding::Icc(_) => {
-                if is_gray && !is_vardct {
+                if is_gray {
                     (ColourEncoding::Enum(EnumColourEncoding::gray_srgb()), None)
                 } else {
                     (ColourEncoding::Enum(EnumColourEncoding::srgb()), None)
                 }
             }
             JxlColorEncoding::LinearSrgb => {
-                let cs = if is_gray && !is_vardct {
+                let cs = if is_gray {
                     ColourSpace::Grey
                 } else {
                     ColourSpace::Rgb
@@ -138,29 +165,18 @@ impl JxlEncoder {
                 )
             }
             JxlColorEncoding::GraySrgb => {
-                if is_vardct {
-                    (ColourEncoding::Enum(EnumColourEncoding::srgb()), None)
-                } else {
-                    (ColourEncoding::Enum(EnumColourEncoding::gray_srgb()), None)
-                }
+                (ColourEncoding::Enum(EnumColourEncoding::gray_srgb()), None)
             }
-            JxlColorEncoding::LinearGray => {
-                let cs = if is_vardct {
-                    ColourSpace::Rgb
-                } else {
-                    ColourSpace::Grey
-                };
-                (
-                    ColourEncoding::Enum(EnumColourEncoding {
-                        colour_space: cs,
-                        white_point: WhitePoint::D65,
-                        primaries: Primaries::Srgb,
-                        tf: TransferFunctionHeader::Linear,
-                        rendering_intent: RenderingIntent::Relative,
-                    }),
-                    None,
-                )
-            }
+            JxlColorEncoding::LinearGray => (
+                ColourEncoding::Enum(EnumColourEncoding {
+                    colour_space: ColourSpace::Grey,
+                    white_point: WhitePoint::D65,
+                    primaries: Primaries::Srgb,
+                    tf: TransferFunctionHeader::Linear,
+                    rendering_intent: RenderingIntent::Relative,
+                }),
+                None,
+            ),
             JxlColorEncoding::DisplayP3 => (
                 ColourEncoding::Enum(EnumColourEncoding {
                     colour_space: ColourSpace::Rgb,
@@ -193,6 +209,23 @@ impl JxlEncoder {
             ),
         };
 
+        let synthesized_animation = image.animation.is_none() && image.frames.len() > 1;
+        let animation = if synthesized_animation {
+            Some(AnimationHeader {
+                tps_numerator: 1,
+                tps_denominator: 1,
+                num_loops: 0,
+                have_timecodes: false,
+            })
+        } else {
+            image.animation
+        };
+
+        let modular_16bit_buffers = matches!(
+            image.bit_depth,
+            JxlBitDepth::Uint8(b) | JxlBitDepth::Uint16(b) if b <= 14
+        );
+
         let image_header = ImageHeader {
             size: SizeHeader {
                 width: image.width,
@@ -202,14 +235,15 @@ impl JxlEncoder {
                 orientation: 1,
                 intrinsic_size: None,
                 preview: None,
-                animation: image.animation,
+                animation,
                 bit_depth: bit_depth_header,
-                modular_16bit_buffers: true,
+                modular_16bit_buffers,
                 ec_info,
-                xyb_encoded: is_vardct && icc_bytes_opt.is_none(),
+                xyb_encoded: is_vardct,
                 colour_encoding,
                 tone_mapping: ToneMapping::default(),
                 opsin_inverse_matrix: OpsinInverseMatrix::default(),
+                ..ImageMetadata::default()
             },
         };
 
@@ -221,12 +255,12 @@ impl JxlEncoder {
 
         let num_frames = image.frames.len();
         for (idx, frame) in image.frames.iter().enumerate() {
-            if frame.width != image.width || frame.height != image.height {
-                return Err(JxlError::InvalidConfig(
-                    "frame dimensions must match image dimensions",
-                ));
-            }
             let is_last = idx + 1 == num_frames;
+            let duration_ticks = if synthesized_animation && !is_last && frame.duration_ticks == 0 {
+                1
+            } else {
+                frame.duration_ticks
+            };
             bw.zero_pad_to_byte();
             match self.config.mode {
                 JxlEncodingMode::ModularLossless { predictor } => {
@@ -236,6 +270,7 @@ impl JxlEncoder {
                         frame,
                         predictor,
                         &self.config,
+                        duration_ticks,
                         is_last,
                     )?;
                 }
@@ -246,6 +281,8 @@ impl JxlEncoder {
                         frame,
                         quality,
                         &self.config,
+                        icc_bytes_opt,
+                        duration_ticks,
                         is_last,
                     )?;
                 }
@@ -281,9 +318,14 @@ impl JxlEncoder {
 fn unpack_frame_to_modular_grids(frame: &JxlFrame) -> Result<Vec<ModularGrid>, JxlError> {
     let w = frame.width as usize;
     let h = frame.height as usize;
-    let num_px = w * h;
+    let num_px = w
+        .checked_mul(h)
+        .ok_or(JxlError::InvalidConfig("frame pixel count overflow"))?;
     let n_ch = frame.layout.channels();
-    let expected_bytes = num_px * n_ch * frame.bit_depth.bytes_per_sample();
+    let expected_bytes = num_px
+        .checked_mul(n_ch)
+        .and_then(|n| n.checked_mul(frame.bit_depth.bytes_per_sample()))
+        .ok_or(JxlError::InvalidConfig("frame byte size overflow"))?;
     if frame.data.len() < expected_bytes {
         return Err(JxlError::InvalidConfig("frame data buffer is too short"));
     }
@@ -327,12 +369,106 @@ fn unpack_frame_to_modular_grids(frame: &JxlFrame) -> Result<Vec<ModularGrid>, J
     Ok(grids)
 }
 
+fn extract_frame_rgb_f32(frame: &JxlFrame) -> Result<[Vec<f32>; 3], JxlError> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let num_px = w
+        .checked_mul(h)
+        .ok_or(JxlError::InvalidConfig("frame pixel count overflow"))?;
+    let n_ch = frame.layout.channels();
+    let expected_bytes = num_px
+        .checked_mul(n_ch)
+        .and_then(|n| n.checked_mul(frame.bit_depth.bytes_per_sample()))
+        .ok_or(JxlError::InvalidConfig("frame byte size overflow"))?;
+    if frame.data.len() < expected_bytes {
+        return Err(JxlError::InvalidConfig("frame data buffer is too short"));
+    }
+
+    let is_gray = matches!(
+        frame.layout,
+        JxlPixelLayout::Gray | JxlPixelLayout::GrayAlpha
+    );
+    let mut r = Vec::with_capacity(num_px);
+    let mut g = Vec::with_capacity(num_px);
+    let mut b = Vec::with_capacity(num_px);
+
+    match frame.bit_depth {
+        JxlBitDepth::Uint8(bits) => {
+            let shift = 8u8.saturating_sub(bits);
+            let inv_max = 1.0 / (((1u32 << bits) - 1).max(1) as f32);
+            for i in 0..num_px {
+                let base = i * n_ch;
+                if is_gray {
+                    let v = f32::from(frame.data[base] >> shift) * inv_max;
+                    r.push(v);
+                    g.push(v);
+                    b.push(v);
+                } else {
+                    r.push(f32::from(frame.data[base] >> shift) * inv_max);
+                    g.push(f32::from(frame.data[base + 1] >> shift) * inv_max);
+                    b.push(f32::from(frame.data[base + 2] >> shift) * inv_max);
+                }
+            }
+        }
+        JxlBitDepth::Uint16(bits) => {
+            let shift = 16u8.saturating_sub(bits);
+            let inv_max = 1.0 / (((1u32 << bits) - 1).max(1) as f32);
+            for i in 0..num_px {
+                let base = i * n_ch;
+                let read16 = |ch: usize| -> f32 {
+                    let off = (base + ch) * 2;
+                    let v16 = u16::from_le_bytes([frame.data[off], frame.data[off + 1]]) >> shift;
+                    f32::from(v16) * inv_max
+                };
+                if is_gray {
+                    let v = read16(0);
+                    r.push(v);
+                    g.push(v);
+                    b.push(v);
+                } else {
+                    r.push(read16(0));
+                    g.push(read16(1));
+                    b.push(read16(2));
+                }
+            }
+        }
+        JxlBitDepth::Float32 => {
+            for i in 0..num_px {
+                let base = i * n_ch;
+                let readf = |ch: usize| -> f32 {
+                    let off = (base + ch) * 4;
+                    f32::from_le_bytes([
+                        frame.data[off],
+                        frame.data[off + 1],
+                        frame.data[off + 2],
+                        frame.data[off + 3],
+                    ])
+                };
+                if is_gray {
+                    let v = readf(0);
+                    r.push(v);
+                    g.push(v);
+                    b.push(v);
+                } else {
+                    r.push(readf(0));
+                    g.push(readf(1));
+                    b.push(readf(2));
+                }
+            }
+        }
+    }
+
+    Ok([r, g, b])
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_modular_frame(
     bw: &mut BitWriter,
     image_header: &ImageHeader,
     frame: &JxlFrame,
     predictor: Predictor,
     config: &JxlConfig,
+    duration: u32,
     is_last: bool,
 ) -> Result<(), JxlError> {
     let ec_count = image_header.metadata.ec_info.len();
@@ -361,7 +497,7 @@ fn encode_modular_frame(
         height: frame.height,
         blending_info: BlendingInfo::default(),
         ec_blending_info: vec![BlendingInfo::default(); ec_count],
-        duration: frame.duration_ticks,
+        duration,
         timecode: 0,
         is_last,
         save_as_reference: 0,
@@ -380,15 +516,20 @@ fn encode_modular_frame(
         grids.insert(2, g0);
     }
 
+    let is_float = frame.bit_depth == JxlBitDepth::Float32;
     let mod_opts = ModularEncodeOptions {
         predictor,
-        use_rct_ycocg: config.use_rct,
-        enable_palette: config.enable_palette,
-        enable_squeeze: config.enable_squeeze,
+        use_rct_ycocg: config.use_rct && !is_float,
+        enable_palette: config.enable_palette && !is_float,
+        enable_squeeze: config.enable_squeeze && !is_float,
         adaptive_tree: config.modular_ma_tree,
         entropy_mode: config.entropy_mode,
         lz77: config.lz77,
-        residual_multiplier: u32::from(config.modular_max_error) + 1,
+        residual_multiplier: if is_float {
+            1
+        } else {
+            u32::from(config.modular_max_error) + 1
+        },
     };
 
     let group_dim = frame_header.group_dim() as usize;
@@ -402,6 +543,8 @@ fn encode_modular_frame(
         encode_modular_subimage_v2(&mut sec_bw, &grids, &mod_opts)?;
         vec![sec_bw.into_bytes()]
     } else {
+        // Multi-group Modular: GlobalModular has 0 channels <= group_dim, so write only
+        // has_global_tree = false + ModularHeader (no dummy MaConfig or EntropyEncoder).
         let mut lf_global_bw = BitWriter::new();
         LfChannelDequantization::default().write(&mut lf_global_bw)?;
         lf_global_bw.write_bool(false); // has_global_tree = false
@@ -411,9 +554,6 @@ fn encode_modular_frame(
             transform: Vec::new(),
         };
         mod_header.write(&mut lf_global_bw)?;
-        MaConfig::write_single_leaf_tree(&mut lf_global_bw, predictor)?;
-        let empty_enc = EntropyEncoder::single_cluster(1, HybridUintConfig::DEFAULT_4_2_0);
-        empty_enc.finish(&mut lf_global_bw)?;
 
         let mut secs = Vec::with_capacity(2 + num_lf_groups + num_groups);
         secs.push(lf_global_bw.into_bytes());
@@ -439,7 +579,13 @@ fn encode_modular_frame(
         secs
     };
 
-    let section_sizes: Vec<u32> = sections.iter().map(|s| s.len() as u32).collect();
+    let section_sizes: Vec<u32> = sections
+        .iter()
+        .map(|s| {
+            u32::try_from(s.len())
+                .map_err(|_| JxlError::LimitExceeded("TOC section size exceeds u32"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Toc::write(bw, &section_sizes)?;
     for sec in sections {
         bw.write_aligned_bytes(&sec);
@@ -447,12 +593,15 @@ fn encode_modular_frame(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_vardct_frame(
     bw: &mut BitWriter,
     image_header: &ImageHeader,
     frame: &JxlFrame,
     quality: f32,
     config: &JxlConfig,
+    icc_bytes_opt: Option<&[u8]>,
+    duration: u32,
     is_last: bool,
 ) -> Result<(), JxlError> {
     let ec_count = image_header.metadata.ec_info.len();
@@ -491,7 +640,7 @@ fn encode_vardct_frame(
         height: frame.height,
         blending_info: BlendingInfo::default(),
         ec_blending_info: vec![BlendingInfo::default(); ec_count],
-        duration: frame.duration_ticks,
+        duration,
         timecode: 0,
         is_last,
         save_as_reference: 0,
@@ -505,8 +654,19 @@ fn encode_vardct_frame(
 
     let w = frame.width as usize;
     let h = frame.height as usize;
-    let num_px = w * h;
-    let rgba8 = frame.to_rgba8();
+    let mut rgb_planes = extract_frame_rgb_f32(frame)?;
+    let num_px = rgb_planes[0].len();
+
+    // If an ICC profile is present, convert source ICC -> sRGB via `moxcms` before XYB encoding.
+    if let Some(icc_bytes) = icc_bytes_opt
+        && let Ok(src_prof) = CmsProfile::from_icc(icc_bytes)
+    {
+        let dst_prof = CmsProfile::new_srgb();
+        if let Ok(xform) = CmsTransform::new(&src_prof, &dst_prof, CmsRenderingIntent::Relative) {
+            let _ = xform.transform_planar(&mut rgb_planes);
+        }
+    }
+
     let mut xyb = [
         FloatGrid::new(w, h),
         FloatGrid::new(w, h),
@@ -527,9 +687,9 @@ fn encode_vardct_frame(
     let intensity_target = image_header.metadata.tone_mapping.intensity_target;
 
     for i in 0..num_px {
-        let rf = f32::from(rgba8[i * 4]) / 255.0;
-        let gf = f32::from(rgba8[i * 4 + 1]) / 255.0;
-        let bf = f32::from(rgba8[i * 4 + 2]) / 255.0;
+        let rf = rgb_planes[0][i];
+        let gf = rgb_planes[1][i];
+        let bf = rgb_planes[2][i];
         let mut rl = apply_inverse_tf(rf, tf, intensity_target);
         let mut gl = apply_inverse_tf(gf, tf, intensity_target);
         let mut bl = apply_inverse_tf(bf, tf, intensity_target);
@@ -551,8 +711,8 @@ fn encode_vardct_frame(
         apply_inverse_gaborish(&mut xyb, weights);
     }
 
-    let all_mod_grids = unpack_frame_to_modular_grids(frame)?;
     let extra_channels: Vec<ModularGrid> = if frame.layout.has_alpha() {
+        let all_mod_grids = unpack_frame_to_modular_grids(frame)?;
         vec![all_mod_grids.last().unwrap().clone()]
     } else {
         Vec::new()
@@ -568,10 +728,42 @@ fn encode_vardct_frame(
     };
     let sections =
         encode_vardct_frame_sections_v2(&xyb, &extra_channels, &frame_header, &vardct_opts)?;
-    let section_sizes: Vec<u32> = sections.iter().map(|s| s.len() as u32).collect();
+    let section_sizes: Vec<u32> = sections
+        .iter()
+        .map(|s| {
+            u32::try_from(s.len())
+                .map_err(|_| JxlError::LimitExceeded("TOC section size exceeds u32"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Toc::write(bw, &section_sizes)?;
     for sec in sections {
         bw.write_aligned_bytes(&sec);
+    }
+    Ok(())
+}
+
+fn validate_plane_bounds(
+    stride: usize,
+    data_len: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<(), JxlError> {
+    if rows == 0 || row_bytes == 0 {
+        return Ok(());
+    }
+    if stride < row_bytes {
+        return Err(JxlError::InvalidConfig(
+            "VideoFrame plane stride smaller than row bytes",
+        ));
+    }
+    let needed = (rows - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(row_bytes))
+        .ok_or(JxlError::InvalidConfig("VideoFrame plane size overflow"))?;
+    if data_len < needed {
+        return Err(JxlError::InvalidConfig(
+            "VideoFrame plane buffer is too short",
+        ));
     }
     Ok(())
 }
@@ -584,31 +776,64 @@ impl JxlFrame {
         if w == 0 || h == 0 {
             return Err(JxlError::InvalidConfig("VideoFrame has zero dimensions"));
         }
+        if frame.bit_depth < 8 || frame.bit_depth > 16 {
+            return Err(JxlError::InvalidConfig(
+                "VideoFrame bit_depth must be in 8..=16",
+            ));
+        }
 
         let (layout, bit_depth, data) = match frame.format {
             PixelFormat::Rgb8 => {
                 let plane = &frame.planes[0];
-                let mut out = Vec::with_capacity(w * h * 3);
+                let row_bytes = w
+                    .checked_mul(3)
+                    .ok_or(JxlError::InvalidConfig("Rgb8 row size overflow"))?;
+                let slice = plane.data.as_slice();
+                validate_plane_bounds(plane.stride, slice.len(), row_bytes, h)?;
+                let mut out = Vec::with_capacity(
+                    row_bytes
+                        .checked_mul(h)
+                        .ok_or(JxlError::InvalidConfig("Rgb8 buffer overflow"))?,
+                );
                 for y in 0..h {
-                    let row = &plane.data.as_slice()[y * plane.stride..y * plane.stride + w * 3];
-                    out.extend_from_slice(row);
+                    let start = y * plane.stride;
+                    out.extend_from_slice(&slice[start..start + row_bytes]);
                 }
                 (JxlPixelLayout::Rgb, JxlBitDepth::Uint8(8), out)
             }
             PixelFormat::Rgba8 => {
                 let plane = &frame.planes[0];
-                let mut out = Vec::with_capacity(w * h * 4);
+                let row_bytes = w
+                    .checked_mul(4)
+                    .ok_or(JxlError::InvalidConfig("Rgba8 row size overflow"))?;
+                let slice = plane.data.as_slice();
+                validate_plane_bounds(plane.stride, slice.len(), row_bytes, h)?;
+                let mut out = Vec::with_capacity(
+                    row_bytes
+                        .checked_mul(h)
+                        .ok_or(JxlError::InvalidConfig("Rgba8 buffer overflow"))?,
+                );
                 for y in 0..h {
-                    let row = &plane.data.as_slice()[y * plane.stride..y * plane.stride + w * 4];
-                    out.extend_from_slice(row);
+                    let start = y * plane.stride;
+                    out.extend_from_slice(&slice[start..start + row_bytes]);
                 }
                 (JxlPixelLayout::Rgba, JxlBitDepth::Uint8(8), out)
             }
             PixelFormat::Bgra8 => {
                 let plane = &frame.planes[0];
-                let mut out = Vec::with_capacity(w * h * 4);
+                let row_bytes = w
+                    .checked_mul(4)
+                    .ok_or(JxlError::InvalidConfig("Bgra8 row size overflow"))?;
+                let slice = plane.data.as_slice();
+                validate_plane_bounds(plane.stride, slice.len(), row_bytes, h)?;
+                let mut out = Vec::with_capacity(
+                    row_bytes
+                        .checked_mul(h)
+                        .ok_or(JxlError::InvalidConfig("Bgra8 buffer overflow"))?,
+                );
                 for y in 0..h {
-                    let row = &plane.data.as_slice()[y * plane.stride..y * plane.stride + w * 4];
+                    let start = y * plane.stride;
+                    let row = &slice[start..start + row_bytes];
                     for px in row.as_chunks::<4>().0 {
                         out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
                     }
@@ -617,19 +842,37 @@ impl JxlFrame {
             }
             PixelFormat::I400 => {
                 let plane = &frame.planes[0];
+                let slice = plane.data.as_slice();
                 if frame.bit_depth == 8 {
-                    let mut out = Vec::with_capacity(w * h);
+                    validate_plane_bounds(plane.stride, slice.len(), w, h)?;
+                    let mut out = Vec::with_capacity(
+                        w.checked_mul(h)
+                            .ok_or(JxlError::InvalidConfig("I400 buffer overflow"))?,
+                    );
                     for y in 0..h {
-                        let row = &plane.data.as_slice()[y * plane.stride..y * plane.stride + w];
-                        out.extend_from_slice(row);
+                        let start = y * plane.stride;
+                        out.extend_from_slice(&slice[start..start + w]);
                     }
                     (JxlPixelLayout::Gray, JxlBitDepth::Uint8(8), out)
                 } else {
-                    let mut out = Vec::with_capacity(w * h * 2);
+                    let row_bytes = w
+                        .checked_mul(2)
+                        .ok_or(JxlError::InvalidConfig("I400 row size overflow"))?;
+                    validate_plane_bounds(plane.stride, slice.len(), row_bytes, h)?;
+                    let shift = 16u8.saturating_sub(frame.bit_depth);
+                    let mut out = Vec::with_capacity(
+                        row_bytes
+                            .checked_mul(h)
+                            .ok_or(JxlError::InvalidConfig("I400 buffer overflow"))?,
+                    );
                     for y in 0..h {
-                        let row =
-                            &plane.data.as_slice()[y * plane.stride..y * plane.stride + w * 2];
-                        out.extend_from_slice(row);
+                        let start = y * plane.stride;
+                        for x in 0..w {
+                            let off = start + x * 2;
+                            let v16 = u16::from_le_bytes([slice[off], slice[off + 1]]);
+                            let msb = v16.wrapping_shl(u32::from(shift));
+                            out.extend_from_slice(&msb.to_le_bytes());
+                        }
                     }
                     (
                         JxlPixelLayout::Gray,
@@ -645,42 +888,89 @@ impl JxlFrame {
                 let (sub_x, sub_y) = frame.format.subsampling();
                 let sx = 1usize << sub_x;
                 let sy = 1usize << sub_y;
+                let cw = w.div_ceil(sx);
+                let ch = h.div_ceil(sy);
                 let y_slice = py.data.as_slice();
                 let u_slice = pu.data.as_slice();
                 let v_slice = pv.data.as_slice();
-                let max_val = ((1u32 << frame.bit_depth) - 1) as f32;
-                let mid = (1u32 << (frame.bit_depth - 1)) as f32;
-                let mut out = Vec::with_capacity(w * h * 3);
-                for y in 0..h {
-                    for x in 0..w {
-                        let (yv, uv, vv) = if frame.bit_depth == 8 {
-                            (
-                                f32::from(y_slice[y * py.stride + x]),
-                                f32::from(u_slice[(y / sy) * pu.stride + (x / sx)]) - 128.0,
-                                f32::from(v_slice[(y / sy) * pv.stride + (x / sx)]) - 128.0,
-                            )
-                        } else {
-                            let yo = y * py.stride + x * 2;
-                            let uo = (y / sy) * pu.stride + (x / sx) * 2;
-                            let vo = (y / sy) * pv.stride + (x / sx) * 2;
-                            let y16 = u16::from_le_bytes([y_slice[yo], y_slice[yo + 1]]);
-                            let u16 = u16::from_le_bytes([u_slice[uo], u_slice[uo + 1]]);
-                            let v16 = u16::from_le_bytes([v_slice[vo], v_slice[vo + 1]]);
-                            (
-                                f32::from(y16) * (255.0 / max_val),
-                                (f32::from(u16) - mid) * (255.0 / max_val),
-                                (f32::from(v16) - mid) * (255.0 / max_val),
-                            )
-                        };
-                        let r = (yv + 1.402 * vv).round().clamp(0.0, 255.0) as u8;
-                        let g = (yv - 0.344136 * uv - 0.714136 * vv)
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
-                        let b = (yv + 1.772 * uv).round().clamp(0.0, 255.0) as u8;
-                        out.extend_from_slice(&[r, g, b]);
+
+                let bpp = if frame.bit_depth == 8 { 1usize } else { 2usize };
+                let y_row = w
+                    .checked_mul(bpp)
+                    .ok_or(JxlError::InvalidConfig("YUV Y row size overflow"))?;
+                let c_row = cw
+                    .checked_mul(bpp)
+                    .ok_or(JxlError::InvalidConfig("YUV chroma row size overflow"))?;
+                validate_plane_bounds(py.stride, y_slice.len(), y_row, h)?;
+                validate_plane_bounds(pu.stride, u_slice.len(), c_row, ch)?;
+                validate_plane_bounds(pv.stride, v_slice.len(), c_row, ch)?;
+
+                let num_px = w
+                    .checked_mul(h)
+                    .ok_or(JxlError::InvalidConfig("YUV pixel count overflow"))?;
+
+                if frame.bit_depth == 8 {
+                    let mut out = Vec::with_capacity(
+                        num_px
+                            .checked_mul(3)
+                            .ok_or(JxlError::InvalidConfig("RGB8 buffer overflow"))?,
+                    );
+                    for y in 0..h {
+                        let cy = y / sy;
+                        for x in 0..w {
+                            let cx = x / sx;
+                            let yv = f32::from(y_slice[y * py.stride + x]);
+                            let uv = f32::from(u_slice[cy * pu.stride + cx]) - 128.0;
+                            let vv = f32::from(v_slice[cy * pv.stride + cx]) - 128.0;
+                            let r = (yv + 1.402 * vv).round().clamp(0.0, 255.0) as u8;
+                            let g = (yv - 0.344_136 * uv - 0.714_136 * vv)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            let b = (yv + 1.772 * uv).round().clamp(0.0, 255.0) as u8;
+                            out.extend_from_slice(&[r, g, b]);
+                        }
                     }
+                    (JxlPixelLayout::Rgb, JxlBitDepth::Uint8(8), out)
+                } else {
+                    let max_val = ((1u32 << frame.bit_depth) - 1) as f32;
+                    let mid = (1u32 << (frame.bit_depth - 1)) as f32;
+                    let shift = 16u8.saturating_sub(frame.bit_depth);
+                    let mut out = Vec::with_capacity(
+                        num_px
+                            .checked_mul(6)
+                            .ok_or(JxlError::InvalidConfig("RGB16 buffer overflow"))?,
+                    );
+                    for y in 0..h {
+                        let cy = y / sy;
+                        for x in 0..w {
+                            let cx = x / sx;
+                            let yo = y * py.stride + x * 2;
+                            let uo = cy * pu.stride + cx * 2;
+                            let vo = cy * pv.stride + cx * 2;
+                            let yv = f32::from(u16::from_le_bytes([y_slice[yo], y_slice[yo + 1]]));
+                            let uv =
+                                f32::from(u16::from_le_bytes([u_slice[uo], u_slice[uo + 1]])) - mid;
+                            let vv =
+                                f32::from(u16::from_le_bytes([v_slice[vo], v_slice[vo + 1]])) - mid;
+                            let r = ((yv + 1.402 * vv).round().clamp(0.0, max_val) as u16)
+                                .wrapping_shl(u32::from(shift));
+                            let g = ((yv - 0.344_136 * uv - 0.714_136 * vv)
+                                .round()
+                                .clamp(0.0, max_val) as u16)
+                                .wrapping_shl(u32::from(shift));
+                            let b = ((yv + 1.772 * uv).round().clamp(0.0, max_val) as u16)
+                                .wrapping_shl(u32::from(shift));
+                            out.extend_from_slice(&r.to_le_bytes());
+                            out.extend_from_slice(&g.to_le_bytes());
+                            out.extend_from_slice(&b.to_le_bytes());
+                        }
+                    }
+                    (
+                        JxlPixelLayout::Rgb,
+                        JxlBitDepth::Uint16(frame.bit_depth),
+                        out,
+                    )
                 }
-                (JxlPixelLayout::Rgb, JxlBitDepth::Uint8(8), out)
             }
         };
 

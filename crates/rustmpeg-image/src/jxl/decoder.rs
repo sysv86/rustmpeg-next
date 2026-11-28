@@ -12,9 +12,9 @@ use super::bits::{BitReader, unpack_signed};
 use super::container::{ParsedContainer, parse_container};
 use super::entropy::EntropyDecoder;
 use super::headers::{
-    BitDepthHeader, BlendMode, ColourEncoding, ColourSpace, EdgePreservingFilter, FrameEncoding,
-    FrameHeader, FrameType, GaborFilter, ImageHeader, Primaries, Toc, TocGroupKind,
-    TransferFunctionHeader, read_icc,
+    BitDepthHeader, BlendMode, ColourEncoding, ColourSpace, EdgePreservingFilter, ExtraChannelInfo,
+    ExtraChannelType, FrameEncoding, FrameHeader, FrameType, GaborFilter, ImageHeader,
+    ImageMetadata, Primaries, Toc, TocGroupKind, TransferFunctionHeader, read_icc,
 };
 use super::modular::{ChannelShift, GlobalModularState, ModularChannelInfo, ModularGrid};
 use super::vardct::{
@@ -23,6 +23,22 @@ use super::vardct::{
     reconstruct_vardct_xyb_with_lf_frame, xyb_to_target_rgb,
 };
 use super::{JxlBitDepth, JxlColorEncoding, JxlError, JxlFrame, JxlImage, JxlPixelLayout};
+
+/// Maximum number of frames decoded from a single JXL codestream.
+const MAX_JXL_FRAMES: usize = 65_536;
+
+/// Maximum total float sample count (`width * height * channels`) per canvas or frame.
+const MAX_PIXEL_SAMPLE_BUDGET: u64 = 256 * 1024 * 1024;
+
+/// Small alpha floor used when unpremultiplying associated alpha before CMS transforms.
+const SMALL_ALPHA: f32 = 1.0 / ((1u32 << 26) as f32);
+
+/// Per-slot reference frame storage (`channels` holds 3 color channels + extra channels).
+#[derive(Debug, Clone)]
+struct RefFrame {
+    channels: Vec<FloatGrid>,
+    is_in_xyb: bool,
+}
 
 /// JPEG XL v2 decoder supporting both bare codestreams and ISO/IEC 18181-2 containers,
 /// Modular (lossless/XYB/YCbCr) and VarDCT (lossy) frames, `Patches`, `Splines`, `Noise`,
@@ -78,24 +94,6 @@ impl JxlDecoder {
             None
         };
 
-        // Preview frame (if present) precedes regular frames and is byte-aligned.
-        if let Some(ref preview) = image_header.metadata.preview {
-            br.zero_pad_to_byte()?;
-            let mut preview_header = image_header.clone();
-            preview_header.size.width = preview.width;
-            preview_header.size.height = preview.height;
-            preview_header.metadata.preview = None;
-            let _ = decode_one_frame_internal(
-                &mut br,
-                codestream,
-                &preview_header,
-                &mut [None, None, None, None],
-                &mut [None, None, None, None],
-                0,
-                0,
-            )?;
-        }
-
         let width = image_header.width_with_orientation();
         let height = image_header.height_with_orientation();
         let unoriented_w = image_header.size.width as usize;
@@ -108,6 +106,39 @@ impl JxlDecoder {
             .ec_info
             .iter()
             .position(|ec| ec.is_alpha());
+        let alpha_associated = alpha_ec_idx
+            .and_then(|idx| image_header.metadata.ec_info[idx].alpha_associated())
+            .unwrap_or(false);
+
+        let total_ch = 3usize
+            .checked_add(image_header.metadata.ec_info.len())
+            .ok_or(JxlError::LimitExceeded("channel count overflow"))?;
+        validate_sample_budget(unoriented_w, unoriented_h, total_ch)?;
+
+        let mut visible_frames_num = 0usize;
+        let mut invisible_frames_num = 0usize;
+
+        // Preview frame (if present) precedes regular frames and is byte-aligned.
+        if let Some(ref preview) = image_header.metadata.preview {
+            br.zero_pad_to_byte()?;
+            let mut preview_header = image_header.clone();
+            preview_header.size.width = preview.width;
+            preview_header.size.height = preview.height;
+            preview_header.metadata.preview = None;
+            validate_sample_budget(preview.width as usize, preview.height as usize, total_ch)?;
+            let mut preview_refs: [Option<RefFrame>; 4] = [None, None, None, None];
+            let mut preview_lfs: [Option<[FloatGrid; 3]>; 4] = [None, None, None, None];
+            let _ = decode_one_frame_internal(
+                &mut br,
+                codestream,
+                &preview_header,
+                &mut preview_refs,
+                &mut preview_lfs,
+                &mut visible_frames_num,
+                &mut invisible_frames_num,
+                true,
+            )?;
+        }
 
         let layout = match (is_gray, has_alpha) {
             (true, false) => JxlPixelLayout::Gray,
@@ -129,86 +160,93 @@ impl JxlDecoder {
             JxlBitDepth::Uint8(bits as u8)
         };
 
-        let total_ch = if is_gray { 1 } else { 3 } + image_header.metadata.ec_info.len();
-        let mut ref_frames: [Option<Vec<FloatGrid>>; 4] = [None, None, None, None];
+        let mut ref_frames: [Option<RefFrame>; 4] = [None, None, None, None];
         let mut lf_frames: [Option<[FloatGrid; 3]>; 4] = [None, None, None, None];
-        let mut canvas: Option<Vec<FloatGrid>> = None;
         let mut frames = Vec::new();
-        let mut visible_frames_num = 0usize;
-        let mut invisible_frames_num = 0usize;
+        let mut decoded_frame_count = 0usize;
+        let mut icc_applied = false;
 
         loop {
             br.zero_pad_to_byte()?;
             if br.bytes_read() >= codestream.len() {
                 break;
             }
+            decoded_frame_count += 1;
+            if decoded_frame_count > MAX_JXL_FRAMES {
+                return Err(JxlError::LimitExceeded(
+                    "maximum frame count exceeded in JXL stream",
+                ));
+            }
+
             let decoded_frame = decode_one_frame_internal(
                 &mut br,
                 codestream,
                 &image_header,
                 &mut ref_frames,
                 &mut lf_frames,
-                visible_frames_num,
-                invisible_frames_num,
+                &mut visible_frames_num,
+                &mut invisible_frames_num,
+                false,
             )?;
             let is_last = decoded_frame.header.is_last;
 
             let visible = decoded_frame.header.frame_type.is_normal_frame()
                 && (decoded_frame.header.duration > 0 || decoded_frame.header.is_last);
-            if visible {
-                visible_frames_num += 1;
-                invisible_frames_num = 0;
-            } else {
-                invisible_frames_num += 1;
-            }
 
-            if decoded_frame.header.frame_type == FrameType::RegularFrame
-                || decoded_frame.header.frame_type == FrameType::SkipProgressive
-            {
-                let mut next_canvas = canvas.take().unwrap_or_else(|| {
-                    (0..total_ch)
-                        .map(|_| FloatGrid::new(unoriented_w, unoriented_h))
-                        .collect()
-                });
-                blend_onto_canvas(
-                    &mut next_canvas,
-                    &decoded_frame.channels,
-                    &decoded_frame.header,
-                    &image_header,
-                    is_gray,
-                );
+            if visible && decoded_frame.header.frame_type.is_normal_frame() {
+                let mut canvas_chs = decoded_frame.channels;
+                if canvas_chs.len() < 3 {
+                    return Err(JxlError::InvalidBitstream(
+                        "decoded frame missing color channels",
+                    ));
+                }
 
-                if visible {
-                    let mut out_channels = if is_gray {
-                        vec![next_canvas[0].clone()]
-                    } else {
-                        vec![
-                            next_canvas[0].clone(),
-                            next_canvas[1].clone(),
-                            next_canvas[2].clone(),
-                        ]
-                    };
-                    if let Some(a_idx) = alpha_ec_idx {
-                        let c_offset = if is_gray { 1 } else { 3 };
-                        if c_offset + a_idx < next_canvas.len() {
-                            out_channels.push(next_canvas[c_offset + a_idx].clone());
+                // Composite SpotColour extra channels onto RGB after blending and reference save.
+                if !is_gray {
+                    apply_spot_colors(&mut canvas_chs, &image_header.metadata.ec_info);
+                }
+
+                let mut out_channels = if is_gray {
+                    vec![canvas_chs[0].clone()]
+                } else {
+                    vec![
+                        canvas_chs[0].clone(),
+                        canvas_chs[1].clone(),
+                        canvas_chs[2].clone(),
+                    ]
+                };
+                if let Some(a_idx) = alpha_ec_idx
+                    && 3 + a_idx < canvas_chs.len()
+                {
+                    out_channels.push(canvas_chs[3 + a_idx].clone());
+                }
+
+                // Apply orientation `1..=8`.
+                let mut oriented: Vec<FloatGrid> = out_channels
+                    .into_iter()
+                    .map(|g| apply_orientation(&g, image_header.metadata.orientation))
+                    .collect();
+
+                // For XYB + embedded ICC, `xyb_to_target_rgb` outputs linear sRGB; apply sRGB OETF
+                // (and optional sRGB -> embedded ICC when `apply_icc` is false).
+                if image_header.metadata.xyb_encoded
+                    && !is_gray
+                    && oriented.len() >= 3
+                    && let Some(ref icc_bytes) = icc_profile
+                {
+                    for ch in oriented.iter_mut().take(3) {
+                        for v in &mut ch.data {
+                            *v = super::vardct::apply_forward_tf(
+                                *v,
+                                super::headers::TransferFunctionHeader::Srgb,
+                                255.0,
+                            );
                         }
                     }
-
-                    // Apply orientation `1..=8`.
-                    let mut oriented: Vec<FloatGrid> = out_channels
-                        .into_iter()
-                        .map(|g| apply_orientation(&g, image_header.metadata.orientation))
-                        .collect();
-
-                    // Optional ICC -> sRGB transform on 3-channel RGB when `apply_icc` is enabled.
-                    if self.apply_icc
-                        && !is_gray
-                        && oriented.len() >= 3
-                        && let Some(ref icc_bytes) = icc_profile
-                        && let Ok(src_prof) = CmsProfile::from_icc(icc_bytes)
-                    {
-                        let dst_prof = CmsProfile::new_srgb();
+                    if self.apply_icc {
+                        icc_applied = true;
+                    } else if let Ok(dst_prof) = CmsProfile::from_icc(icc_bytes) {
+                        let src_prof = CmsProfile::new_srgb();
                         if let Ok(xform) =
                             CmsTransform::new(&src_prof, &dst_prof, CmsRenderingIntent::Perceptual)
                         {
@@ -224,20 +262,65 @@ impl JxlDecoder {
                             }
                         }
                     }
-
-                    let packed = pack_float_channels(&oriented, bit_depth);
-                    frames.push(JxlFrame {
-                        width,
-                        height,
-                        layout,
-                        bit_depth,
-                        duration_ticks: decoded_frame.header.duration,
-                        name: decoded_frame.header.name.clone(),
-                        data: packed,
-                    });
                 }
 
-                canvas = Some(next_canvas);
+                // Optional ICC -> sRGB transform only when `!xyb_encoded` (avoiding double-transform).
+                if self.apply_icc
+                    && !image_header.metadata.xyb_encoded
+                    && !is_gray
+                    && oriented.len() >= 3
+                    && let Some(ref icc_bytes) = icc_profile
+                    && let Ok(src_prof) = CmsProfile::from_icc(icc_bytes)
+                {
+                    let dst_prof = CmsProfile::new_srgb();
+                    if let Ok(xform) =
+                        CmsTransform::new(&src_prof, &dst_prof, CmsRenderingIntent::Perceptual)
+                    {
+                        let mut planes = vec![
+                            oriented[0].data.clone(),
+                            oriented[1].data.clone(),
+                            oriented[2].data.clone(),
+                        ];
+                        // Unpremultiply associated alpha before CMS transform.
+                        if alpha_associated && oriented.len() >= 4 {
+                            let alpha_data = &oriented[3].data;
+                            let n = planes[0].len().min(alpha_data.len());
+                            for i in 0..n {
+                                let inv_a = 1.0 / alpha_data[i].max(SMALL_ALPHA);
+                                planes[0][i] *= inv_a;
+                                planes[1][i] *= inv_a;
+                                planes[2][i] *= inv_a;
+                            }
+                        }
+                        if xform.transform_planar(&mut planes).is_ok() {
+                            if alpha_associated && oriented.len() >= 4 {
+                                let alpha_data = &oriented[3].data;
+                                let n = planes[0].len().min(alpha_data.len());
+                                for i in 0..n {
+                                    let a = alpha_data[i].max(SMALL_ALPHA);
+                                    planes[0][i] *= a;
+                                    planes[1][i] *= a;
+                                    planes[2][i] *= a;
+                                }
+                            }
+                            oriented[0].data = planes.remove(0);
+                            oriented[1].data = planes.remove(0);
+                            oriented[2].data = planes.remove(0);
+                            icc_applied = true;
+                        }
+                    }
+                }
+
+                let packed = pack_float_channels(&oriented, bit_depth)?;
+                frames.push(JxlFrame {
+                    width,
+                    height,
+                    layout,
+                    bit_depth,
+                    duration_ticks: decoded_frame.header.duration,
+                    name: decoded_frame.header.name.clone(),
+                    data: packed,
+                });
             }
 
             if is_last {
@@ -251,7 +334,9 @@ impl JxlDecoder {
             ));
         }
 
-        let color_encoding = if let Some(icc) = icc_profile {
+        let color_encoding = if icc_applied {
+            JxlColorEncoding::Srgb
+        } else if let Some(icc) = icc_profile {
             JxlColorEncoding::Icc(icc)
         } else {
             match &image_header.metadata.colour_encoding {
@@ -295,6 +380,19 @@ impl JxlDecoder {
     }
 }
 
+fn validate_sample_budget(width: usize, height: usize, channels: usize) -> Result<(), JxlError> {
+    let total = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|px| px.checked_mul(channels as u64))
+        .ok_or(JxlError::LimitExceeded("image sample count overflow"))?;
+    if total > MAX_PIXEL_SAMPLE_BUDGET {
+        return Err(JxlError::LimitExceeded(
+            "image pixel memory budget exceeded",
+        ));
+    }
+    Ok(())
+}
+
 struct InternalDecodedFrame {
     header: FrameHeader,
     channels: Vec<FloatGrid>,
@@ -305,12 +403,36 @@ fn decode_one_frame_internal(
     br: &mut BitReader<'_>,
     codestream: &[u8],
     image_header: &ImageHeader,
-    ref_frames: &mut [Option<Vec<FloatGrid>>; 4],
+    ref_frames: &mut [Option<RefFrame>; 4],
     lf_frames: &mut [Option<[FloatGrid; 3]>; 4],
-    visible_frames_num: usize,
-    invisible_frames_num: usize,
+    visible_frames_num: &mut usize,
+    invisible_frames_num: &mut usize,
+    is_preview: bool,
 ) -> Result<InternalDecodedFrame, JxlError> {
     let frame_header = FrameHeader::parse(br, image_header)?;
+    let total_ch = 3usize
+        .checked_add(image_header.metadata.ec_info.len())
+        .ok_or(JxlError::LimitExceeded("channel count overflow"))?;
+    validate_sample_budget(
+        frame_header.width as usize,
+        frame_header.height as usize,
+        total_ch,
+    )?;
+
+    // Update visible/invisible frame counters before noise synthesis per ISO/IEC 18181-1.
+    if is_preview {
+        *invisible_frames_num += 1;
+    } else {
+        let visible = frame_header.frame_type.is_normal_frame()
+            && (frame_header.duration > 0 || frame_header.is_last);
+        if visible {
+            *visible_frames_num += 1;
+            *invisible_frames_num = 0;
+        } else {
+            *invisible_frames_num += 1;
+        }
+    }
+
     let toc = Toc::parse(br, &frame_header)?;
 
     let payload_start = br.bytes_read();
@@ -320,7 +442,11 @@ fn decode_one_frame_internal(
     let frame_payload = codestream
         .get(payload_start..payload_end)
         .ok_or(JxlError::UnexpectedEof)?;
-    br.skip_bits(toc.total_size * 8)?;
+    let total_bits = toc
+        .total_size
+        .checked_mul(8)
+        .ok_or(JxlError::LimitExceeded("TOC total bit size overflow"))?;
+    br.skip_bits(total_bits)?;
 
     let single_section = toc.is_single_entry();
     let mut single_br = BitReader::new(if single_section {
@@ -339,7 +465,12 @@ fn decode_one_frame_internal(
 
     // Parse optional `Patches`, `Splines`, `NoiseParameters` in `LfGlobal`.
     let patches = if frame_header.flags.patches() {
-        Some(parse_patches(lf_global_br, image_header, &frame_header)?)
+        Some(parse_patches(
+            lf_global_br,
+            image_header,
+            &frame_header,
+            ref_frames,
+        )?)
     } else {
         None
     };
@@ -398,13 +529,24 @@ fn decode_one_frame_internal(
         .iter()
         .zip(image_header.metadata.ec_info.iter())
     {
-        let ec_up_shift = ec_up.trailing_zeros();
-        let actual_shift = (ec_up_shift + ec_info.dim_shift).saturating_sub(color_up_shift);
-        mod_channels.push(ModularChannelInfo::new(
-            color_w,
-            color_h,
-            ChannelShift::from_shift(actual_shift),
-        ));
+        if ec_up < frame_header.upsampling {
+            // Extra channel has higher resolution than color channels: use DivCeil(frame_dim, ec_up).
+            let ec_w = frame_header.sample_width(ec_up);
+            let ec_h = frame_header.sample_height(ec_up);
+            mod_channels.push(ModularChannelInfo::new(
+                ec_w,
+                ec_h,
+                ChannelShift::from_shift(ec_info.dim_shift),
+            ));
+        } else {
+            let ec_up_shift = ec_up.trailing_zeros();
+            let actual_shift = (ec_up_shift + ec_info.dim_shift).saturating_sub(color_up_shift);
+            mod_channels.push(ModularChannelInfo::new(
+                color_w,
+                color_h,
+                ChannelShift::from_shift(actual_shift),
+            ));
+        }
     }
 
     let pass_shifts = frame_header.pass_shifts();
@@ -480,13 +622,14 @@ fn decode_one_frame_internal(
                 image_header,
                 &frame_header,
                 &lf_dequant,
-            )
+            )?
         }
         FrameEncoding::VarDct => {
-            let (quantizer, hf_block_ctx, lf_chan_corr) = vardct_global.unwrap();
+            let (quantizer, hf_block_ctx, lf_chan_corr) =
+                vardct_global.ok_or(JxlError::InvalidBitstream("missing VarDCT global headers"))?;
             let global_ma = gmodular.global_ma_config.clone();
 
-            let mut lf_groups = Vec::with_capacity(num_lf_groups as usize);
+            let mut lf_groups = Vec::with_capacity((num_lf_groups as usize).min(4096));
             for lf_idx in 0..num_lf_groups {
                 let mut lfg_br;
                 let active_br: &mut BitReader<'_> = if single_section {
@@ -567,12 +710,15 @@ fn decode_one_frame_internal(
                     let gx = group_idx % groups_per_row;
                     let gy = group_idx / groups_per_row;
                     let lf_idx = ((gy / 8) * lf_groups_per_row + (gx / 8)) as usize;
+                    let lf_group = lf_groups
+                        .get(lf_idx)
+                        .ok_or(JxlError::InvalidBitstream("LF group index out of bounds"))?;
                     decode_hf_pass_group(
                         active_pg_br,
                         &frame_header,
                         &hf_block_ctx,
                         &hf_global,
-                        &lf_groups[lf_idx],
+                        lf_group,
                         pass_idx,
                         group_idx,
                         &mut hf_coeff_grid,
@@ -587,9 +733,13 @@ fn decode_one_frame_internal(
                 }
             }
 
-            let ext_lf = lf_frames
-                .get(frame_header.lf_level as usize)
-                .and_then(|opt| opt.as_ref());
+            let ext_lf = if frame_header.flags.use_lf_frame() {
+                lf_frames
+                    .get(frame_header.lf_level as usize)
+                    .and_then(|opt| opt.as_ref())
+            } else {
+                None
+            };
             let mut xyb = reconstruct_vardct_xyb_with_lf_frame(
                 image_header,
                 &frame_header,
@@ -601,6 +751,17 @@ fn decode_one_frame_internal(
                 &hf_coeff_grid,
                 ext_lf,
             );
+
+            // Upsample subsampled YCbCr chroma planes if needed before restoration filters.
+            if frame_header.do_ycbcr {
+                let cw = color_w as usize;
+                let ch = color_h as usize;
+                for plane in &mut xyb {
+                    if plane.width != cw || plane.height != ch {
+                        *plane = upsample_chroma_plane(plane, cw, ch);
+                    }
+                }
+            }
 
             if let GaborFilter::Enabled(weights) = frame_header.restoration_filter.gab {
                 apply_gaborish(&mut xyb, weights);
@@ -626,59 +787,155 @@ fn decode_one_frame_internal(
         }
     };
 
-    // Save hierarchical `LfFrame` if `frame_type == FrameType::LfFrame`.
-    if frame_header.frame_type == FrameType::LfFrame && (1..=4).contains(&frame_header.lf_level) {
-        lf_frames[(frame_header.lf_level - 1) as usize] = Some(color_floats.clone());
-    }
-
-    // Upsample color and extra channels to `(frame_header.width, frame_header.height)` before
-    // rendering features (`Patches`, `Splines`, `Noise`) per ISO/IEC 18181-1 Annex J.
+    // Render pipeline stages in ISO/IEC 18181-1 / libjxl `dec_cache.cc:186-290` order:
     let target_w = frame_header.width as usize;
     let target_h = frame_header.height as usize;
-    for ch in &mut color_floats {
-        if ch.width != target_w || ch.height != target_h {
-            *ch = upsample_nn_grid(ch, target_w, target_h);
+
+    // Stage (1): Early EC upsampling (only if any EC has `ec_upsampling != frame_header.upsampling`).
+    let mut late_ec_upsample = frame_header.upsampling != 1;
+    for &ec_up in &frame_header.ec_upsampling {
+        if ec_up != frame_header.upsampling {
+            late_ec_upsample = false;
         }
     }
-    for ch in &mut ec_floats {
-        if ch.width != target_w || ch.height != target_h {
-            *ch = upsample_nn_grid(ch, target_w, target_h);
+    if !late_ec_upsample {
+        for (ec_idx, ch) in ec_floats.iter_mut().enumerate() {
+            let ec_up = frame_header.ec_upsampling.get(ec_idx).copied().unwrap_or(1);
+            if ec_up > 1 {
+                *ch = upsample_5x5_grid(ch, ec_up, target_w, target_h, &image_header.metadata);
+            }
+            if frame_header.frame_type != FrameType::LfFrame
+                && (ch.width != target_w || ch.height != target_h)
+            {
+                *ch = upsample_to_target(ch, target_w, target_h, &image_header.metadata);
+            }
+        }
+    } else {
+        // When late_ec_upsample is true, ensure any dim_shift ECs match (color_w, color_h) before patches.
+        let cw = color_w as usize;
+        let ch_h = color_h as usize;
+        for ch in &mut ec_floats {
+            if ch.width != cw || ch.height != ch_h {
+                *ch = upsample_to_target(ch, cw, ch_h, &image_header.metadata);
+            }
         }
     }
 
-    let is_gray = image_header.metadata.grayscale();
-    let color_ch_count = if is_gray { 1 } else { 3 };
-
-    // Apply `Splines` in XYB / pre-CT color space when 3 color channels are active.
-    if let Some(ref spline_data) = splines
-        && (!is_gray || image_header.metadata.xyb_encoded || frame_header.do_ycbcr)
-    {
-        render_splines(
-            &frame_header,
-            &mut color_floats,
-            spline_data,
-            base_correlations_xb,
-        );
+    // Stage (2): Patches (pre-CT, before color upsampling).
+    if let Some(ref patch_list) = patches {
+        if frame_header.upsampling != 1
+            && frame_header
+                .ec_upsampling
+                .iter()
+                .any(|&u| u != frame_header.upsampling)
+        {
+            return Err(JxlError::InvalidBitstream(
+                "patches not allowed when ec_upsampling differs from color upsampling",
+            ));
+        }
+        let mut pre_up_channels = vec![
+            color_floats[0].clone(),
+            color_floats[1].clone(),
+            color_floats[2].clone(),
+        ];
+        pre_up_channels.extend(ec_floats);
+        apply_patches(
+            &mut pre_up_channels,
+            patch_list,
+            ref_frames,
+            &image_header.metadata.ec_info,
+        )?;
+        let mut it = pre_up_channels.into_iter();
+        color_floats = [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()];
+        ec_floats = it.collect();
     }
 
-    // Apply `Noise` in XYB / pre-CT color space when 3 color channels are active.
-    if let Some(ref noise_params) = noise
-        && (!is_gray || image_header.metadata.xyb_encoded || frame_header.do_ycbcr)
-    {
+    // Stage (3): Splines (pre-CT, before color upsampling).
+    if let Some(ref spline_data) = splines {
+        render_splines(&mut color_floats, spline_data, base_correlations_xb);
+    }
+
+    // Stage (4): Color upsampling (+ late EC upsampling when `ec_upsampling == upsampling`).
+    if frame_header.upsampling > 1 {
+        for ch in &mut color_floats {
+            if ch.width != target_w || ch.height != target_h {
+                *ch = upsample_5x5_grid(
+                    ch,
+                    frame_header.upsampling,
+                    target_w,
+                    target_h,
+                    &image_header.metadata,
+                );
+            }
+        }
+        if late_ec_upsample {
+            for ch in &mut ec_floats {
+                if ch.width != target_w || ch.height != target_h {
+                    *ch = upsample_5x5_grid(
+                        ch,
+                        frame_header.upsampling,
+                        target_w,
+                        target_h,
+                        &image_header.metadata,
+                    );
+                }
+            }
+        }
+    }
+
+    // Stage (5): Noise (upsampled pre-CT space).
+    if let Some(ref noise_params) = noise {
         render_noise(
             &frame_header,
-            visible_frames_num,
-            invisible_frames_num,
+            *visible_frames_num,
+            *invisible_frames_num,
             base_correlations_xb,
             &mut color_floats,
             noise_params,
         );
     }
 
-    // Convert XYB or YCbCr to target RGB / Grey (unless `save_before_ct && !is_last`).
+    // Stage (6): Save `LfFrame` (`dc_level`).
+    if frame_header.frame_type == FrameType::LfFrame && (1..=4).contains(&frame_header.lf_level) {
+        lf_frames[(frame_header.lf_level - 1) as usize] = Some(color_floats.clone());
+    }
+
+    // Stage (7): Save reference slot if `can_reference() && save_before_ct`.
+    let can_ref =
+        frame_header.can_reference() || frame_header.frame_type == FrameType::ReferenceOnly;
+    if can_ref && frame_header.save_before_ct && (frame_header.save_as_reference as usize) < 4 {
+        let mut pre_ct_chs = vec![
+            color_floats[0].clone(),
+            color_floats[1].clone(),
+            color_floats[2].clone(),
+        ];
+        pre_ct_chs.extend(ec_floats.iter().cloned());
+        ref_frames[frame_header.save_as_reference as usize] = Some(RefFrame {
+            channels: pre_ct_chs,
+            is_in_xyb: true,
+        });
+    }
+
+    // Early exit for LfFrame or pre-CT ReferenceOnly frames (no CT or blending needed).
+    if frame_header.frame_type == FrameType::LfFrame
+        || (frame_header.frame_type == FrameType::ReferenceOnly && frame_header.save_before_ct)
+    {
+        let mut chs = vec![
+            color_floats[0].clone(),
+            color_floats[1].clone(),
+            color_floats[2].clone(),
+        ];
+        chs.extend(ec_floats);
+        return Ok(InternalDecodedFrame {
+            header: frame_header,
+            channels: chs,
+        });
+    }
+
+    // Stage (8): Color Transform (YCbCr or XYB->target; never skipped on visible frames).
     if frame_header.do_ycbcr {
         ycbcr_grids_to_rgb(&mut color_floats);
-    } else if image_header.metadata.xyb_encoded && !frame_header.save_before_ct {
+    } else if image_header.metadata.xyb_encoded {
         xyb_to_target_rgb(
             &mut color_floats,
             &image_header.metadata.opsin_inverse_matrix,
@@ -687,37 +944,58 @@ fn decode_one_frame_internal(
         );
     }
 
-    let mut color_and_ec_floats = if is_gray {
-        vec![color_floats[0].clone()]
+    let mut frame_channels = vec![
+        color_floats[0].clone(),
+        color_floats[1].clone(),
+        color_floats[2].clone(),
+    ];
+    frame_channels.extend(ec_floats);
+
+    // Stage (9): Blend onto per-slot reference canvas for normal frames.
+    let final_channels = if frame_header.frame_type.is_normal_frame() {
+        let canvas_w = image_header.size.width as usize;
+        let canvas_h = image_header.size.height as usize;
+        let replace_all = frame_header.blending_info.mode == BlendMode::Replace
+            && frame_header
+                .ec_blending_info
+                .iter()
+                .all(|b| b.mode == BlendMode::Replace);
+        let full_replace = !frame_header.have_crop
+            && replace_all
+            && frame_header.width as usize == canvas_w
+            && frame_header.height as usize == canvas_h
+            && frame_channels
+                .iter()
+                .all(|g| g.width == canvas_w && g.height == canvas_h);
+
+        if full_replace {
+            frame_channels
+        } else {
+            let mut blended = build_blending_background(
+                ref_frames,
+                &frame_header,
+                canvas_w,
+                canvas_h,
+                image_header.metadata.ec_info.len(),
+            )?;
+            blend_onto_canvas(&mut blended, &frame_channels, &frame_header, image_header)?;
+            blended
+        }
     } else {
-        vec![
-            color_floats[0].clone(),
-            color_floats[1].clone(),
-            color_floats[2].clone(),
-        ]
+        frame_channels
     };
-    color_and_ec_floats.extend(ec_floats);
 
-    // Apply `Patches` if present.
-    if let Some(ref patch_list) = patches {
-        apply_patches(
-            &mut color_and_ec_floats,
-            patch_list,
-            ref_frames,
-            color_ch_count,
-        );
-    }
-
-    // Save reference frame if requested.
-    if (frame_header.frame_type == FrameType::ReferenceOnly || frame_header.can_reference())
-        && (frame_header.save_as_reference as usize) < 4
-    {
-        ref_frames[frame_header.save_as_reference as usize] = Some(color_and_ec_floats.clone());
+    // Stage (10): Save reference slot if `can_reference() && !save_before_ct` (post-blended canvas).
+    if can_ref && !frame_header.save_before_ct && (frame_header.save_as_reference as usize) < 4 {
+        ref_frames[frame_header.save_as_reference as usize] = Some(RefFrame {
+            channels: final_channels.clone(),
+            is_in_xyb: false,
+        });
     }
 
     Ok(InternalDecodedFrame {
         header: frame_header,
-        channels: color_and_ec_floats,
+        channels: final_channels,
     })
 }
 
@@ -734,7 +1012,7 @@ fn extract_modular_color_and_ec_floats(
     image_header: &ImageHeader,
     frame_header: &FrameHeader,
     lf_dequant: &LfChannelDequantization,
-) -> ([FloatGrid; 3], Vec<FloatGrid>) {
+) -> Result<([FloatGrid; 3], Vec<FloatGrid>), JxlError> {
     let n_color = frame_header.encoded_color_channels;
     let bd = image_header.metadata.bit_depth;
     let w = frame_header.color_sample_width() as usize;
@@ -751,6 +1029,11 @@ fn extract_modular_color_and_ec_floats(
         let y_mod = &grids[0];
         let x_mod = &grids[1];
         let b_mod = &grids[2];
+        if y_mod.data.len() != x_mod.data.len() || y_mod.data.len() != b_mod.data.len() {
+            return Err(JxlError::InvalidBitstream(
+                "Modular XYB channel dimensions mismatch",
+            ));
+        }
         let mut x_f = FloatGrid::new(x_mod.width, x_mod.height);
         let mut y_f = FloatGrid::new(y_mod.width, y_mod.height);
         let mut b_f = FloatGrid::new(b_mod.width, b_mod.height);
@@ -773,7 +1056,7 @@ fn extract_modular_color_and_ec_floats(
                 .map(|m| modular_grid_to_float_grid(m, bd))
                 .unwrap_or_else(|| FloatGrid::new(w, h));
             if g.width != w || g.height != h {
-                upsample_nn_grid(&g, w, h)
+                upsample_chroma_plane(&g, w, h)
             } else {
                 g
             }
@@ -798,11 +1081,15 @@ fn extract_modular_color_and_ec_floats(
             .unwrap_or(bd);
         ecs.push(modular_grid_to_float_grid(ec_grid, ec_bd));
     }
-    (color_floats, ecs)
+    Ok((color_floats, ecs))
 }
 
 fn ycbcr_grids_to_rgb(cbycr: &mut [FloatGrid; 3]) {
-    let len = cbycr[0].data.len();
+    let len = cbycr[0]
+        .data
+        .len()
+        .min(cbycr[1].data.len())
+        .min(cbycr[2].data.len());
     for i in 0..len {
         let cb = cbycr[0].data[i];
         let y = cbycr[1].data[i] + 128.0 / 255.0;
@@ -819,24 +1106,230 @@ fn ycbcr_grids_to_rgb(cbycr: &mut [FloatGrid; 3]) {
     }
 }
 
-fn upsample_nn_grid(src: &FloatGrid, dst_w: usize, dst_h: usize) -> FloatGrid {
-    if src.width == 0 || src.height == 0 {
-        return FloatGrid::new(dst_w, dst_h);
+// ============================================================================
+// Normative YCbCr Chroma Upsampling (`stage_chroma_upsampling.cc`)
+// ============================================================================
+
+/// Normative 2x horizontal chroma upsampling with `[0.25, 0.75]` / `[0.75, 0.25]`
+/// mirrored-border filter per ISO/IEC 18181-1.
+fn upsample_chroma_h(src: &FloatGrid, dst_w: usize) -> FloatGrid {
+    if src.width == 0 || src.height == 0 || dst_w == 0 {
+        return FloatGrid::new(dst_w, src.height);
     }
-    let mut out = FloatGrid::new(dst_w, dst_h);
-    for y in 0..dst_h {
-        let sy = (y * src.height / dst_h).min(src.height - 1);
-        for x in 0..dst_w {
-            let sx = (x * src.width / dst_w).min(src.width - 1);
-            out.set(x, y, src.get(sx, sy));
+    let mut out = FloatGrid::new(dst_w, src.height);
+    for y in 0..src.height {
+        let src_row = src.row(y);
+        let dst_row = out.row_mut(y);
+        for x in 0..src.width {
+            let prev = src_row[mirror_idx(x as isize - 1, src.width)];
+            let cur = src_row[x];
+            let next = src_row[mirror_idx(x as isize + 1, src.width)];
+            let cur_scaled = cur * 0.75;
+            let ox = x * 2;
+            if ox < dst_w {
+                dst_row[ox] = prev.mul_add(0.25, cur_scaled);
+            }
+            if ox + 1 < dst_w {
+                dst_row[ox + 1] = next.mul_add(0.25, cur_scaled);
+            }
         }
     }
     out
 }
 
+/// Normative 2x vertical chroma upsampling with `[0.25, 0.75]` / `[0.75, 0.25]`
+/// mirrored-border filter per ISO/IEC 18181-1.
+fn upsample_chroma_v(src: &FloatGrid, dst_h: usize) -> FloatGrid {
+    if src.width == 0 || src.height == 0 || dst_h == 0 {
+        return FloatGrid::new(src.width, dst_h);
+    }
+    let mut out = FloatGrid::new(src.width, dst_h);
+    for y in 0..src.height {
+        let top = src.row(mirror_idx(y as isize - 1, src.height));
+        let mid = src.row(y);
+        let bot = src.row(mirror_idx(y as isize + 1, src.height));
+        let oy = y * 2;
+        if oy < dst_h {
+            let dst0 = out.row_mut(oy);
+            for x in 0..src.width {
+                dst0[x] = top[x].mul_add(0.25, mid[x] * 0.75);
+            }
+        }
+        if oy + 1 < dst_h {
+            let dst1 = out.row_mut(oy + 1);
+            for x in 0..src.width {
+                dst1[x] = bot[x].mul_add(0.25, mid[x] * 0.75);
+            }
+        }
+    }
+    out
+}
+
+fn crop_float_grid(src: &FloatGrid, dst_w: usize, dst_h: usize) -> FloatGrid {
+    let mut out = FloatGrid::new(dst_w, dst_h);
+    let copy_w = src.width.min(dst_w);
+    let copy_h = src.height.min(dst_h);
+    for y in 0..copy_h {
+        out.row_mut(y)[..copy_w].copy_from_slice(&src.row(y)[..copy_w]);
+    }
+    out
+}
+
+fn upsample_chroma_plane(src: &FloatGrid, dst_w: usize, dst_h: usize) -> FloatGrid {
+    let mut cur = src.clone();
+    while cur.width < dst_w && cur.width > 0 {
+        let next_w = (cur.width * 2).min(dst_w);
+        cur = upsample_chroma_h(&cur, next_w);
+    }
+    while cur.height < dst_h && cur.height > 0 {
+        let next_h = (cur.height * 2).min(dst_h);
+        cur = upsample_chroma_v(&cur, next_h);
+    }
+    if cur.width != dst_w || cur.height != dst_h {
+        crop_float_grid(&cur, dst_w, dst_h)
+    } else {
+        cur
+    }
+}
+
+// ============================================================================
+// Normative ISO/IEC 18181-1 5x5 Upsampling (`stage_upsampling.cc`)
+// ============================================================================
+
+/// Normative 5x5 upsampling for factor `2`, `4`, or `8` using `ImageMetadata` weights,
+/// symmetric 4-quadrant kernel expansion, mirrored border=2, and 5x5 min/max clamping.
+fn upsample_5x5_grid(
+    src: &FloatGrid,
+    factor: u32,
+    dst_w: usize,
+    dst_h: usize,
+    metadata: &ImageMetadata,
+) -> FloatGrid {
+    if src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0 {
+        return FloatGrid::new(dst_w, dst_h);
+    }
+    let weights: &[f32] = match factor {
+        2 => &metadata.upsampling2_weights,
+        4 => &metadata.upsampling4_weights,
+        8 => &metadata.upsampling8_weights,
+        _ => return crop_float_grid(src, dst_w, dst_h),
+    };
+
+    let n = factor as usize;
+    let h = n / 2;
+    let mut kernel = vec![0.0f32; n * n * 25];
+    for ky in 0..h {
+        for kx in 0..h {
+            let offset0 = (ky * n + kx) * 25;
+            let offset1 = (ky * n + (n - 1 - kx)) * 25;
+            let offset2 = ((n - 1 - ky) * n + kx) * 25;
+            let offset3 = ((n - 1 - ky) * n + (n - 1 - kx)) * 25;
+            for py in 0..5 {
+                for px in 0..5 {
+                    let j = 5 * ky + py;
+                    let i = 5 * kx + px;
+                    let my = i.min(j);
+                    let mx = i.max(j);
+                    let tri = if my == 0 { 0 } else { my * (my - 1) / 2 };
+                    let w = weights[5 * h * my - tri + mx - my];
+                    kernel[offset0 + py * 5 + px] = w;
+                    kernel[offset1 + py * 5 + (4 - px)] = w;
+                    kernel[offset2 + (4 - py) * 5 + px] = w;
+                    kernel[offset3 + (4 - py) * 5 + (4 - px)] = w;
+                }
+            }
+        }
+    }
+
+    let mut out = FloatGrid::new(dst_w, dst_h);
+    let mut nb = [0.0f32; 25];
+    for y in 0..src.height {
+        let row_indices: [usize; 5] =
+            std::array::from_fn(|dy| mirror_idx(y as isize + dy as isize - 2, src.height));
+        for x in 0..src.width {
+            let col_indices: [usize; 5] =
+                std::array::from_fn(|dx| mirror_idx(x as isize + dx as isize - 2, src.width));
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for (py, &sy) in row_indices.iter().enumerate() {
+                let srow = src.row(sy);
+                for (px, &sx) in col_indices.iter().enumerate() {
+                    let v = srow[sx];
+                    nb[py * 5 + px] = v;
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
+                }
+            }
+
+            let base_y = y * n;
+            let base_x = x * n;
+            for oy in 0..n {
+                let dst_y = base_y + oy;
+                if dst_y >= dst_h {
+                    break;
+                }
+                let dst_row = out.row_mut(dst_y);
+                for ox in 0..n {
+                    let dst_x = base_x + ox;
+                    if dst_x >= dst_w {
+                        break;
+                    }
+                    let k = (oy * n + ox) * 25;
+                    let mut sum = 0.0f32;
+                    for i in 0..25 {
+                        sum = nb[i].mul_add(kernel[k + i], sum);
+                    }
+                    dst_row[dst_x] = sum.clamp(min_v, max_v);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Repeatedly applies normative 5x5 upsampling (`8x`, `4x`, `2x`) until reaching `(dst_w, dst_h)`.
+fn upsample_to_target(
+    src: &FloatGrid,
+    dst_w: usize,
+    dst_h: usize,
+    metadata: &ImageMetadata,
+) -> FloatGrid {
+    if src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0 {
+        return FloatGrid::new(dst_w, dst_h);
+    }
+    let mut cur = src.clone();
+    while cur.width < dst_w || cur.height < dst_h {
+        let ratio_x = dst_w.div_ceil(cur.width);
+        let ratio_y = dst_h.div_ceil(cur.height);
+        let max_ratio = ratio_x.max(ratio_y);
+        let factor = if max_ratio >= 8 {
+            8
+        } else if max_ratio >= 4 {
+            4
+        } else {
+            2
+        };
+        let next_w = (cur.width * factor as usize).min(dst_w);
+        let next_h = (cur.height * factor as usize).min(dst_h);
+        cur = upsample_5x5_grid(&cur, factor, next_w, next_h, metadata);
+    }
+    if cur.width != dst_w || cur.height != dst_h {
+        crop_float_grid(&cur, dst_w, dst_h)
+    } else {
+        cur
+    }
+}
+
 // ============================================================================
 // ISO/IEC 18181-1 Annex J.1: Splines Decoding & Centripetal Catmull-Rom Rendering
 // ============================================================================
+
+const SPLINE_POS_LIMIT: i64 = 1i64 << 23;
+const SPLINE_DELTA_LIMIT: i64 = 1i64 << 30;
 
 #[derive(Debug, Clone)]
 struct QuantSpline {
@@ -851,6 +1344,29 @@ struct ParsedSplines {
     quant_adjust: i32,
 }
 
+#[inline]
+fn validate_spline_pos(x: i64, y: i64) -> Result<(), JxlError> {
+    if x >= SPLINE_POS_LIMIT
+        || x <= -SPLINE_POS_LIMIT
+        || y >= SPLINE_POS_LIMIT
+        || y <= -SPLINE_POS_LIMIT
+    {
+        return Err(JxlError::InvalidBitstream(
+            "spline control point out of bounds",
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn ceil_log2_nonzero_u64(x: u64) -> u64 {
+    if x <= 1 {
+        0
+    } else {
+        u64::from(64 - (x - 1).leading_zeros())
+    }
+}
+
 fn parse_splines(
     br: &mut BitReader<'_>,
     frame_header: &FrameHeader,
@@ -862,48 +1378,96 @@ fn parse_splines(
     dec.begin(br)?;
 
     let num_splines_minus1 = dec.read_varint(br, 2)? as usize;
-    let num_pixels = (frame_header.width as usize).saturating_mul(frame_header.height as usize);
-    let max_num_splines = MAX_NUM_SPLINES.min(num_pixels / 4);
-    if num_splines_minus1 >= max_num_splines {
+    let num_pixels = (frame_header.color_sample_width() as usize)
+        .saturating_mul(frame_header.color_sample_height() as usize);
+    let max_num_points = MAX_NUM_CONTROL_POINTS.min((num_pixels / 2).max(1));
+    let max_num_splines = MAX_NUM_SPLINES.min((num_pixels / 2).max(1));
+    if num_splines_minus1 >= max_num_splines || num_splines_minus1 >= max_num_points {
         return Err(JxlError::LimitExceeded("too many splines"));
     }
     let num_splines = num_splines_minus1 + 1;
 
-    let mut start_points = vec![(0i64, 0i64); num_splines];
+    let mut start_points = Vec::with_capacity(num_splines.min(4096));
     let mut prev_point = (
         i64::from(dec.read_varint(br, 1)?),
         i64::from(dec.read_varint(br, 1)?),
     );
-    start_points[0] = prev_point;
-    for next_point in &mut start_points[1..] {
+    validate_spline_pos(prev_point.0, prev_point.1)?;
+    start_points.push(prev_point);
+    for _ in 1..num_splines {
         let dx = i64::from(unpack_signed(dec.read_varint(br, 1)?));
         let dy = i64::from(unpack_signed(dec.read_varint(br, 1)?));
-        prev_point.0 = prev_point.0.saturating_add(dx);
-        prev_point.1 = prev_point.1.saturating_add(dy);
-        *next_point = prev_point;
+        prev_point.0 = prev_point
+            .0
+            .checked_add(dx)
+            .ok_or(JxlError::InvalidBitstream("spline start point overflow"))?;
+        prev_point.1 = prev_point
+            .1
+            .checked_add(dy)
+            .ok_or(JxlError::InvalidBitstream("spline start point overflow"))?;
+        validate_spline_pos(prev_point.0, prev_point.1)?;
+        start_points.push(prev_point);
     }
 
     let quant_adjust = unpack_signed(dec.read_varint(br, 0)?);
-    let mut quant_splines = Vec::with_capacity(num_splines);
-    let mut acc_control_points = 0usize;
-    let max_num_points = MAX_NUM_CONTROL_POINTS.min(num_pixels / 2);
+    let qa = quant_adjust as f32;
+    let inv_quant = if qa >= 0.0 {
+        1.0 / (1.0 + qa / 8.0)
+    } else {
+        1.0 - qa / 8.0
+    };
+    let area_limit = (1024u64
+        .saturating_mul(num_pixels as u64)
+        .saturating_add(1u64 << 32))
+    .min(1u64 << 42);
+
+    let mut quant_splines = Vec::with_capacity(num_splines.min(4096));
+    let mut acc_control_points = num_splines;
+    let mut total_estimated_area_reached = 0u64;
 
     for start_point in start_points {
         let num_points = dec.read_varint(br, 3)? as usize;
-        acc_control_points = acc_control_points.saturating_add(num_points);
+        acc_control_points = acc_control_points
+            .checked_add(num_points)
+            .ok_or(JxlError::LimitExceeded("spline control points overflow"))?;
         if acc_control_points > max_num_points {
             return Err(JxlError::LimitExceeded("too many spline control points"));
         }
-        let mut quant_points = Vec::with_capacity(1 + num_points);
+        let mut quant_points = Vec::with_capacity(num_points.saturating_add(1).min(4096));
         let mut cur_value = start_point;
         let mut cur_delta = (0i64, 0i64);
+        let mut manhattan_distance = 0u64;
         quant_points.push(cur_value);
         for _ in 0..num_points {
             let prev_value = cur_value;
             let delta_x = i64::from(unpack_signed(dec.read_varint(br, 4)?));
             let delta_y = i64::from(unpack_signed(dec.read_varint(br, 4)?));
-            cur_delta.0 = cur_delta.0.saturating_add(delta_x);
-            cur_delta.1 = cur_delta.1.saturating_add(delta_y);
+            if delta_x >= SPLINE_DELTA_LIMIT
+                || delta_x <= -SPLINE_DELTA_LIMIT
+                || delta_y >= SPLINE_DELTA_LIMIT
+                || delta_y <= -SPLINE_DELTA_LIMIT
+            {
+                return Err(JxlError::InvalidBitstream(
+                    "spline delta-delta out of bounds",
+                ));
+            }
+            cur_delta.0 = cur_delta
+                .0
+                .checked_add(delta_x)
+                .ok_or(JxlError::InvalidBitstream("spline delta overflow"))?;
+            cur_delta.1 = cur_delta
+                .1
+                .checked_add(delta_y)
+                .ok_or(JxlError::InvalidBitstream("spline delta overflow"))?;
+            validate_spline_pos(cur_delta.0, cur_delta.1)?;
+            manhattan_distance = manhattan_distance
+                .saturating_add(cur_delta.0.unsigned_abs())
+                .saturating_add(cur_delta.1.unsigned_abs());
+            if manhattan_distance > area_limit {
+                return Err(JxlError::LimitExceeded(
+                    "spline manhattan distance exceeded",
+                ));
+            }
             cur_value.0 = cur_value
                 .0
                 .checked_add(cur_delta.0)
@@ -912,6 +1476,7 @@ fn parse_splines(
                 .1
                 .checked_add(cur_delta.1)
                 .ok_or(JxlError::InvalidBitstream("spline control point overflow"))?;
+            validate_spline_pos(cur_value.0, cur_value.1)?;
             if cur_value == prev_value {
                 return Err(JxlError::InvalidBitstream(
                     "duplicate consecutive spline control points",
@@ -923,13 +1488,51 @@ fn parse_splines(
         let mut xyb_dct = [[0i32; 32]; 3];
         for ch_dct in &mut xyb_dct {
             for coeff in ch_dct {
-                *coeff = unpack_signed(dec.read_varint(br, 5)?);
+                let v = unpack_signed(dec.read_varint(br, 5)?);
+                if v == i32::MIN {
+                    return Err(JxlError::InvalidBitstream("invalid spline DCT coefficient"));
+                }
+                *coeff = v;
             }
         }
         let mut sigma_dct = [0i32; 32];
         for coeff in &mut sigma_dct {
-            *coeff = unpack_signed(dec.read_varint(br, 5)?);
+            let v = unpack_signed(dec.read_varint(br, 5)?);
+            if v == i32::MIN {
+                return Err(JxlError::InvalidBitstream("invalid spline sigma DCT"));
+            }
+            *coeff = v;
         }
+
+        // Area budget validation per libjxl `QuantizedSpline::Dequantize`.
+        let mut color_sum = [0u64; 3];
+        for c in 0..3 {
+            for &q in &xyb_dct[c] {
+                color_sum[c] = color_sum[c]
+                    .saturating_add((inv_quant * (q.unsigned_abs() as f32)).ceil() as u64);
+            }
+        }
+        let max_color = color_sum[0].max(color_sum[1]).max(color_sum[2]);
+        let logcolor = ceil_log2_nonzero_u64(1u64.saturating_add(max_color)).max(1);
+        let weight_limit = ((area_limit as f32 / logcolor as f32)
+            / (manhattan_distance.max(1) as f32))
+            .sqrt()
+            .ceil();
+        let mut width_estimate = 0u64;
+        for &sq in &sigma_dct {
+            let wf = (inv_quant * (sq.unsigned_abs() as f32)).ceil();
+            let w = wf.max(1.0).min(weight_limit) as u64;
+            width_estimate =
+                width_estimate.saturating_add(w.saturating_mul(w).saturating_mul(logcolor));
+        }
+        total_estimated_area_reached = total_estimated_area_reached
+            .saturating_add(width_estimate.saturating_mul(manhattan_distance));
+        if total_estimated_area_reached > area_limit {
+            return Err(JxlError::LimitExceeded(
+                "spline estimated rendering area exceeded",
+            ));
+        }
+
         quant_splines.push(QuantSpline {
             quant_points,
             xyb_dct,
@@ -989,13 +1592,8 @@ impl SplinePoint {
     }
 
     #[inline]
-    fn norm_squared(self) -> f32 {
-        self.x * self.x + self.y * self.y
-    }
-
-    #[inline]
     fn norm(self) -> f32 {
-        self.norm_squared().sqrt()
+        self.x.hypot(self.y)
     }
 }
 
@@ -1019,19 +1617,36 @@ fn upsample_centripetal_catmull_rom(points: &[SplinePoint]) -> Vec<SplinePoint> 
         upsampled.push(p[1]);
         let mut t = [0.0f32; 4];
         for k in 1..4 {
-            t[k] = t[k - 1] + p[k].sub(p[k - 1]).norm_squared().powf(0.25);
+            let diff = p[k].sub(p[k - 1]);
+            t[k] = t[k - 1] + diff.x.hypot(diff.y).sqrt();
+        }
+        let dt1 = t[2] - t[1];
+        if dt1 <= 0.0 || !dt1.is_finite() {
+            continue;
         }
         for step in 1..16 {
-            let knot = t[1] + (step as f32 / 16.0) * (t[2] - t[1]);
+            let knot = t[1] + (step as f32 / 16.0) * dt1;
             let mut a = [SplinePoint::default(); 3];
             for k in 0..3 {
-                a[k] = p[k].add(p[k + 1].sub(p[k]).mul((knot - t[k]) / (t[k + 1] - t[k])));
+                let denom = t[k + 1] - t[k];
+                let ratio = if denom > 0.0 {
+                    (knot - t[k]) / denom
+                } else {
+                    0.0
+                };
+                a[k] = p[k].add(p[k + 1].sub(p[k]).mul(ratio));
             }
             let mut b = [SplinePoint::default(); 2];
             for k in 0..2 {
-                b[k] = a[k].add(a[k + 1].sub(a[k]).mul((knot - t[k]) / (t[k + 2] - t[k])));
+                let denom = t[k + 2] - t[k];
+                let ratio = if denom > 0.0 {
+                    (knot - t[k]) / denom
+                } else {
+                    0.0
+                };
+                b[k] = a[k].add(a[k + 1].sub(a[k]).mul(ratio));
             }
-            upsampled.push(b[0].add(b[1].sub(b[0]).mul((knot - t[1]) / (t[2] - t[1]))));
+            upsampled.push(b[0].add(b[1].sub(b[0]).mul((knot - t[1]) / dt1)));
         }
     }
     upsampled.push(points[points.len() - 1]);
@@ -1040,6 +1655,9 @@ fn upsample_centripetal_catmull_rom(points: &[SplinePoint]) -> Vec<SplinePoint> 
 
 fn sample_spline_arcs(points: &[SplinePoint]) -> Vec<SplineArc> {
     let upsampled = upsample_centripetal_catmull_rom(points);
+    if upsampled.is_empty() {
+        return Vec::new();
+    }
     let mut current = upsampled[0];
     let mut next_idx = 0usize;
     let mut all_samples = vec![SplineArc {
@@ -1060,7 +1678,7 @@ fn sample_spline_arcs(points: &[SplinePoint]) -> Vec<SplineArc> {
             }
             let next = upsampled[next_idx];
             let d = next.sub(prev).norm();
-            if arclength + d >= 1.0 {
+            if d > 0.0 && arclength + d >= 1.0 {
                 current = prev.add(next.sub(prev).mul((1.0 - arclength) / d));
                 all_samples.push(SplineArc {
                     point: current,
@@ -1101,12 +1719,13 @@ fn erf_approx(x: f32) -> f32 {
 }
 
 fn render_splines(
-    frame_header: &FrameHeader,
     color_floats: &mut [FloatGrid; 3],
     splines: &ParsedSplines,
     base_correlations_xb: Option<(f32, f32)>,
 ) {
     const CHANNEL_WEIGHTS: [f32; 4] = [0.0042, 0.075, 0.07, 0.3333];
+    let grid_w = color_floats[0].width as i32;
+    let grid_h = color_floats[0].height as i32;
     let qa = splines.quant_adjust as f32;
     let inverted_qa = if qa >= 0.0 {
         1.0 / (1.0 + qa / 8.0)
@@ -1138,6 +1757,9 @@ fn render_splines(
         }
 
         let all_samples = sample_spline_arcs(&points);
+        if all_samples.is_empty() {
+            continue;
+        }
         let arclength = (all_samples.len() as f32) - 2.0 + all_samples.last().unwrap().length;
         for (i, arc) in all_samples.iter().enumerate() {
             let arclength_from_start = if arclength <= 0.0 {
@@ -1147,7 +1769,7 @@ fn render_splines(
             };
             let t = 31.0 * arclength_from_start;
             let sigma = continuous_idct(&sigma_dct, t);
-            if sigma.abs() < 1e-7 {
+            if !(sigma.is_finite() && sigma.abs() >= 1e-7 && (1.0 / sigma).is_finite()) {
                 continue;
             }
             let inv_sigma = 1.0 / sigma;
@@ -1156,15 +1778,20 @@ fn render_splines(
                 continuous_idct(&xyb_dct[1], t) * arc.length,
                 continuous_idct(&xyb_dct[2], t) * arc.length,
             ];
-            let max_color = 0.01f32.max(values[0].max(values[1]).max(values[2]));
-            let max_distance = (2.0 * (10.0f32.ln() * 3.0 + max_color)).sqrt() * sigma.abs();
+            let max_color = 0.01f32
+                .max(values[0].abs())
+                .max(values[1].abs())
+                .max(values[2].abs());
+            let max_distance = (-2.0 * sigma * sigma * (0.1f32.ln() * 3.0 - max_color.ln()))
+                .max(0.0)
+                .sqrt();
 
             let xbegin = 0.max((arc.point.x - max_distance + 0.5).floor() as i32) as usize;
-            let xend = (frame_header.width as i32)
+            let xend = grid_w
                 .min((arc.point.x + max_distance + 1.5).floor() as i32)
                 .max(0) as usize;
             let ybegin = 0.max((arc.point.y - max_distance + 0.5).floor() as i32) as usize;
-            let yend = (frame_header.height as i32)
+            let yend = grid_h
                 .min((arc.point.y + max_distance + 1.5).floor() as i32)
                 .max(0) as usize;
 
@@ -1176,7 +1803,7 @@ fn render_splines(
                     let row = grid.row_mut(y);
                     for (x, sample) in row.iter_mut().enumerate().take(x_lim).skip(xbegin) {
                         let dx = (x as f32) - arc.point.x;
-                        let distance = (dx * dx + dy * dy).sqrt();
+                        let distance = dx.hypot(dy);
                         const SQRT_0125: f32 = 0.353_553_38;
                         let factor = erf_approx((0.5 * distance + SQRT_0125) * inv_sigma)
                             - erf_approx((0.5 * distance - SQRT_0125) * inv_sigma);
@@ -1257,8 +1884,14 @@ fn render_noise(
     color_floats: &mut [FloatGrid; 3],
     params: &NoiseParameters,
 ) {
-    let width = frame_header.width as usize;
-    let height = frame_header.height as usize;
+    let width = (frame_header.width as usize)
+        .min(color_floats[0].width)
+        .min(color_floats[1].width)
+        .min(color_floats[2].width);
+    let height = (frame_header.height as usize)
+        .min(color_floats[0].height)
+        .min(color_floats[1].height)
+        .min(color_floats[2].height);
     if width == 0 || height == 0 {
         return;
     }
@@ -1369,14 +2002,304 @@ fn mirror_idx(mut idx: isize, len: usize) -> usize {
 }
 
 // ============================================================================
-// ISO/IEC 18181-1 Annex J.4: Patches Decoding & Application
+// ISO/IEC 18181-1 Annex J.4: Patches & Frame Blending (Shared Blending Math)
 // ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatchBlendMode {
+    None = 0,
+    Replace = 1,
+    Add = 2,
+    Mul = 3,
+    BlendAbove = 4,
+    BlendBelow = 5,
+    AlphaWeightedAddAbove = 6,
+    AlphaWeightedAddBelow = 7,
+}
+
+impl PatchBlendMode {
+    fn from_u32(v: u32) -> Result<Self, JxlError> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Replace),
+            2 => Ok(Self::Add),
+            3 => Ok(Self::Mul),
+            4 => Ok(Self::BlendAbove),
+            5 => Ok(Self::BlendBelow),
+            6 => Ok(Self::AlphaWeightedAddAbove),
+            7 => Ok(Self::AlphaWeightedAddBelow),
+            _ => Err(JxlError::InvalidBitstream("invalid PatchBlendMode")),
+        }
+    }
+
+    const fn from_frame_blend_mode(m: BlendMode) -> Self {
+        match m {
+            BlendMode::Replace => Self::Replace,
+            BlendMode::Add => Self::Add,
+            BlendMode::Mul => Self::Mul,
+            BlendMode::Blend => Self::BlendAbove,
+            BlendMode::MulAdd => Self::AlphaWeightedAddAbove,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChannelBlendOp {
+    mode: PatchBlendMode,
+    alpha_channel: usize,
+    clamp: bool,
+}
+
+/// Blends a single pixel `(bg[..], fg[..])` into `out[..]` without in-place alpha corruption,
+/// matching `libjxl/blending.cc` and `libjxl/alpha.cc`.
+#[inline]
+fn blend_pixel(
+    bg: &[f32],
+    fg: &[f32],
+    out: &mut [f32],
+    color_op: ChannelBlendOp,
+    ec_ops: &[ChannelBlendOp],
+    ec_info: &[ExtraChannelInfo],
+) {
+    let num_ec = ec_info.len();
+    let has_alpha = ec_info.iter().any(|e| e.is_alpha());
+
+    // Blend extra channels first using pre-blending alpha values from `bg` and `fg`.
+    for (i, &op) in ec_ops.iter().enumerate().take(num_ec) {
+        let ch = 3 + i;
+        if ch >= out.len() || ch >= bg.len() || ch >= fg.len() {
+            break;
+        }
+        let bg_v = bg[ch];
+        let fg_v = fg[ch];
+        out[ch] = match op.mode {
+            PatchBlendMode::None => bg_v,
+            PatchBlendMode::Replace => fg_v,
+            PatchBlendMode::Add => bg_v + fg_v,
+            PatchBlendMode::Mul => {
+                let sv = if op.clamp { fg_v.clamp(0.0, 1.0) } else { fg_v };
+                bg_v * sv
+            }
+            PatchBlendMode::BlendAbove => {
+                let a_ch = 3 + op.alpha_channel;
+                let bga = bg.get(a_ch).copied().unwrap_or(1.0);
+                let fga_raw = fg.get(a_ch).copied().unwrap_or(1.0);
+                let fga = if op.clamp {
+                    fga_raw.clamp(0.0, 1.0)
+                } else {
+                    fga_raw
+                };
+                if ch == a_ch {
+                    1.0 - (1.0 - fga) * (1.0 - bga)
+                } else {
+                    let premul = ec_info
+                        .get(op.alpha_channel)
+                        .and_then(|e| e.alpha_associated())
+                        .unwrap_or(false);
+                    if premul {
+                        fg_v + bg_v * (1.0 - fga)
+                    } else {
+                        let new_a = 1.0 - (1.0 - fga) * (1.0 - bga);
+                        let rnew_a = if new_a > 0.0 { 1.0 / new_a } else { 0.0 };
+                        (fg_v * fga + bg_v * bga * (1.0 - fga)) * rnew_a
+                    }
+                }
+            }
+            PatchBlendMode::BlendBelow => {
+                let a_ch = 3 + op.alpha_channel;
+                let fga = fg.get(a_ch).copied().unwrap_or(1.0);
+                let bga_raw = bg.get(a_ch).copied().unwrap_or(1.0);
+                let bga = if op.clamp {
+                    bga_raw.clamp(0.0, 1.0)
+                } else {
+                    bga_raw
+                };
+                if ch == a_ch {
+                    1.0 - (1.0 - bga) * (1.0 - fga)
+                } else {
+                    let premul = ec_info
+                        .get(op.alpha_channel)
+                        .and_then(|e| e.alpha_associated())
+                        .unwrap_or(false);
+                    if premul {
+                        bg_v + fg_v * (1.0 - bga)
+                    } else {
+                        let new_a = 1.0 - (1.0 - bga) * (1.0 - fga);
+                        let rnew_a = if new_a > 0.0 { 1.0 / new_a } else { 0.0 };
+                        (bg_v * bga + fg_v * fga * (1.0 - bga)) * rnew_a
+                    }
+                }
+            }
+            PatchBlendMode::AlphaWeightedAddAbove => {
+                let a_ch = 3 + op.alpha_channel;
+                if ch == a_ch {
+                    bg_v
+                } else {
+                    let fga_raw = fg.get(a_ch).copied().unwrap_or(1.0);
+                    let fga = if op.clamp {
+                        fga_raw.clamp(0.0, 1.0)
+                    } else {
+                        fga_raw
+                    };
+                    bg_v + fg_v * fga
+                }
+            }
+            PatchBlendMode::AlphaWeightedAddBelow => {
+                let a_ch = 3 + op.alpha_channel;
+                if ch == a_ch {
+                    fg_v
+                } else {
+                    let bga_raw = bg.get(a_ch).copied().unwrap_or(1.0);
+                    let bga = if op.clamp {
+                        bga_raw.clamp(0.0, 1.0)
+                    } else {
+                        bga_raw
+                    };
+                    fg_v + bg_v * bga
+                }
+            }
+        };
+    }
+
+    // Blend color channels `0..3`.
+    match color_op.mode {
+        PatchBlendMode::None => {
+            out[0] = bg[0];
+            out[1] = bg[1];
+            out[2] = bg[2];
+        }
+        PatchBlendMode::Replace => {
+            out[0] = fg[0];
+            out[1] = fg[1];
+            out[2] = fg[2];
+        }
+        PatchBlendMode::Add => {
+            out[0] = bg[0] + fg[0];
+            out[1] = bg[1] + fg[1];
+            out[2] = bg[2] + fg[2];
+        }
+        PatchBlendMode::Mul => {
+            for c in 0..3 {
+                let sv = if color_op.clamp {
+                    fg[c].clamp(0.0, 1.0)
+                } else {
+                    fg[c]
+                };
+                out[c] = bg[c] * sv;
+            }
+        }
+        PatchBlendMode::BlendAbove => {
+            if !has_alpha {
+                out[0] = fg[0];
+                out[1] = fg[1];
+                out[2] = fg[2];
+            } else {
+                let a_ch = 3 + color_op.alpha_channel;
+                let bga = bg.get(a_ch).copied().unwrap_or(1.0);
+                let fga_raw = fg.get(a_ch).copied().unwrap_or(1.0);
+                let fga = if color_op.clamp {
+                    fga_raw.clamp(0.0, 1.0)
+                } else {
+                    fga_raw
+                };
+                let new_a = 1.0 - (1.0 - fga) * (1.0 - bga);
+                let premul = ec_info
+                    .get(color_op.alpha_channel)
+                    .and_then(|e| e.alpha_associated())
+                    .unwrap_or(false);
+                if premul {
+                    for c in 0..3 {
+                        out[c] = fg[c] + bg[c] * (1.0 - fga);
+                    }
+                } else {
+                    let rnew_a = if new_a > 0.0 { 1.0 / new_a } else { 0.0 };
+                    for c in 0..3 {
+                        out[c] = (fg[c] * fga + bg[c] * bga * (1.0 - fga)) * rnew_a;
+                    }
+                }
+                if a_ch < out.len() {
+                    out[a_ch] = new_a;
+                }
+            }
+        }
+        PatchBlendMode::BlendBelow => {
+            if !has_alpha {
+                out[0] = fg[0];
+                out[1] = fg[1];
+                out[2] = fg[2];
+            } else {
+                let a_ch = 3 + color_op.alpha_channel;
+                let fga = fg.get(a_ch).copied().unwrap_or(1.0);
+                let bga_raw = bg.get(a_ch).copied().unwrap_or(1.0);
+                let bga = if color_op.clamp {
+                    bga_raw.clamp(0.0, 1.0)
+                } else {
+                    bga_raw
+                };
+                let new_a = 1.0 - (1.0 - bga) * (1.0 - fga);
+                let premul = ec_info
+                    .get(color_op.alpha_channel)
+                    .and_then(|e| e.alpha_associated())
+                    .unwrap_or(false);
+                if premul {
+                    for c in 0..3 {
+                        out[c] = bg[c] + fg[c] * (1.0 - bga);
+                    }
+                } else {
+                    let rnew_a = if new_a > 0.0 { 1.0 / new_a } else { 0.0 };
+                    for c in 0..3 {
+                        out[c] = (bg[c] * bga + fg[c] * fga * (1.0 - bga)) * rnew_a;
+                    }
+                }
+                if a_ch < out.len() {
+                    out[a_ch] = new_a;
+                }
+            }
+        }
+        PatchBlendMode::AlphaWeightedAddAbove => {
+            if !has_alpha {
+                out[0] = bg[0] + fg[0];
+                out[1] = bg[1] + fg[1];
+                out[2] = bg[2] + fg[2];
+            } else {
+                let a_ch = 3 + color_op.alpha_channel;
+                let fga_raw = fg.get(a_ch).copied().unwrap_or(1.0);
+                let fga = if color_op.clamp {
+                    fga_raw.clamp(0.0, 1.0)
+                } else {
+                    fga_raw
+                };
+                for c in 0..3 {
+                    out[c] = bg[c] + fg[c] * fga;
+                }
+            }
+        }
+        PatchBlendMode::AlphaWeightedAddBelow => {
+            if !has_alpha {
+                out[0] = bg[0] + fg[0];
+                out[1] = bg[1] + fg[1];
+                out[2] = bg[2] + fg[2];
+            } else {
+                let a_ch = 3 + color_op.alpha_channel;
+                let bga_raw = bg.get(a_ch).copied().unwrap_or(1.0);
+                let bga = if color_op.clamp {
+                    bga_raw.clamp(0.0, 1.0)
+                } else {
+                    bga_raw
+                };
+                for c in 0..3 {
+                    out[c] = fg[c] + bg[c] * bga;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 struct ParsedPatchTarget {
-    x: i32,
-    y: i32,
-    modes: Vec<(u32, u32, bool)>,
+    x: usize,
+    y: usize,
+    modes: Vec<ChannelBlendOp>,
 }
 
 #[derive(Debug)]
@@ -1393,81 +2316,138 @@ fn parse_patches(
     br: &mut BitReader<'_>,
     image_header: &ImageHeader,
     frame_header: &FrameHeader,
+    ref_frames: &[Option<RefFrame>; 4],
 ) -> Result<Vec<ParsedPatchRef>, JxlError> {
     let num_extra = image_header.metadata.ec_info.len();
-    let alpha_indices: Vec<u32> = image_header
-        .metadata
-        .ec_info
-        .iter()
-        .enumerate()
-        .filter_map(|(i, ec)| ec.is_alpha().then_some(i as u32))
-        .collect();
+    let blendings_stride = num_extra + 1;
 
     let mut dec = EntropyDecoder::parse(br, 10)?;
     dec.begin(br)?;
 
-    let max_refs = (1u32 << 24).min(
-        ((u64::from(frame_header.width) * u64::from(frame_header.height)) / 16).max(1024) as u32,
-    );
-    let num_refs = dec.read_varint(br, 0)?;
-    if num_refs > max_refs {
+    let frame_w = frame_header.color_sample_width() as usize;
+    let frame_h = frame_header.color_sample_height() as usize;
+    let num_pixels = (frame_w as u64).saturating_mul(frame_h as u64);
+    let max_ref_patches = (1024u64 + num_pixels / 4).min(1u64 << 24) as usize;
+    let max_patches = max_ref_patches.saturating_mul(4);
+    let max_blending_infos = max_patches.saturating_mul(4);
+
+    let num_refs = dec.read_varint(br, 0)? as usize;
+    if num_refs > max_ref_patches {
         return Err(JxlError::LimitExceeded("too many patch references"));
     }
 
-    let mut refs = Vec::with_capacity(num_refs as usize);
-    let mut total_patches = 0u32;
+    let mut refs = Vec::with_capacity(num_refs.min(1024));
+    let mut total_patches = 0usize;
     for _ in 0..num_refs {
         let ref_idx = dec.read_varint(br, 1)? as usize;
         if ref_idx >= 4 {
             return Err(JxlError::InvalidBitstream("patch ref_idx >= 4"));
         }
+        let Some(ref rf) = ref_frames[ref_idx] else {
+            return Err(JxlError::InvalidBitstream("patch references empty slot"));
+        };
+        if !rf.is_in_xyb {
+            return Err(JxlError::InvalidBitstream(
+                "patches cannot use reference frames saved after color transform",
+            ));
+        }
+        if rf.channels.len() < 3 + num_extra {
+            return Err(JxlError::InvalidBitstream(
+                "patch reference frame missing channels",
+            ));
+        }
+        let ref_w = rf.channels[0].width;
+        let ref_h = rf.channels[0].height;
+
         let x0 = dec.read_varint(br, 3)? as usize;
         let y0 = dec.read_varint(br, 3)? as usize;
-        let width = dec.read_varint(br, 2)? as usize + 1;
-        let height = dec.read_varint(br, 2)? as usize + 1;
-        let count = dec.read_varint(br, 7)? + 1;
-        total_patches = total_patches.saturating_add(count);
-        if total_patches > max_refs.saturating_mul(4) {
+        let width = (dec.read_varint(br, 2)? as usize)
+            .checked_add(1)
+            .ok_or(JxlError::InvalidBitstream("patch width overflow"))?;
+        let height = (dec.read_varint(br, 2)? as usize)
+            .checked_add(1)
+            .ok_or(JxlError::InvalidBitstream("patch height overflow"))?;
+        if width > ref_w || height > ref_h || x0 > ref_w - width || y0 > ref_h - height {
+            return Err(JxlError::InvalidBitstream(
+                "patch source rectangle out of reference frame bounds",
+            ));
+        }
+        if width > frame_w || height > frame_h {
+            return Err(JxlError::InvalidBitstream(
+                "patch dimensions exceed target frame bounds",
+            ));
+        }
+
+        let count = (dec.read_varint(br, 7)? as usize)
+            .checked_add(1)
+            .ok_or(JxlError::LimitExceeded("patch count overflow"))?;
+        total_patches = total_patches
+            .checked_add(count)
+            .ok_or(JxlError::LimitExceeded("total patches overflow"))?;
+        if total_patches > max_patches
+            || total_patches
+                .checked_mul(blendings_stride)
+                .is_none_or(|n| n > max_blending_infos)
+        {
             return Err(JxlError::LimitExceeded("too many total patches"));
         }
 
-        let mut prev_xy: Option<(i32, i32)> = None;
-        let mut targets = Vec::with_capacity(count as usize);
+        let mut prev_xy: Option<(usize, usize)> = None;
+        let mut targets = Vec::with_capacity(count.min(1024));
         for _ in 0..count {
             let (x, y) = if let Some((px, py)) = prev_xy {
-                let dx = unpack_signed(dec.read_varint(br, 6)?);
-                let dy = unpack_signed(dec.read_varint(br, 6)?);
-                (
-                    px.checked_add(dx)
-                        .ok_or(JxlError::InvalidBitstream("patch x overflow"))?,
-                    py.checked_add(dy)
-                        .ok_or(JxlError::InvalidBitstream("patch y overflow"))?,
-                )
+                let dx = i64::from(unpack_signed(dec.read_varint(br, 6)?));
+                let dy = i64::from(unpack_signed(dec.read_varint(br, 6)?));
+                let nx = (px as i64)
+                    .checked_add(dx)
+                    .ok_or(JxlError::InvalidBitstream("patch x overflow"))?;
+                let ny = (py as i64)
+                    .checked_add(dy)
+                    .ok_or(JxlError::InvalidBitstream("patch y overflow"))?;
+                if nx < 0 || ny < 0 {
+                    return Err(JxlError::InvalidBitstream(
+                        "negative patch target coordinates",
+                    ));
+                }
+                (nx as usize, ny as usize)
             } else {
                 (
-                    dec.read_varint(br, 4)? as i32,
-                    dec.read_varint(br, 4)? as i32,
+                    dec.read_varint(br, 4)? as usize,
+                    dec.read_varint(br, 4)? as usize,
                 )
             };
+            if x > frame_w - width || y > frame_h - height {
+                return Err(JxlError::InvalidBitstream(
+                    "patch target rectangle out of frame bounds",
+                ));
+            }
             prev_xy = Some((x, y));
 
-            let mut modes = Vec::with_capacity(num_extra + 1);
-            for _ in 0..(num_extra + 1) {
+            let mut modes = Vec::with_capacity(blendings_stride);
+            for _ in 0..blendings_stride {
                 let raw_mode = dec.read_varint(br, 5)?;
-                if raw_mode > 7 {
-                    return Err(JxlError::InvalidBitstream("invalid PatchBlendMode"));
-                }
-                let alpha_ch = if raw_mode >= 4 && alpha_indices.len() >= 2 {
-                    dec.read_varint(br, 8)?
+                let mode = PatchBlendMode::from_u32(raw_mode)?;
+                let alpha_channel = if raw_mode >= 4 && num_extra > 1 {
+                    let a = dec.read_varint(br, 8)? as usize;
+                    if a >= num_extra {
+                        return Err(JxlError::InvalidBitstream(
+                            "patch alpha_channel out of range",
+                        ));
+                    }
+                    a
                 } else {
-                    alpha_indices.first().copied().unwrap_or(0)
+                    0
                 };
                 let clamp = if raw_mode >= 3 {
                     dec.read_varint(br, 9)? != 0
                 } else {
                     false
                 };
-                modes.push((raw_mode, alpha_ch, clamp));
+                modes.push(ChannelBlendOp {
+                    mode,
+                    alpha_channel,
+                    clamp,
+                });
             }
             targets.push(ParsedPatchTarget { x, y, modes });
         }
@@ -1487,58 +2467,159 @@ fn parse_patches(
 fn apply_patches(
     channels: &mut [FloatGrid],
     patches: &[ParsedPatchRef],
-    ref_frames: &[Option<Vec<FloatGrid>>; 4],
-    color_ch_count: usize,
-) {
+    ref_frames: &[Option<RefFrame>; 4],
+    ec_info: &[ExtraChannelInfo],
+) -> Result<(), JxlError> {
+    let total_ch = channels.len();
+    if total_ch < 3 + ec_info.len() {
+        return Err(JxlError::InvalidBitstream(
+            "insufficient channels for patch application",
+        ));
+    }
+    let mut bg_buf = vec![0.0f32; total_ch];
+    let mut fg_buf = vec![0.0f32; total_ch];
+    let mut out_buf = vec![0.0f32; total_ch];
+
     for pref in patches {
-        let Some(ref ref_chs) = ref_frames[pref.ref_idx] else {
-            continue;
+        let Some(ref rf) = ref_frames[pref.ref_idx] else {
+            return Err(JxlError::InvalidBitstream("patch references empty slot"));
         };
+        if !rf.is_in_xyb || rf.channels.len() < total_ch {
+            return Err(JxlError::InvalidBitstream("invalid patch reference frame"));
+        }
         for target in &pref.targets {
-            for (ch_idx, dst_grid) in channels.iter_mut().enumerate() {
-                let Some(src_grid) = ref_chs.get(ch_idx) else {
+            if target.modes.len() < 1 + ec_info.len() {
+                continue;
+            }
+            let color_op = target.modes[0];
+            let ec_ops = &target.modes[1..1 + ec_info.len()];
+            for dy in 0..pref.height {
+                let Some(sy) = pref.y0.checked_add(dy) else {
                     continue;
                 };
-                let mode_idx = if ch_idx < color_ch_count {
-                    0
-                } else {
-                    1 + (ch_idx - color_ch_count)
-                };
-                let Some(&(raw_mode, _alpha_ch, clamp)) = target.modes.get(mode_idx) else {
+                let Some(ty) = target.y.checked_add(dy) else {
                     continue;
                 };
-                if raw_mode == 0 {
+                if sy >= rf.channels[0].height || ty >= channels[0].height {
                     continue;
                 }
-                for dy in 0..pref.height {
-                    let sy = pref.y0 + dy;
-                    let ty = target.y + dy as i32;
-                    if sy >= src_grid.height || ty < 0 || (ty as usize) >= dst_grid.height {
+                for dx in 0..pref.width {
+                    let Some(sx) = pref.x0.checked_add(dx) else {
+                        continue;
+                    };
+                    let Some(tx) = target.x.checked_add(dx) else {
+                        continue;
+                    };
+                    if sx >= rf.channels[0].width || tx >= channels[0].width {
                         continue;
                     }
-                    for dx in 0..pref.width {
-                        let sx = pref.x0 + dx;
-                        let tx = target.x + dx as i32;
-                        if sx >= src_grid.width || tx < 0 || (tx as usize) >= dst_grid.width {
-                            continue;
+                    for c in 0..total_ch {
+                        if ty < channels[c].height && tx < channels[c].width {
+                            bg_buf[c] = channels[c].get(tx, ty);
+                        } else {
+                            bg_buf[c] = 0.0;
                         }
-                        let mut sv = src_grid.get(sx, sy);
-                        if clamp {
-                            sv = sv.clamp(0.0, 1.0);
+                        if sy < rf.channels[c].height && sx < rf.channels[c].width {
+                            fg_buf[c] = rf.channels[c].get(sx, sy);
+                        } else {
+                            fg_buf[c] = 0.0;
                         }
-                        let dv = dst_grid.get(tx as usize, ty as usize);
-                        let out = match raw_mode {
-                            1 => sv,
-                            2 => dv + sv,
-                            3 => dv * sv,
-                            _ => sv,
-                        };
-                        dst_grid.set(tx as usize, ty as usize, out);
+                    }
+                    blend_pixel(&bg_buf, &fg_buf, &mut out_buf, color_op, ec_ops, ec_info);
+                    for c in 0..total_ch {
+                        if ty < channels[c].height && tx < channels[c].width {
+                            channels[c].set(tx, ty, out_buf[c]);
+                        }
                     }
                 }
             }
         }
     }
+    Ok(())
+}
+
+/// Builds the full-canvas background for Stage (9) blending by copying each channel from
+/// its configured `ref_frames[source]` slot (or zeroes if empty), validating `!is_in_xyb`.
+fn build_blending_background(
+    ref_frames: &[Option<RefFrame>; 4],
+    frame_header: &FrameHeader,
+    canvas_w: usize,
+    canvas_h: usize,
+    num_ec: usize,
+) -> Result<Vec<FloatGrid>, JxlError> {
+    let total_ch = 3 + num_ec;
+    let mut bg = Vec::with_capacity(total_ch);
+
+    let color_src = frame_header.blending_info.source as usize;
+    if color_src >= 4 {
+        return Err(JxlError::InvalidBitstream("blending source >= 4"));
+    }
+    if let Some(ref rf) = ref_frames[color_src] {
+        if rf.is_in_xyb {
+            return Err(JxlError::InvalidBitstream(
+                "cannot blend with reference frame saved before color transform",
+            ));
+        }
+        if rf.channels.len() < 3 {
+            return Err(JxlError::InvalidBitstream(
+                "reference frame missing color channels",
+            ));
+        }
+        for ch_grid in rf.channels.iter().take(3) {
+            if ch_grid.width < canvas_w || ch_grid.height < canvas_h {
+                return Err(JxlError::InvalidBitstream(
+                    "cannot use cropped reference frame as blending background",
+                ));
+            }
+            bg.push(
+                if ch_grid.width == canvas_w && ch_grid.height == canvas_h {
+                    ch_grid.clone()
+                } else {
+                    crop_float_grid(ch_grid, canvas_w, canvas_h)
+                },
+            );
+        }
+    } else {
+        for _ in 0..3 {
+            bg.push(FloatGrid::new(canvas_w, canvas_h));
+        }
+    }
+
+    for ec in 0..num_ec {
+        let ec_b = frame_header
+            .ec_blending_info
+            .get(ec)
+            .unwrap_or(&frame_header.blending_info);
+        let ec_src = ec_b.source as usize;
+        if ec_src >= 4 {
+            return Err(JxlError::InvalidBitstream("EC blending source >= 4"));
+        }
+        if let Some(ref rf) = ref_frames[ec_src] {
+            if rf.is_in_xyb {
+                return Err(JxlError::InvalidBitstream(
+                    "cannot blend EC with reference frame saved before color transform",
+                ));
+            }
+            if let Some(ch) = rf.channels.get(3 + ec) {
+                if ch.width < canvas_w || ch.height < canvas_h {
+                    return Err(JxlError::InvalidBitstream(
+                        "cannot use cropped EC reference frame as blending background",
+                    ));
+                }
+                bg.push(if ch.width == canvas_w && ch.height == canvas_h {
+                    ch.clone()
+                } else {
+                    crop_float_grid(ch, canvas_w, canvas_h)
+                });
+            } else {
+                bg.push(FloatGrid::new(canvas_w, canvas_h));
+            }
+        } else {
+            bg.push(FloatGrid::new(canvas_w, canvas_h));
+        }
+    }
+
+    Ok(bg)
 }
 
 fn blend_onto_canvas(
@@ -1546,81 +2627,108 @@ fn blend_onto_canvas(
     frame_chs: &[FloatGrid],
     frame_header: &FrameHeader,
     image_header: &ImageHeader,
-    is_gray: bool,
-) {
-    let color_ch = if is_gray { 1 } else { 3 };
-    let x0 = frame_header.x0;
-    let y0 = frame_header.y0;
+) -> Result<(), JxlError> {
+    let ec_info = &image_header.metadata.ec_info;
+    let num_ec = ec_info.len();
+    let total_ch = 3 + num_ec;
+    if canvas.len() < total_ch || frame_chs.len() < total_ch {
+        return Err(JxlError::InvalidBitstream(
+            "channel count mismatch during canvas blending",
+        ));
+    }
 
-    for (ch_idx, (dst, src)) in canvas.iter_mut().zip(frame_chs).enumerate() {
-        let b_info = if ch_idx < color_ch {
-            &frame_header.blending_info
-        } else {
-            frame_header
+    let color_op = ChannelBlendOp {
+        mode: PatchBlendMode::from_frame_blend_mode(frame_header.blending_info.mode),
+        alpha_channel: frame_header.blending_info.alpha_channel as usize,
+        clamp: frame_header.blending_info.clamp,
+    };
+    let ec_ops: Vec<ChannelBlendOp> = (0..num_ec)
+        .map(|ec| {
+            let b = frame_header
                 .ec_blending_info
-                .get(ch_idx - color_ch)
-                .unwrap_or(&frame_header.blending_info)
-        };
-        let alpha_ch_idx = color_ch + b_info.alpha_channel as usize;
-        let premul = image_header
-            .metadata
-            .ec_info
-            .get(b_info.alpha_channel as usize)
-            .and_then(|ec| ec.alpha_associated())
-            .unwrap_or(false);
+                .get(ec)
+                .unwrap_or(&frame_header.blending_info);
+            ChannelBlendOp {
+                mode: PatchBlendMode::from_frame_blend_mode(b.mode),
+                alpha_channel: b.alpha_channel as usize,
+                clamp: b.clamp,
+            }
+        })
+        .collect();
 
-        for sy in 0..src.height {
-            let dy = y0 + sy as i32;
-            if dy < 0 || (dy as usize) >= dst.height {
+    let src_w = frame_chs[0].width;
+    let src_h = frame_chs[0].height;
+    let dst_w = canvas[0].width as i64;
+    let dst_h = canvas[0].height as i64;
+    let x0 = i64::from(frame_header.x0);
+    let y0 = i64::from(frame_header.y0);
+
+    let mut bg_buf = vec![0.0f32; total_ch];
+    let mut fg_buf = vec![0.0f32; total_ch];
+    let mut out_buf = vec![0.0f32; total_ch];
+
+    for sy in 0..src_h {
+        let Some(dy_i64) = y0.checked_add(sy as i64) else {
+            continue;
+        };
+        if dy_i64 < 0 || dy_i64 >= dst_h {
+            continue;
+        }
+        let dy = dy_i64 as usize;
+        for sx in 0..src_w {
+            let Some(dx_i64) = x0.checked_add(sx as i64) else {
+                continue;
+            };
+            if dx_i64 < 0 || dx_i64 >= dst_w {
                 continue;
             }
-            let dy = dy as usize;
-            for sx in 0..src.width {
-                let dx = x0 + sx as i32;
-                if dx < 0 || (dx as usize) >= dst.width {
-                    continue;
-                }
-                let dx = dx as usize;
-                let mut sv = src.get(sx, sy);
-                if b_info.clamp {
-                    sv = sv.clamp(0.0, 1.0);
-                }
-                let dv = dst.get(dx, dy);
-                let out = match b_info.mode {
-                    BlendMode::Replace => sv,
-                    BlendMode::Add => dv + sv,
-                    BlendMode::Mul => dv * sv,
-                    BlendMode::Blend => {
-                        let a_new = frame_chs
-                            .get(alpha_ch_idx)
-                            .map(|ag| ag.get(sx, sy))
-                            .unwrap_or(1.0);
-                        let a_new = if b_info.clamp {
-                            a_new.clamp(0.0, 1.0)
-                        } else {
-                            a_new
-                        };
-                        if ch_idx == alpha_ch_idx {
-                            dv + a_new * (1.0 - dv)
-                        } else if premul {
-                            sv + dv * (1.0 - a_new)
-                        } else {
-                            sv * a_new + dv * (1.0 - a_new)
-                        }
-                    }
-                    BlendMode::MulAdd => {
-                        if ch_idx == alpha_ch_idx {
-                            dv
-                        } else {
-                            let a_new = frame_chs
-                                .get(alpha_ch_idx)
-                                .map(|ag| ag.get(sx, sy))
-                                .unwrap_or(1.0);
-                            dv + a_new * sv
-                        }
-                    }
+            let dx = dx_i64 as usize;
+            for c in 0..total_ch {
+                bg_buf[c] = canvas[c].get(dx, dy);
+                fg_buf[c] = if sy < frame_chs[c].height && sx < frame_chs[c].width {
+                    frame_chs[c].get(sx, sy)
+                } else {
+                    0.0
                 };
-                dst.set(dx, dy, out);
+            }
+            blend_pixel(&bg_buf, &fg_buf, &mut out_buf, color_op, &ec_ops, ec_info);
+            for c in 0..total_ch {
+                canvas[c].set(dx, dy, out_buf[c]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Composites all `ExtraChannelType::SpotColour` channels onto RGB channels `0..3`
+/// per `libjxl/render_pipeline/stage_spot.cc`.
+fn apply_spot_colors(channels: &mut [FloatGrid], ec_info: &[ExtraChannelInfo]) {
+    if channels.len() < 3 {
+        return;
+    }
+    for (ec_idx, info) in ec_info.iter().enumerate() {
+        let ExtraChannelType::SpotColour {
+            red,
+            green,
+            blue,
+            solidity,
+        } = info.ty
+        else {
+            continue;
+        };
+        let spot_ch = 3 + ec_idx;
+        if spot_ch >= channels.len() {
+            continue;
+        }
+        let tint = [red, green, blue];
+        let (color_part, ec_part) = channels.split_at_mut(3);
+        let spot_data = &ec_part[ec_idx].data;
+        for (c, &tc) in tint.iter().enumerate() {
+            let dst = &mut color_part[c].data;
+            let len = dst.len().min(spot_data.len());
+            for i in 0..len {
+                let mix = solidity * spot_data[i];
+                dst[i] = mix * tc + (1.0 - mix) * dst[i];
             }
         }
     }
@@ -1698,17 +2806,32 @@ fn apply_orientation(grid: &FloatGrid, orientation: u32) -> FloatGrid {
     }
 }
 
-fn pack_float_channels(channels: &[FloatGrid], bit_depth: JxlBitDepth) -> Vec<u8> {
+fn pack_float_channels(
+    channels: &[FloatGrid],
+    bit_depth: JxlBitDepth,
+) -> Result<Vec<u8>, JxlError> {
     if channels.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let num_px = channels[0].data.len();
+    for ch in &channels[1..] {
+        if ch.data.len() != num_px {
+            return Err(JxlError::InvalidBitstream(
+                "output channel dimensions mismatch",
+            ));
+        }
+    }
     let n_ch = channels.len();
+    let total_bytes = num_px
+        .checked_mul(n_ch)
+        .and_then(|n| n.checked_mul(bit_depth.bytes_per_sample()))
+        .ok_or(JxlError::LimitExceeded("output pixel buffer overflow"))?;
+
     match bit_depth {
         JxlBitDepth::Uint8(bits) => {
             let max_v = ((1u32 << bits) - 1) as f32;
             let scale = 255.0 / max_v.max(1.0);
-            let mut out = Vec::with_capacity(num_px * n_ch);
+            let mut out = Vec::with_capacity(total_bytes);
             for i in 0..num_px {
                 for ch in channels {
                     let raw = (ch.data[i].clamp(0.0, 1.0) * max_v).round();
@@ -1716,12 +2839,12 @@ fn pack_float_channels(channels: &[FloatGrid], bit_depth: JxlBitDepth) -> Vec<u8
                     out.push(v8);
                 }
             }
-            out
+            Ok(out)
         }
         JxlBitDepth::Uint16(bits) => {
             let max_v = ((1u32 << bits) - 1) as f32;
             let scale = 65535.0 / max_v.max(1.0);
-            let mut out = Vec::with_capacity(num_px * n_ch * 2);
+            let mut out = Vec::with_capacity(total_bytes);
             for i in 0..num_px {
                 for ch in channels {
                     let raw = (ch.data[i].clamp(0.0, 1.0) * max_v).round();
@@ -1729,16 +2852,16 @@ fn pack_float_channels(channels: &[FloatGrid], bit_depth: JxlBitDepth) -> Vec<u8
                     out.extend_from_slice(&v16.to_le_bytes());
                 }
             }
-            out
+            Ok(out)
         }
         JxlBitDepth::Float32 => {
-            let mut out = Vec::with_capacity(num_px * n_ch * 4);
+            let mut out = Vec::with_capacity(total_bytes);
             for i in 0..num_px {
                 for ch in channels {
                     out.extend_from_slice(&ch.data[i].to_le_bytes());
                 }
             }
-            out
+            Ok(out)
         }
     }
 }
@@ -1746,8 +2869,10 @@ fn pack_float_channels(channels: &[FloatGrid], bit_depth: JxlBitDepth) -> Vec<u8
 impl JxlFrame {
     /// Converts this `JxlFrame` into an 8-bit `Rgba8` `rustmpeg_core::VideoFrame`.
     pub fn to_video_frame(&self) -> Result<VideoFrame, JxlError> {
+        let stride = (self.width as usize)
+            .checked_mul(4)
+            .ok_or(JxlError::LimitExceeded("RGBA8 stride overflow"))?;
         let rgba8 = self.to_rgba8();
-        let stride = (self.width as usize) * 4;
         let frame = VideoFrame::from_planes(
             PixelFormat::Rgba8,
             8,
@@ -1766,10 +2891,24 @@ impl JxlFrame {
     /// Converts the frame's pixel buffer into 8-bit interleaved RGBA (`width * height * 4` bytes).
     #[must_use]
     pub fn to_rgba8(&self) -> Vec<u8> {
-        let num_px = (self.width * self.height) as usize;
+        let Some(num_px) = (self.width as usize).checked_mul(self.height as usize) else {
+            return Vec::new();
+        };
         let n_ch = self.layout.channels();
-        let mut out = Vec::with_capacity(num_px * 4);
+        let Some(out_len) = num_px.checked_mul(4) else {
+            return Vec::new();
+        };
+        let Some(expected_bytes) = num_px
+            .checked_mul(n_ch)
+            .and_then(|n| n.checked_mul(self.bit_depth.bytes_per_sample()))
+        else {
+            return Vec::new();
+        };
+        if self.data.len() < expected_bytes {
+            return vec![0u8; out_len];
+        }
 
+        let mut out = Vec::with_capacity(out_len);
         for i in 0..num_px {
             let mut ch_u8 = [0u8, 0, 0, 255];
             for (c, dst) in ch_u8.iter_mut().enumerate().take(n_ch) {
