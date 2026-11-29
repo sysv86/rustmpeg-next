@@ -1769,7 +1769,6 @@ pub fn predict_inter_pu(
         let r0 = ref_l0[(f0.ref_idx as usize).min(ref_l0.len() - 1)];
         let r1 = ref_l1[(f1.ref_idx as usize).min(ref_l1.len() - 1)];
 
-        let opp_poc = (curr_poc - r0.poc) * (curr_poc - r1.poc) < 0;
         let sym_poc = (curr_poc - r0.poc) == -(curr_poc - r1.poc);
 
         let (mv0, mv1) = if enable_dmvr
@@ -1807,7 +1806,18 @@ pub fn predict_inter_pu(
             false,
         );
 
-        let pred_y = if enable_bdof && opp_poc && cand.bcw_idx == BCW_DEFAULT && w >= 4 && h >= 4 {
+        // VTM `motionCompensation`: BDOF is only applied directly to CUs no
+        // larger than MAX_BDOF_APPLICATION_REGION (16). Larger CUs go through
+        // the sub-PU path, which does not use the CU-wide BIO kernel.
+        let pred_y = if enable_bdof
+            && sym_poc
+            && cand.bcw_idx == BCW_DEFAULT
+            && w >= 8
+            && h >= 8
+            && w <= 16
+            && h <= 16
+            && w * h >= 128
+        {
             apply_bdof_luma(&y0, &y1, w, h)
         } else {
             weighted_average_bi(&y0, &y1, cand.bcw_idx)
