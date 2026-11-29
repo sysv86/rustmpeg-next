@@ -2691,6 +2691,23 @@ fn finish_inter(
 /// Copy the stored prediction of a residual-free inter coding unit into the
 /// picture and mark the samples as decoded.
 fn apply_prediction(g: &mut Gen<'_>, node: &Node) {
+    // A residual-free inter CU still has transform blocks spanning the whole
+    // CU. VTM marks them before deblocking so its TU boundaries are visible;
+    // without this, the filter silently skips those edges.
+    mark_tu(
+        g,
+        &TuData {
+            x: node.x,
+            y: node.y,
+            w: node.w,
+            h: node.h,
+            component: 0,
+            levels: Vec::new(),
+            cbf: false,
+            ts: false,
+            joint: 0,
+        },
+    );
     let (w, h) = (node.w, node.h);
     let (cw, ch) = (w / 2, h / 2);
     for j in 0..h {
