@@ -37,8 +37,8 @@ Nightly is pinned in `rust-toolchain.toml` (`std::simd`). More commands:
 | Area | Implemented | Status |
 | :-- | :-- | :-- |
 | Containers | Matroska/WebM, ISOBMFF/CMAF | demux + mux |
-| Video | H.266/VVC (intra subset + multi-tool P), AV2 (experimental), APV intra | partial |
-| Audio | Opus, FLAC, LPCM, LC3 | FLAC, LPCM, LC3 stable beta within [verified scopes](docs/AUDIO-STATUS.md); Opus partial |
+| Video | H.266/VVC (intra + multi-tool P/B + general decoder), AV2 (experimental), APV intra | partial |
+| Audio | Opus (SILK + CELT primitives), FLAC, LPCM, LC3/LC3plus, IAMF lossless | FLAC, LPCM, LC3 stable beta within [verified scopes](docs/AUDIO-STATUS.md); Opus, LC3plus, IAMF partial |
 | Image | JPEG XL (`JxlDecoder` + `JxlEncoder`), OpenEXR (`ExrDecoder` + `ExrEncoder`), `moxcms` | implemented; JPEG XL stable beta ([verified scope](docs/JXL.md)) |
 | Transport | — | planned |
 | GPU | Vulkan Compute, opt-in, bit-exact vs CPU | partial |
@@ -60,11 +60,13 @@ records the skip in the run summary.
 
 ## License
 
-Apache-2.0. The VVC module derives from VTM 24.0 (BSD-3-Clause), the AV2
-conformance data from dav2d (BSD-2-Clause), and the OpenEXR module from OpenEXR
-3.5.2 `OpenEXRCore` (BSD-3-Clause). The JPEG XL metadata decoder includes
-normative RFC 7932 Brotli dictionary data (BSD-3-Clause), not external Brotli
-implementation code; see [`THIRD_PARTY.md`](THIRD_PARTY.md) and
+Apache-2.0. Recorded permissive third-party derivations: VTM 24.0 (BSD-3-Clause,
+VVC), `dav2d` (BSD-2-Clause, AV2), `liblc3` (Apache-2.0, LC3 tables and decoder
+portions), OpenEXR 3.5.2 `OpenEXRCore` (BSD-3-Clause, OpenEXR), `jxl-oxide`
+(MIT OR Apache-2.0) and `libjxl` (BSD-3-Clause) portions plus normative RFC 7932
+Brotli dictionary data (BSD-3-Clause, JPEG XL), RFC 6716 Appendix A / `libopus`
+/ `rusty-opus` normative tables and definitions (BSD-3-Clause, Opus), and one
+OpenAPV test vector (BSD-3-Clause). See [`THIRD_PARTY.md`](THIRD_PARTY.md) and
 [`NOTICE`](NOTICE).
 
 <p align="center"><sub><!-- STATS:START -->Rust lines: 200,709 · workspace completion: 63% · unsafe: 0 · source tokens: ~1,897,437 (chars/4)<!-- STATS:END --></sub></p>

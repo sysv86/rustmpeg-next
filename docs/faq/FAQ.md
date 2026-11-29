@@ -37,9 +37,10 @@ cargo fmt --all -- --check
 python3 scripts/check-licenses.py
 ```
 
-`rustmpeg-image` still emits unused-dependency warnings because its manifest lists
-dependencies its APIs do not use yet. Do not silence them with `allow`
-attributes.
+`rustmpeg-audio` (`rustmpeg-core`, `tracing`) and `rustmpeg-format` (`tokio`,
+`tracing`) currently emit unused-dependency manifest warnings because those
+workspace dependencies are kept wired for upcoming APIs. Do not silence them
+with `allow` attributes.
 
 **Do I need a GPU?**
 
@@ -61,9 +62,12 @@ instead of `lcms2`. `wgpu` and `naga` are pure Rust and are the only GPU stack.
 
 No. It is an independent Apache-2.0 implementation built from normative
 specifications. FFmpeg and other implementations are used only as black-box
-oracles. The VVC algorithms and tables derive from VTM 24.0 (BSD-3-Clause); AV2
-conformance data comes from dav2d (BSD-2-Clause); LC3 tables come from liblc3
-(Apache-2.0). Those derivations are recorded in
+oracles. Recorded permissive derivations include VTM 24.0 (BSD-3-Clause, VVC), `dav2d`
+(BSD-2-Clause, AV2), `liblc3` (Apache-2.0, LC3 tables and decoder portions),
+OpenEXR 3.5.2 `OpenEXRCore` (BSD-3-Clause, OpenEXR), `jxl-oxide` (MIT OR
+Apache-2.0) and `libjxl` (BSD-3-Clause) plus RFC 7932 Brotli data (JPEG XL),
+RFC 6716 Appendix A / `libopus` / `rusty-opus` tables (BSD-3-Clause, Opus), and
+one OpenAPV test vector (BSD-3-Clause). Those derivations are recorded in
 [`../../THIRD_PARTY.md`](../../THIRD_PARTY.md) and are not claimed as
 clean-room work.
 
@@ -81,7 +85,7 @@ recording it in `THIRD_PARTY.md` when it contains third-party code. Ask first. S
 For the defined subset, yes, within the measured matrix. The strict 8-bit 4:2:0
 intra subset is byte-exact against VTM 24.0 `DecoderApp` and VVdeC 3.3
 `vvdecapp` (25-case harness, 50/50 across both decoders). The full 266-check
-matrix reports 261 passed, 5 failed, 0 skipped. The five failures and their
+matrix reports 263 passed, 3 failed, 0 skipped. The three failures and their
 causes are listed in [`vvc/STATUS.md`](../vvc/STATUS.md); they are not hidden and
 must not be described as conformant. It is not a general VVC decoder.
 
@@ -204,9 +208,10 @@ the local, git-ignored `docsagents/` workspace (not part of this repository).
 
 Apache-2.0 for original code, with the recorded BSD/Apache-2.0 notices for derived
 portions. There is no CLA, no GPL/LGPL build variant, and no runtime loading of
-copyleft code. `rustmpeg-video` declares
-`Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause` because it contains VTM- and
-dav2d-derived material.
+copyleft code. `rustmpeg-video` declares `Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause`
+(VTM and `dav2d`), while `rustmpeg-audio` (RFC 6716 / `libopus` tables) and
+`rustmpeg-image` (OpenEXRCore, `libjxl`, and RFC 7932 data) declare
+`Apache-2.0 AND BSD-3-Clause`.
 
 **Which licenses are acceptable?**
 
@@ -216,8 +221,12 @@ BUSL, CDLA, and unclear licenses are rejected.
 
 **May I read FFmpeg source while implementing?**
 
-Yes, to understand behaviour and edge cases. Copying, porting, or transcribing it
-is forbidden, and seeing restricted source must be disclosed in the PR. See
+No. Reading, inspecting, or copying source code from FFmpeg, libav*, GStreamer,
+OpenVVC, Symphonia, or any other copyleft/poisonous project during development
+is strictly forbidden. If poisonous source is read during a development session,
+work must stop immediately and the session must terminate with an explanation.
+FFmpeg may be run only as a black-box binary oracle (or inspected in an isolated,
+explicitly user-authorized clean-room audit). See
 [`../../AGENTS.md`](../../AGENTS.md#provenance-policy).
 
 **Is VVC royalty-free?**

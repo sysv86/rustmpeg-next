@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "definition": "Self-reported implementation completeness per workspace crate, 0-100. Overall completion is the unweighted mean. Update this file when a crate reaches a new milestone; docs/CONCEPT.md and NOTES.md remain the narrative sources.",
-  "updated": "2026-10-30",
+  "updated": "2026-11-29",
   "crates": [
     { "name": "rustmpeg-core", "percent": 85 },
     { "name": "rustmpeg-format", "percent": 55 },

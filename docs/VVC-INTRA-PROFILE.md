@@ -106,7 +106,7 @@ A full H.266/VVC implementation still requires:
 4. In-loop filters: deblocking, SAO, ALF, CCALF, LMCS, LADF.
 5. Full HLS and decoder: OPI/DCI/APS/SEI, arbitrary parameter sets, 10/12-bit,
    4:2:2/4:4:4, general bitstream decoding.
-6. Container integration: ISOBMFF `vvc1`/`vvcC` and Matroska `V_MPEGI/ISO/VVC`.
+6. Full container integration: Matroska `V_MPEGI/ISO/VVC` and end-to-end ISOBMFF `vvc1`/`vvcC` (`vvcC` parsing/writing is now implemented in `rustmpeg-format::isobmff::vvc`).
 
 These are not incremental switches; they require different coding-tree drivers and
 additional CABAC context sets. The current intra profile is the stable base.

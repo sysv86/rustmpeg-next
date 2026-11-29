@@ -35,8 +35,9 @@ are `std`.
 
 ### Offline build
 
-There is no `build.rs` in the workspace, no C/C++ compilation, and no
-`pkg-config` or system library lookup. All dependencies are pure Rust, so an
+There is no `build.rs` in the workspace and no C/C++ compilation. All direct
+dependencies are pure Rust (OS/windowing bindings are pulled transitively by
+`wgpu`/`wgpu-hal` without compiling C/C++), so an
 offline build only needs a populated Cargo cache and the pinned toolchain:
 
 ```bash
@@ -238,13 +239,15 @@ VVC_MT_TOOLS=modes,cclm,mip,deblock \
 # Encode synthetic frames (or a Y4M input) to IVF
 cargo run -p rustmpeg-video --example av2_encode -- <out.ivf> \
     [frames] [width] [height] [qp] [log2_tile_cols] [log2_tile_rows] \
-    [deblock 0|1] [420|422|444] [cdef 0|1] [ccso 0|1] [gdf 0|1] [rst 0|1] \
-    [newmv 0|1] [switchable 0|1] [compound 0|1] [bit_depth] [vaq 0|1] \
-    [delta_q 0|1] [rec.y4m] [vbr_kbps] [warped_motion 0|1] [obmc 0|1] \
-    [input.y4m] [palette 0|1] [intrabc 0|1]
+    [deblock 0|1] [420|422|444] [cdef 0|1] [ccso 0|1] [gdf 0|1] \
+    [rst 0|1|pc|ns|switch|chroma|pcchroma] [newmv 0|1] [switchable 0|1] \
+    [compound 0|1] [bit_depth] [vaq 0|1] [delta_q 0|1] [rec.y4m|-] [vbr_kbps] \
+    [warped_motion 0|1] [obmc 0|1] [input.y4m|-] [palette 0|1] [intrabc 0|1] \
+    [filmgrain 0|1] [compound_types] [tx_type_rdo 0|1] [reduced_txtp_set] \
+    [dpcm 0|1] [rect 0|1] [ext 0|1] [uneven 0|1] [ccso_sb_reuse 0|1]
 
 # Decode IVF to Y4M
-cargo run -p rustmpeg-video --example av2_decode -- <in.ivf> <out.y4m> [bit_depth]
+cargo run -p rustmpeg-video --example av2_decode -- <in.ivf> <out.y4m> [bit_depth] [grain 0|1]
 ```
 
 `av2_encode` defaults: `frames 3`, `width 64`, `height 64`, `qp 100`,
@@ -257,12 +260,10 @@ Behaviour:
   the high-quality point. When `vbr_kbps > 0`, constant-QP is replaced by VBR with
   `target_kbps = vbr_kbps` and `max_qidx = 220`.
 - `bit_depth` selects the generic encoder (`u8` for 8, `u16` for 10/12).
-- `rec.y4m` is optional, but it is positional: pass a real path (for example
-  `$WORK/rec.y4m`) when you need to set `vbr_kbps` or any later argument.
-  The file receives the encoder's own reconstruction for byte-exact comparison.
-- `input.y4m` is positional too, and it must be a real readable Y4M file. To reach
-  `palette` or `intrabc` on the command line you must therefore also supply an
-  input file; otherwise set those tools through `ToolConfig` in the API.
+- `rec.y4m` is optional and positional: pass `"-"` (or `""`) to skip writing a
+  reconstruction file when setting `vbr_kbps` or later arguments.
+- `input.y4m` is optional and positional: pass `"-"` (or `""`) to keep the
+  synthetic generator while setting `palette`, `intrabc`, or later arguments.
 - `input.y4m` replaces the synthetic generator; the file must match `width`,
   `height`, `bit_depth`, and layout.
 - `warped_motion 1` enables `WARPMV`/`DELTAWARP` blocks.
@@ -317,6 +318,13 @@ cargo run -p rustmpeg-audio --example lc3_encode -- \
 
 # liblc3 lc3bin -> interleaved s16le or s24le
 cargo run -p rustmpeg-audio --example lc3_decode -- <in.lc3> <out.pcm> [16|24]
+
+# Deterministic procedural audio synthesis -> FLAC
+cargo run -p rustmpeg-audio --example flac_generate -- <out.flac> [seed] [seconds]
+
+# Opus SILK narrowband encoder and vector verification helpers
+cargo run -p rustmpeg-audio --example opus_silk_encode -- <in.s16le> <out.opus>
+cargo run -p rustmpeg-audio --example opus_silk_vectors
 ```
 
 `flac_encode` defaults: `bits 16`, `channels 2`, `samples 48000`,
@@ -370,20 +378,22 @@ ignored.
 | `VVC_MT_TOOLS` | `vvc_multitool_dump` example | tool list | Slice tool preset |
 | `VVC_MT_STATIC` | `vvc_multitool_dump` example | `1` | Static scene instead of moving content |
 | `DAV2D` | AV2 `#[ignore]` conformance tests | path | `dav2d` binary; otherwise looked up on `PATH`, and the test skips when absent |
-| `AV2_NO_IBC` | AV2 encoder | any | Disable IntraBC selection even when the tool is enabled (diagnostic) |
-| `AV2_IBC_CTX0` | AV2 encoder | any | Force IntraBC context index 0 (diagnostic) |
-| `AV2_DEBUG_PAL` | AV2 encoder | any | Print palette block decisions to stderr (diagnostic) |
-| `AV2_TRACE` | AV2 decoder | any | Print intra block traces to stderr (diagnostic) |
-| `AV2_TRACE_HDR` | AV2 decoder | any | Print sequence/frame header traces (diagnostic) |
-| `AV2_TRACE_OBU` | AV2 decoder | any | Print OBU type/size traces (diagnostic) |
-| `AV2_TRACE_IBCFLAG` | AV2 decoder | any | Print IntraBC flag context/bit traces (diagnostic) |
-| `AV2_DEBUG_IBC` | AV2 decoder | any | Print IntraBC block details (diagnostic) |
+| `VVC_BINTRACE` | VVC CABAC (`cabac.rs`) | any | Print CABAC bin traces to stderr (diagnostic) |
+| `VVC_TRACE` | VVC general decoder (`decode_general.rs`) | any | Print CU/TU decode traces to stderr (diagnostic) |
+| `VVC_MV_TRACE` | VVC general decoder (`decode_general.rs`) | any | Print motion-vector derivation traces (diagnostic) |
+| `VVC_NO_LMCS` | VVC general decoder (`decode_general.rs`) | any | Disable LMCS in-loop filter (diagnostic) |
+| `VVC_NO_DB` | VVC general decoder (`decode_general.rs`) | any | Disable deblocking filter (diagnostic) |
+| `VVC_NO_SAO` | VVC general decoder (`decode_general.rs`) | any | Disable SAO filter (diagnostic) |
+| `VVC_NO_ALF` | VVC general decoder (`decode_general.rs`) | any | Disable ALF filter (diagnostic) |
+| `RUSTMPEG_OPUS_DEMO` | Opus tests | any | Run optional Opus demo test fixture |
+| `RUSTMPEG_OPUS_VECTORS` | Opus tests | path | External Opus conformance vector directory |
+| `OPENEXR_KIT_DIR` | OpenEXR tests (`tests/exr.rs`) | path | External `openexr-kit` corpus directory |
+| `OPENEXR_ORACLE_DIR` | OpenEXR tests (`tests/exr.rs`) | path | Directory containing `verify_oracle` and `exrinfo` |
 | `CARGO_NET_OFFLINE` | Cargo | `true`/`false` | Offline build, equivalent to `--offline` |
 
-The `AV2_*` variables are debugging hooks used while bringing a syntax path into
+The `VVC_*` variables are debugging hooks used while bringing a syntax path into
 conformance. They are not a supported configuration surface: they can change the
-bitstream or the trace output, they are not covered by tests, and they must not be
-used in a release pipeline. The `tracing` crate is used for warnings and debug
+trace output or disable filters, and must not be used in a release pipeline. The `tracing` crate is used for warnings and debug
 events, but the workspace installs no `tracing` subscriber, so `RUST_LOG` has no
 effect today.
 
@@ -445,8 +455,10 @@ pub struct EncoderConfig {
 Defaults: `64x64`, 8-bit, `I420`, `30/1`, `base_qidx 100`, `ConstantQp { 100 }`,
 `keyint 30`, `speed 4`, 64x64 superblocks, no tiles, `threads 1`.
 
-`ToolConfig` defaults to the foundation preset: `enable_ext_partitions` and
-`enable_uneven_4way_partitions` on; `enable_rect_partitions`, `enable_tx_partition`,
+`ToolConfig` defaults to the foundation preset: `enable_ext_partitions`,
+`enable_uneven_4way_partitions`, and `enable_ccso_sb_reuse` on, `reduced_txtp_set = 2`,
+`compound_types = 0x0f`, `restoration_mode = PcWiener`, `restoration_chroma = false`,
+`enable_dpcm = false`, `enable_compound_masks = false`; `enable_rect_partitions`, `enable_tx_partition`,
 `enable_tx_type_rdo`, `enable_rdoq`, `enable_cfl`, `enable_mrl`,
 `enable_filter_intra`, `enable_isp`, `enable_intrabc`, `enable_palette`,
 `enable_compound`, `enable_obmc`, `enable_warped_motion`, `enable_vaq`,
@@ -489,20 +501,20 @@ pub struct FlacEncoderConfig {
 }
 ```
 
-Defaults: 44100 Hz, 2 channels, 16-bit, and level 5.
+Defaults: 44100 Hz, 2 channels, 16-bit, `block_size: 4096`, and level 5.
 
 ### LC3
 
 ```rust
 pub struct Lc3Config {
-    pub sample_rate: u32,             // 8000, 16000, 24000, 32000, 48000
+    pub sample_rate: u32,             // 8000, 16000, 24000, 32000, 44100, 48000
     pub frame_duration: Lc3FrameDuration, // Ms7_5, Ms10
     pub channels: u8,                 // 1 or 2
     pub bit_depth: u8,                // 16 or 24
 }
 ```
 
-Defaults: 48 kHz, 10 ms, 2 channels, 16-bit.
+Defaults: 48 kHz, 10 ms, 1 channel, 16-bit.
 
 ### JPEG XL
 

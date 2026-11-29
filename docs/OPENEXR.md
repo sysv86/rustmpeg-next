@@ -97,9 +97,9 @@ Status: **implemented (v2 decoder + encoder; algorithms and constant tables deri
 
 ## 3. Verification and Cross-Oracle Results
 
-Verified against the `openexr-kit` conformance corpus and the official **OpenEXR 3.5.2** C reference library (`libOpenEXRCore` + `exrinfo`):
+Verified against the external `$ORACLE`/`openexr-kit` conformance corpus (configured via `OPENEXR_KIT_DIR` / `OPENEXR_ORACLE_DIR`) and the official **OpenEXR 3.5.2** C reference library (`libOpenEXRCore` + `exrinfo`):
 
-- **Unit & Integration Tests (`cargo test -p rustmpeg-image`)**: 48 tests pass (14 `exr` unit tests + 11 `exr` integration/conformance/oracle tests + 23 `jxl`/`cms` tests).
+- **Unit & Integration Tests (`cargo test -p rustmpeg-image`)**: 14 `exr` unit tests + 11 `exr` integration/conformance/oracle tests pass alongside the full `jxl`/`cms` suite.
 - **Cross-Oracle Bit-Exactness (`test_cross_oracle_openexr_3_5_2_if_present`)**:
   - **Part 1 (Encoder -> Oracle)**: Encodes `16x16` RGBA `HALF` images across all 11 codecs (`None`, `Rle`, `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Zstd`) with `ExrEncoder`, validates every file with OpenEXR 3.5.2 `exrinfo -a -v`, and verifies **100% byte-for-byte identity (`0 ULP`)** between `libOpenEXRCore` (`exr_decoding_run`) and `ExrDecoder`.
   - **Part 2 (Reference Corpus -> Oracle vs `ExrDecoder`)**: Decodes official reference files `conformance/generated/zstd_half_rgba.exr`, `conformance/openexr-testsuite/comp_dwaa_v1.exr`, `comp_dwaa_v2.exr`, `comp_dwab_v1.exr`, and `comp_dwab_v2.exr` with both OpenEXR 3.5.2 (`libOpenEXRCore`) and `ExrDecoder`, achieving **100% byte-for-byte identity (`0 ULP` across all 1,584,900 samples per image)**.

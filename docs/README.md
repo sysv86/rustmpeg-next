@@ -30,6 +30,8 @@ printed reason when neither resolves.
 | [`VVC-INTRA-PROFILE.md`](VVC-INTRA-PROFILE.md) | Exact H.266/VVC intra subset that is implemented and conformant |
 | [`vvc/STATUS.md`](vvc/STATUS.md) | VVC implementation status, measured conformance matrix, known failures |
 | [`vvc/CITATION_LOG.md`](vvc/CITATION_LOG.md) | Per-feature citation log: H.266 clause and VTM 24.0 file for every table and algorithm |
+| [`AV2-RELEASE.md`](AV2-RELEASE.md) | AV2 release readiness, per-unit conformance table, and verified decoder expansion wave |
+| [`av2/CONFORMANCE_FIXES.md`](av2/CONFORMANCE_FIXES.md) | AV2 conformance fixes log (see `docs/av2/` for all Unit 1–12 encoder/decoder reports) |
 | [`av2/UNIT5_DECODER.md`](av2/UNIT5_DECODER.md) | AV2 segmentation, delta-Q, and adaptive quantization — decoder |
 | [`av2/UNIT5_ENCODER.md`](av2/UNIT5_ENCODER.md) | AV2 segmentation and VAQ — encoder |
 | [`av2/UNIT8_DECODER.md`](av2/UNIT8_DECODER.md) | AV2 warped-motion decoding and selection |
@@ -38,7 +40,7 @@ printed reason when neither resolves.
 | [`av2/UNIT10_ENCODER.md`](av2/UNIT10_ENCODER.md) | AV2 extended partitions and partition RDO — encoder |
 | [`av2/UNIT11_ENCODER.md`](av2/UNIT11_ENCODER.md) | AV2 palette and Intra Block Copy; ISP is not part of AV2 v1.0.0 |
 | [`APV.md`](APV.md) | APV (RFC 9924) intra codec: scope, limits, bitstream, verification |
-| [`JXL.md`](JXL.md) | JPEG XL (ISO/IEC 18181-1 & 18181-2) decoder, clean-room encoder, and `moxcms` CMS; stable beta scope and verification |
+| [`JXL.md`](JXL.md) | JPEG XL (ISO/IEC 18181-1 & 18181-2) decoder, encoder, and `moxcms` CMS; stable beta scope and verification |
 | [`OPENEXR.md`](OPENEXR.md) | OpenEXR v2 decoder and encoder (OpenEXRCore-derived, BSD-3-Clause; `None`, `Rle`, `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Zstd`, tiled, deep, multipart) |
 | [`OPUS-DECODER-PLAN.md`](OPUS-DECODER-PLAN.md) | Opus packet/range layer and SILK decoder: implemented stages and remaining waves |
 | [`FLAC-ENCODER.md`](FLAC-ENCODER.md) | FLAC encoder scope, the LPC analysis fixes, measured sizes against `flac -8`, and what is still missing |
@@ -49,7 +51,7 @@ Status at a glance:
 - **H.266/VVC** — strict intra-only encoder plus matching subset decoder, and an
   opt-in multi-tool Intra/Inter P writer. The strict 8-bit 4:2:0 subset is
   byte-exact against VTM 24.0 `DecoderApp` and VVdeC 3.3 `vvdecapp`; the full
-  measured matrix is recorded in [`vvc/STATUS.md`](vvc/STATUS.md) with its five
+  measured matrix is recorded in [`vvc/STATUS.md`](vvc/STATUS.md) with its three
   remaining failures listed explicitly. Not a general VVC codec.
 - **AV2** — experimental encoder and matching byte-stream decoder. Per-tool
   implementation and conformance status is recorded in the unit documents above;
@@ -58,7 +60,7 @@ Status at a glance:
   development. See [`../NOTES.md`](../NOTES.md) for measurements and
   [`../AGENTS.md`](../AGENTS.md#codec-subagent-protocol) for the release gates.
 - **APV** — implemented intra encoder and decoder, CPU only.
-- **JPEG XL & OpenEXR** — implemented JPEG XL v2 decoder and clean-room encoder (`ModularLossless` + `VarDctLossy`), OpenEXR v2 decoder and encoder (OpenEXRCore-derived, BSD-3-Clause; `None`, `Rle`, `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Zstd`, scanline/tiled/deep/multipart), and `moxcms` ICCv4/CICP color management in `rustmpeg-image`.
+- **JPEG XL & OpenEXR** — implemented JPEG XL v2 decoder and encoder (`ModularLossless` + `VarDctLossy`), OpenEXR v2 decoder and encoder (OpenEXRCore-derived, BSD-3-Clause; `None`, `Rle`, `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Zstd`, scanline/tiled/deep/multipart), and `moxcms` ICCv4/CICP color management in `rustmpeg-image`.
 - **Audio** — FLAC, LPCM and Bluetooth LC3 stable beta within their
   [verified scopes](AUDIO-STATUS.md); Opus packet/SILK implemented, full Opus
   conformance pending. LC3plus and IAMF/OAR are not complete.

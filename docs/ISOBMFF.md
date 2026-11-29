@@ -19,6 +19,7 @@ isobmff/
   reader.rs       non-fragmented sample tables + fragmented CMAF reader
   writer.rs       non-fragmented .mp4 writer
   cmaf.rs         initialization segment + media segment writer
+  vvc.rs          vvcC (ISO/IEC 14496-15) config parser/writer and Annex-B conversion
 ```
 
 ## Reader
@@ -77,9 +78,9 @@ isobmff/
 - `stz2`, `sidx`-based seeking, encryption, `mfra`/`tfra`, and multi-track CMAF
   segments are not implemented yet.
 - The reader is in-memory and eager; streaming I/O is a later wave.
-- Decoder configuration records are carried verbatim. The codec crates own
-  their parsing and construction; the container does not guess VVC/APV/AV2
-  parameter-set layouts.
+- Decoder configuration records are carried verbatim for APV, AV2, Opus, and
+  FLAC; VVC `vvcC` configuration parsing/serialization and Annex-B <-> length-prefixed
+  NALU conversion are provided in `isobmff/vvc.rs` (ISO/IEC 14496-15).
 
 ## Verification
 

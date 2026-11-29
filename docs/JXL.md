@@ -233,13 +233,15 @@ src/
   jxl/
     mod.rs          public types (JxlImage, JxlFrame, JxlConfig, JxlEntropyMode, JxlError)
     bits.rs         LSB-first BitReader and BitWriter (U32, U64, F16, Enum, Name)
+    brotli.rs       RFC 7932 Brotli decoder for compressed brob metadata boxes
+    brotli_data/    RFC 7932 normative static dictionary/transforms + LICENSE
     container.rs    ISO/IEC 18181-2 container parser/writer and jbrd rejection
     entropy.rs      HybridUint, PrefixHistogram, 12-bit rANS decoder/encoder, 2D LZ77
     headers.rs      ImageHeader, ColourEncoding, read_icc/write_icc, FrameHeader, Toc
     modular.rs      14 predictors, SelfCorrecting, MaConfig, Rct/Palette/Squeeze, v2 encoder
     vardct.rs       27 TransformTypes, DequantMatrixSet, 2D DCT/IDCT, XYB/gamut, Gaborish/EPF, v2 encoder
     decoder.rs      JxlDecoder (canvas blending, patches, splines, noise, LfFrame, orientation, ICC)
-    encoder.rs      clean-room JxlEncoder (v1 & v2 ModularLossless and VarDctLossy)
+    encoder.rs      JxlEncoder (v1 & v2 ModularLossless and VarDctLossy)
 ```
 
 ## Verification (historical patch set 0001–0005)

@@ -1,6 +1,6 @@
 # rustmpeg-audio
 
-Audio codecs and PCM handling for `rustmpeg-next`: Opus, FLAC, LPCM, and LC3,
+Audio codecs and PCM handling for `rustmpeg-next`: Opus, FLAC, LPCM, LC3/LC3plus, and IAMF lossless,
 plus a deterministic procedural synthesiser for test material.
 
 Part of the [rustmpeg-next](https://github.com/sysv86/rustmpeg-next) framework.

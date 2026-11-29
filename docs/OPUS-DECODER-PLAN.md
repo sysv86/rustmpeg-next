@@ -20,7 +20,7 @@ The decoder must eventually support:
 
 Out of scope for the first decoder wave:
 
-- Encoder.
+- Full CELT/Hybrid encoder (a narrowband SILK encoder `SilkNbEncoder` and public `RangeEncoder` are now implemented).
 - Multistream/projection.
 - DTX comfort noise generation (CNG) beyond what normal SILK requires.
 - Custom modes and non-standard frame sizes.
@@ -31,28 +31,32 @@ Out of scope for the first decoder wave:
 
 ```text
 opus/
-  mod.rs          packet framing, TOC, public OpusError (exists)
-  range.rs        range decoder (exists)
-  decoder.rs      public OpusDecoder: packet validation, mode routing, output
+  mod.rs            packet framing, TOC, public OpusError
+  range.rs          range decoder
+  range_encoder.rs  range encoder
+  decoder.rs        public SilkPacketDecoder: packet validation, SILK routing, output
   silk/
-    mod.rs        public SilkDecoder, packet header, frame loop, LBRR flags
-    tables.rs     normative RFC 6716 constant tables
-    define.rs     SILK constants
-    structs.rs    NLSF codebook descriptor
-    pulses.rs     shell/pulse/LSB/sign excitation decoding
-    nlsf.rs       NLSF reconstruction, stabilization, interpolation, LPC
-    synthesis.rs  gains, pitch, LCG excitation, LTP/LPC synthesis, stereo
-    stereo.rs     stereo weights, mid-only flag, MS -> LR reconstruction
-    resample.rs   rational polyphase resampler
+    mod.rs          public SilkDecoder, packet header, frame loop, LBRR/PLC
+    encoder.rs      narrowband SILK encoder (SilkNbEncoder)
+    tables.rs       normative RFC 6716 constant tables
+    tables_nlsf.rs  normative NLSF codebook tables
+    define.rs       SILK constants
+    structs.rs      NLSF codebook descriptor
+    pulses.rs       shell/pulse/LSB/sign excitation decoding
+    nlsf.rs         NLSF reconstruction, stabilization, interpolation, LPC
+    synthesis.rs    gains, pitch, LCG excitation, LTP/LPC synthesis, stereo
+    stereo.rs       stereo weights, mid-only flag, MS -> LR reconstruction
+    resample.rs     rational polyphase resampler
   celt/
-    mod.rs        CELT state and frame loop
-    tables.rs     eBands, allocation, PVQ, windows
-    energy.rs     coarse/fine energy
-    allocation.rs bit allocation
-    shape.rs      PVQ, spreading, split, TF change
-    mdct.rs       inverse MDCT and overlap-add
-    stereo.rs     mid/side and intensity stereo
-  hybrid.rs       SILK + CELT combination and transition handling
+    mod.rs          CELT primitives module root
+    header.rs       CELT frame header parsing
+    mode_data.rs    RFC 6716 Appendix A normative CELT mode data (BSD-3-Clause)
+    energy.rs       coarse/fine energy decoding
+    allocation.rs   bit allocation
+    pvq.rs          PVQ decoding primitives
+    shape.rs        band shape, spreading, split, TF change
+    mdct.rs         inverse MDCT and overlap-add
+  # Planned (not yet created): celt/stereo.rs, hybrid.rs, unified OpusDecoder
 ```
 
 `OpusPacket` remains the single framing authority. `RangeDecoder` remains the

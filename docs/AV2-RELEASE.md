@@ -17,10 +17,9 @@ skipped, never as passes.
   as passing. The failure is a chroma syntax desynchronisation in inter frames
   (`BitstreamError("chroma intra mode index out of range")`) tied to sub-8x8
   chroma handling; it is unfixed and unverified.
-- The attempted AVM chroma/inter work in progress is preserved, **not shipped**,
-  at `docsagents/patches/av2-avm-chroma-wip.patch` (git-ignored local
-  workspace). The tracked AV2 sources are at `HEAD`; nothing from that patch is
-  in this tree.
+- *(Historical note — superseded by the 2026-11-27 decoder expansion wave below,
+  which landed sub-8x8 chroma propagation and decoded multi-frame `256x192` AVM
+  inter streams when unsupported tools are disabled.)*
 - One out-of-matrix 256x192 QP 20 frame-1 luma divergence remains in the
   21-case warp/newmv re-verification (20/21 exact). It is luma-only and outside
   the recorded matrices; it is not a conformance pass.
@@ -208,8 +207,7 @@ intra/inter reconstruction difference already recorded in
 filters and remains with the filters disabled. The inter frames are not
 decodable because the chroma syntax desynchronises on sub-8x8 chroma and the
 chroma intra mode index lands outside the AV2 enumeration, so they are not a
-conformance pass. The attempted fix is preserved, not shipped, at
-`docsagents/patches/av2-avm-chroma-wip.patch`.
+conformance pass. (See the 2026-11-27 decoder expansion wave below for the landed sub-8x8 chroma fix.)
 
 The earlier synthetic-checker film-grain row (`BitstreamError("decoded EOB 823
 outside the 512-coefficient block")`) was recorded on 2026-10-29 and was not
@@ -276,8 +274,7 @@ Rejected with a typed error (not silent misdecoding):
   hiding, skip mode, global IntraBC, sub-pixel IntraBC, wedge inter-intra,
   six-parameter warp deltas, lossless palette/DIP/CfL, intra transform
   partitions, 4-way/5-way transform partitions (`HORZ4`/`VERT4`/`HORZ5`/
-  `VERT5`), and per-unit NS filter banks. `WARPMV`/`LOCALWARP`/`EXTENDWARP` are no longer rejected by the
-  decoder; their encoder emission is the remaining unit-8 gap.
+  `VERT5`), and per-unit NS filter banks. `WARPMV`/`LOCALWARP`/`EXTENDWARP` are implemented in both decoder and encoder (see 2026-11-27 wave below, which also landed non-uniform tiles, global motion, skip mode, sub-pixel IntraBC, wedge inter-intra, intra transform partitions, and 4-way transform partitions).
 
 ## Per-unit status
 
@@ -330,8 +327,7 @@ the VVC transform-selection flake described in the verdict, not an AV2 test.
 - AVM inter frames differ from `dav2d` even with loop filters disabled; the
   difference is the unrelated intra/inter reconstruction gap, not a filter
   defect.
-- The decoder's DRL/`find_mv_stack` is a reduced approximation; warp streams
-  avoid it with `GLOBALMV` and explicit `WARP_NEWMV` models.
+- *(Historical pre-wave note: the reduced `find_mv_stack` was replaced by the full AV2 v1.0.0 §7.12.2 process; see above.)*
 - The encoder emits at most one IntraBC block per frame and never reuses palette
   cache entries.
 - No `unsafe`, no new dependency, no native build step, and no third-party code
