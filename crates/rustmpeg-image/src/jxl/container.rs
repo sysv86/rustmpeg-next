@@ -9,6 +9,8 @@
 //!
 //! Per `docs/CONCEPT.md`, the legacy JPEG bitstream reconstruction (`jbrd`)
 //! feature is forcibly excluded and rejected with a typed [`JxlError::Unsupported`].
+//! Brotli-compressed Exif/XML metadata is decoded with bounded RFC 7932 support.
+//! Ordinary Exif/XML boxes take precedence; unsupported compressed metadata fails closed.
 
 use std::borrow::Cow;
 
@@ -33,6 +35,9 @@ pub const MAX_CONTAINER_BOXES: usize = 16_384;
 
 /// Maximum assembled codestream size (256 MiB).
 pub const MAX_CODESTREAM_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum retained size of an individual Exif or XML metadata payload.
+const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 
 /// Format framing of a JPEG XL bitstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -101,6 +106,8 @@ pub fn parse_container(input: &[u8]) -> Result<ParsedContainer<'_>, JxlError> {
     let mut level: Option<u8> = None;
     let mut exif: Option<Vec<u8>> = None;
     let mut xmp: Option<Vec<u8>> = None;
+    let mut compressed_exif = None;
+    let mut compressed_xmp = None;
 
     while pos < input.len() {
         box_count += 1;
@@ -148,6 +155,7 @@ pub fn parse_container(input: &[u8]) -> Result<ParsedContainer<'_>, JxlError> {
         pos = box_end;
 
         match &box_type {
+            b"JXL " => return Err(JxlError::InvalidContainer("duplicate JXL signature box")),
             b"ftyp" => {
                 if box_count != 1 {
                     return Err(JxlError::InvalidContainer(
@@ -166,6 +174,11 @@ pub fn parse_container(input: &[u8]) -> Result<ParsedContainer<'_>, JxlError> {
             b"jxll" => {
                 if !seen_ftyp {
                     return Err(JxlError::InvalidContainer("jxll box precedes ftyp"));
+                }
+                if box_count != 2 {
+                    return Err(JxlError::InvalidContainer(
+                        "jxll box must immediately follow ftyp",
+                    ));
                 }
                 if level.is_some() {
                     return Err(JxlError::InvalidContainer("duplicate jxll box"));
@@ -221,6 +234,9 @@ pub fn parse_container(input: &[u8]) -> Result<ParsedContainer<'_>, JxlError> {
                 if partial_codestream.len().saturating_add(chunk.len()) > MAX_CODESTREAM_BYTES {
                     return Err(JxlError::LimitExceeded("codestream exceeds size limit"));
                 }
+                partial_codestream
+                    .try_reserve(chunk.len())
+                    .map_err(|_| JxlError::LimitExceeded("partial codestream allocation failed"))?;
                 partial_codestream.extend_from_slice(chunk);
             }
             b"jbrd" => {
@@ -246,10 +262,15 @@ pub fn parse_container(input: &[u8]) -> Result<ParsedContainer<'_>, JxlError> {
                         "forbidden inner box type inside brob box",
                     ));
                 }
-                tracing::debug!(
-                    inner_type = ?std::str::from_utf8(inner_type),
-                    "skipping Brotli-compressed auxiliary metadata box"
-                );
+                match inner_type {
+                    b"Exif" => {
+                        compressed_exif.get_or_insert(&payload[4..]);
+                    }
+                    b"xml " => {
+                        compressed_xmp.get_or_insert(&payload[4..]);
+                    }
+                    _ => tracing::trace!(?inner_type, "ignoring compressed auxiliary box"),
+                }
             }
             b"Exif" => {
                 if payload.len() < 4 {
@@ -264,12 +285,18 @@ pub fn parse_container(input: &[u8]) -> Result<ParsedContainer<'_>, JxlError> {
                     ));
                 }
                 if exif.is_none() {
-                    exif = Some(exif_body[tiff_offset..].to_vec());
+                    if exif_body.len() - tiff_offset > MAX_METADATA_BYTES {
+                        return Err(JxlError::LimitExceeded("Exif metadata exceeds size limit"));
+                    }
+                    exif = Some(copy_metadata(&exif_body[tiff_offset..])?);
                 }
             }
             b"xml " => {
                 if xmp.is_none() {
-                    xmp = Some(payload.to_vec());
+                    if payload.len() > MAX_METADATA_BYTES {
+                        return Err(JxlError::LimitExceeded("XML metadata exceeds size limit"));
+                    }
+                    xmp = Some(copy_metadata(payload)?);
                 }
             }
             _ => {
@@ -295,7 +322,29 @@ pub fn parse_container(input: &[u8]) -> Result<ParsedContainer<'_>, JxlError> {
     if !codestream.starts_with(&CODESTREAM_SIGNATURE) {
         return Err(JxlError::InvalidSignature);
     }
-
+    if exif.is_none()
+        && let Some(payload) = compressed_exif
+    {
+        let mut data = super::brotli::decode(payload, MAX_METADATA_BYTES + 4)?;
+        if data.len() < 4 {
+            return Err(JxlError::InvalidContainer(
+                "compressed Exif box smaller than 4 bytes",
+            ));
+        }
+        let offset = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+        if offset > data.len() - 4 {
+            return Err(JxlError::InvalidContainer(
+                "compressed Exif TIFF offset exceeds payload",
+            ));
+        }
+        data.drain(..4 + offset);
+        exif = Some(data);
+    }
+    if xmp.is_none()
+        && let Some(payload) = compressed_xmp
+    {
+        xmp = Some(super::brotli::decode(payload, MAX_METADATA_BYTES)?);
+    }
     Ok(ParsedContainer {
         kind: JxlContainerKind::Container,
         codestream,
@@ -303,6 +352,14 @@ pub fn parse_container(input: &[u8]) -> Result<ParsedContainer<'_>, JxlError> {
         exif,
         xmp,
     })
+}
+
+fn copy_metadata(payload: &[u8]) -> Result<Vec<u8>, JxlError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(payload.len())
+        .map_err(|_| JxlError::LimitExceeded("metadata allocation failed"))?;
+    out.extend_from_slice(payload);
+    Ok(out)
 }
 
 /// Wraps a raw JPEG XL codestream (`0xFF 0x0A ...`) inside an ISO/IEC 18181-2
@@ -320,9 +377,27 @@ pub fn write_container(
     if !codestream.starts_with(&CODESTREAM_SIGNATURE) {
         return Err(JxlError::InvalidSignature);
     }
-    let mut out = Vec::with_capacity(
-        CONTAINER_SIGNATURE.len() + CONTAINER_FTYP_BOX.len() + 16 + codestream.len(),
-    );
+    if codestream.len() > MAX_CODESTREAM_BYTES {
+        return Err(JxlError::LimitExceeded("codestream exceeds size limit"));
+    }
+    if level.is_some_and(|n| n != 5 && n != 10) {
+        return Err(JxlError::InvalidConfig("jxll level must be 5 or 10"));
+    }
+    if exif.is_some_and(|v| v.len() > MAX_METADATA_BYTES)
+        || xmp.is_some_and(|v| v.len() > MAX_METADATA_BYTES)
+    {
+        return Err(JxlError::LimitExceeded("metadata exceeds size limit"));
+    }
+    let capacity = CONTAINER_SIGNATURE.len()
+        + CONTAINER_FTYP_BOX.len()
+        + 9 * usize::from(level.is_some())
+        + 8
+        + codestream.len()
+        + exif.map_or(0, |v| 12 + v.len())
+        + xmp.map_or(0, |v| 8 + v.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity)
+        .map_err(|_| JxlError::LimitExceeded("container allocation failed"))?;
     out.extend_from_slice(&CONTAINER_SIGNATURE);
     out.extend_from_slice(&CONTAINER_FTYP_BOX);
 
@@ -332,10 +407,11 @@ pub fn write_container(
     write_box(&mut out, *b"jxlc", codestream);
 
     if let Some(exif_bytes) = exif {
-        let mut payload = Vec::with_capacity(4 + exif_bytes.len());
-        payload.extend_from_slice(&0u32.to_be_bytes());
-        payload.extend_from_slice(exif_bytes);
-        write_box(&mut out, *b"Exif", &payload);
+        // Bounded metadata is always representable as a 32-bit box size.
+        out.extend_from_slice(&((12 + exif_bytes.len()) as u32).to_be_bytes());
+        out.extend_from_slice(b"Exif");
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(exif_bytes);
     }
     if let Some(xmp_bytes) = xmp {
         write_box(&mut out, *b"xml ", xmp_bytes);
@@ -363,6 +439,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_extended_size_and_partial_indices_are_rejected() {
+        let mut bytes = CONTAINER_SIGNATURE.to_vec();
+        bytes.extend_from_slice(&CONTAINER_FTYP_BOX);
+        let mut huge = bytes.clone();
+        huge.extend_from_slice(&1u32.to_be_bytes());
+        huge.extend_from_slice(b"jxlc");
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(parse_container(&huge).is_err());
+        write_box(&mut bytes, *b"jxlp", &[0, 0, 0, 0, 0xff]);
+        let mut missing_final = bytes.clone();
+        write_box(&mut missing_final, *b"jxlp", &[0, 0, 0, 1, 0x0a]);
+        assert!(matches!(
+            parse_container(&missing_final),
+            Err(JxlError::InvalidContainer(_))
+        ));
+        let mut wrong_index = bytes.clone();
+        write_box(&mut wrong_index, *b"jxlp", &[0x80, 0, 0, 2, 0x0a]);
+        assert!(matches!(
+            parse_container(&wrong_index),
+            Err(JxlError::InvalidContainer(_))
+        ));
+        write_box(&mut bytes, *b"jxlp", &[0x80, 0, 0, 1, 0x0a]);
+        assert_eq!(
+            parse_container(&bytes).unwrap().codestream.as_ref(),
+            &[0xff, 0x0a]
+        );
+    }
+
+    #[test]
+    fn brob_cannot_hide_structural_or_excluded_boxes() {
+        let bytes = write_container(&CODESTREAM_SIGNATURE, None, None, None).unwrap();
+        for inner in [
+            b"JXL ", b"ftyp", b"jxll", b"jxlc", b"jxlp", b"brob", b"jbrd",
+        ] {
+            let mut input = bytes.clone();
+            write_box(&mut input, *b"brob", inner);
+            assert!(parse_container(&input).is_err(), "{inner:?}");
+        }
+        let mut input = bytes;
+        write_box(&mut input, *b"brob", b"xml \x00");
+        assert!(parse_container(&input).is_err());
+        write_box(&mut input, *b"xml ", b"<ordinary/>");
+        assert_eq!(
+            parse_container(&input).unwrap().xmp.as_deref(),
+            Some(&b"<ordinary/>"[..])
+        );
+    }
+
+    #[test]
+    fn compressed_metadata_retained_with_exif_offset() {
+        // Synthetic payloads compressed with brotli 1.2.1 (black-box), q5 for
+        // Exif, q5 for dictionary-dependent XML; both generated locally.
+        let mut input = write_container(&CODESTREAM_SIGNATURE, None, None, None).unwrap();
+        let mut exif = b"Exif".to_vec();
+        exif.extend_from_slice(&[
+            0xa1, 0x50, 0x10, 0x00, 0x20, 0xa0, 0x1b, 0x1b, 0xbf, 0xb6, 0x62, 0x6a, 0x2f, 0x51,
+            0x90, 0x6e, 0x30, 0x18, 0x40, 0xb6, 0x80, 0x7f, 0x2f, 0x19, 0xe4, 0x6a,
+        ]);
+        write_box(&mut input, *b"brob", &exif);
+        let mut xml = b"xml ".to_vec();
+        xml.extend_from_slice(&[
+            0xa1, 0x40, 0x01, 0x00, 0x20, 0x3a, 0x39, 0xd2, 0xc0, 0x02, 0xf9, 0x2e, 0x12, 0x50,
+            0x90, 0xf5, 0xed, 0x78, 0xd8, 0x80, 0x03, 0x87, 0x8c, 0x93, 0x06, 0x39, 0x4f, 0x2a,
+            0x15, 0x91, 0x19, 0x77, 0x56, 0xfe, 0x2b, 0xae, 0x81, 0x6f, 0xb9, 0x43, 0x58, 0xd0,
+            0x91, 0x09,
+        ]);
+        write_box(&mut input, *b"brob", &xml);
+        let parsed = parse_container(&input).unwrap();
+        let mut expected = b"II*\0".to_vec();
+        expected.extend_from_slice(&[2, 3, 4, 5].repeat(128));
+        assert_eq!(parsed.exif.as_deref(), Some(expected.as_slice()));
+        assert_eq!(
+            parsed.xmp.as_deref(),
+            Some(&b"<xmp><title>Sample metadata</title></xmp>"[..])
+        );
+    }
+
+    #[test]
     fn bare_codestream_and_container_round_trip() {
         let dummy_cs = [0xff, 0x0a, 0x00, 0x01, 0x02, 0x03];
         let bare = parse_container(&dummy_cs).expect("bare");
@@ -386,5 +540,17 @@ mod tests {
         write_box(&mut bytes, *b"jbrd", &[1, 2, 3, 4]);
         let err = parse_container(&bytes).expect_err("jbrd must be rejected");
         assert!(matches!(err, JxlError::Unsupported(_)));
+    }
+
+    #[test]
+    fn invalid_level_and_late_level_box_are_rejected() {
+        let cs = [0xff, 0x0a];
+        assert!(write_container(&cs, Some(6), None, None).is_err());
+        let mut bytes = write_container(&cs, None, None, None).unwrap();
+        write_box(&mut bytes, *b"jxll", &[5]);
+        assert!(matches!(
+            parse_container(&bytes),
+            Err(JxlError::InvalidContainer(_))
+        ));
     }
 }

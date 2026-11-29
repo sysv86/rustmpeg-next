@@ -1337,6 +1337,10 @@ impl DecodedLfGroup {
             }
         }
 
+        if data_idx != block_info_raw.width {
+            return Err(JxlError::InvalidBitstream("unused LF group block entries"));
+        }
+
         Ok(Self {
             extra_precision,
             lf_quant,
@@ -1749,7 +1753,8 @@ pub fn decode_hf_pass_group(
                         is_prev_nonzero = 0;
                         continue;
                     }
-                    let coeff = unpack_signed(ucoeff).wrapping_shl(coeff_shift);
+                    let coeff = i32::try_from(i64::from(unpack_signed(ucoeff)) << coeff_shift)
+                        .map_err(|_| JxlError::InvalidBitstream("HF coefficient shift overflow"))?;
                     let (mut dx, mut dy) = coord;
                     if dct_select.need_transpose() {
                         std::mem::swap(&mut dx, &mut dy);
@@ -3931,16 +3936,18 @@ pub fn encode_vardct_frame_sections_v2(
 
     let gmod_ecs: Vec<&ModularGrid> = extra_channels
         .iter()
-        .filter(|g| g.width <= group_dim && g.height <= group_dim)
+        .take_while(|g| g.width <= group_dim && g.height <= group_dim)
         .collect();
     let gmod_ec_count = gmod_ecs.len();
-    if gmod_ec_count > 0 {
+    if !extra_channels.is_empty() {
         let header = super::modular::ModularHeader {
             use_global_tree: false,
             wp_params: super::modular::WpHeader::default(),
             transform: Vec::new(),
         };
         header.write(&mut lf_global_bw)?;
+    }
+    if gmod_ec_count > 0 {
         MaConfig::write_single_leaf_tree(&mut lf_global_bw, Predictor::Gradient)?;
         let gmod_tokens: usize = gmod_ecs.iter().map(|g| g.data.len()).sum();
         let mut enc = EntropyEncoder::single_cluster_with_options(
@@ -4162,10 +4169,7 @@ pub fn encode_vardct_frame_sections_v2(
 
     // Since `num_hf_presets == 1`, `ceil(log2(num_hf_presets)) == 0`, so `hfp` takes 0 bits.
 
-    let group_ecs: Vec<&ModularGrid> = extra_channels
-        .iter()
-        .filter(|g| g.width > group_dim || g.height > group_dim)
-        .collect();
+    let group_ecs: Vec<&ModularGrid> = extra_channels.iter().skip(gmod_ec_count).collect();
     if !group_ecs.is_empty() {
         for (g_idx, pg_bw) in pass_group_bws.iter_mut().enumerate() {
             let gx = g_idx % num_cols;
@@ -4318,16 +4322,18 @@ pub fn encode_vardct_frame_sections(
 
     let gmod_ecs: Vec<&ModularGrid> = extra_channels
         .iter()
-        .filter(|g| g.width <= group_dim && g.height <= group_dim)
+        .take_while(|g| g.width <= group_dim && g.height <= group_dim)
         .collect();
     let gmod_ec_count = gmod_ecs.len();
-    if gmod_ec_count > 0 {
+    if !extra_channels.is_empty() {
         let header = super::modular::ModularHeader {
             use_global_tree: false,
             wp_params: super::modular::WpHeader::default(),
             transform: Vec::new(),
         };
         header.write(&mut lf_global_bw)?;
+    }
+    if gmod_ec_count > 0 {
         MaConfig::write_single_leaf_tree(&mut lf_global_bw, Predictor::Gradient)?;
         let mut enc = EntropyEncoder::single_cluster(1, HybridUintConfig::DEFAULT_4_2_0);
         let dist_multiplier = gmod_ecs.iter().map(|g| g.width as u32).max().unwrap_or(0);
@@ -4480,10 +4486,7 @@ pub fn encode_vardct_frame_sections(
     // Note: each pass group starts with `hfp = 0` (`preset_bits` bits), followed by the HF tokens.
     // Since `num_hf_presets == 1`, `ceil(log2(num_hf_presets)) == 0`, so `hfp` takes 0 bits.
 
-    let group_ecs: Vec<&ModularGrid> = extra_channels
-        .iter()
-        .filter(|g| g.width > group_dim || g.height > group_dim)
-        .collect();
+    let group_ecs: Vec<&ModularGrid> = extra_channels.iter().skip(gmod_ec_count).collect();
     if !group_ecs.is_empty() {
         for (g_idx, pg_bw) in pass_group_bws.iter_mut().enumerate() {
             let gx = g_idx % num_cols;

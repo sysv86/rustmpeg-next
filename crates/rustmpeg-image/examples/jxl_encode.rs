@@ -8,15 +8,29 @@ use rustmpeg_image::{
 };
 
 fn main() -> Result<(), JxlError> {
-    let width = 64u32;
-    let height = 64u32;
+    if std::env::args().nth(1).as_deref() == Some("--integer") {
+        return encode_high_depth();
+    }
+    let dimension = |index| -> Result<u32, JxlError> {
+        std::env::args().nth(index).map_or(Ok(64), |value| {
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| (1..=2048).contains(&n))
+                .ok_or(JxlError::InvalidConfig(
+                    "example dimension must be in 1..=2048",
+                ))
+        })
+    };
+    let width = dimension(3)?;
+    let height = dimension(4)?;
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
-            let r = ((x * 255) / (width - 1)) as u8;
-            let g = ((y * 255) / (height - 1)) as u8;
-            let b = (((x + y) * 255) / (width + height - 2)) as u8;
-            let a = 255u8;
+            let r = ((x * 255) / (width - 1).max(1)) as u8;
+            let g = ((y * 255) / (height - 1).max(1)) as u8;
+            let b = (((x + y) * 255) / (width + height - 2).max(1)) as u8;
+            let a = ((x * 17 + y * 19) & 255) as u8;
             pixels.extend_from_slice(&[r, g, b, a]);
         }
     }
@@ -62,5 +76,42 @@ fn main() -> Result<(), JxlError> {
         println!("Wrote {}", lossy_path);
     }
 
+    Ok(())
+}
+
+/// Generates an exact nominal-integer fixture for the external oracle and mutation gate.
+fn encode_high_depth() -> Result<(), JxlError> {
+    let path = std::env::args()
+        .nth(2)
+        .ok_or(JxlError::InvalidConfig("--integer requires an output file"))?;
+    let bits = std::env::args()
+        .nth(3)
+        .and_then(|value| value.parse::<u8>().ok())
+        .filter(|&bits| (17..=31).contains(&bits))
+        .ok_or(JxlError::InvalidConfig(
+            "integer fixture depth must be 17..=31",
+        ))?;
+    let maximum = (1u32 << bits) - 1;
+    let mid = maximum / 2;
+    let samples = [
+        0,
+        1,
+        mid - 1,
+        mid,
+        mid + 1,
+        maximum - 2,
+        maximum - 1,
+        maximum,
+        3,
+    ];
+    let frame = JxlFrame::new_u32(3, 3, JxlPixelLayout::Gray, bits, &samples)?;
+    let expected = frame.data.clone();
+    let image = JxlImage::from_single_frame(frame);
+    let bytes = JxlEncoder::new(JxlConfig::lossless_v2()).encode(&image)?;
+    let decoded = JxlDecoder::new().decode(&bytes)?;
+    assert_eq!(decoded.frames[0].data, expected);
+    assert_eq!(decoded.bit_depth, image.bit_depth);
+    std::fs::write(path, bytes)
+        .map_err(|_| JxlError::InvalidConfig("failed to write integer fixture"))?;
     Ok(())
 }

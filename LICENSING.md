@@ -26,6 +26,9 @@ Only permissive third-party code is included, and every component is recorded in
   Project) — container/chunk layout, validation limits, DWA classification rules
   and perceptual tables, DCT constants, B44 conversion rules, PIZ/Huffman
   conventions, and the Zstd-EXR container used by `crates/rustmpeg-image/src/exr/`.
+- **RFC 7932** (BSD-3-Clause, Copyright 2016 IETF Trust and authors) — normative
+  Brotli dictionary and transform data only; independently implemented decoder.
+  See `THIRD_PARTY.md` for provenance, checksums, and the applicable license.
 
 No FFmpeg, libav*, GStreamer, libopus, or libFLAC source is included. FFmpeg,
 libopus, libFLAC, and liblc3 are used only as external behavioral oracles for
@@ -41,7 +44,8 @@ The workspace manifest defaults to `license = "Apache-2.0"` for original code.
 because that package contains VTM-derived (BSD-3-Clause) source; its AV2 files
 that contain dav2d-derived data carry `Apache-2.0 AND BSD-2-Clause` SPDX headers.
 `crates/rustmpeg-image` declares `license = "Apache-2.0 AND BSD-3-Clause"`
-because its OpenEXR module contains OpenEXRCore-derived (BSD-3-Clause) material.
+because its OpenEXR module contains OpenEXRCore-derived material and its JPEG XL
+metadata decoder includes RFC 7932 normative data (both BSD-3-Clause).
 The BSD notices are reproduced in `THIRD_PARTY.md`. This is a description of the
 combined package, not a relicense of the third-party portions.
 

@@ -333,10 +333,13 @@ header.
 
 ```bash
 # Synthetic 64x64 RGBA -> lossless Modular and lossy VarDCT JXL round-trip
-cargo run -p rustmpeg-image --example jxl_encode -- [out.jxl] [out_lossy.jxl]
+cargo run -p rustmpeg-image --example jxl_encode -- [out.jxl] [out_lossy.jxl] [width] [height]
+
+# Synthetic exact nominal integer fixture (17–31 bits)
+cargo run -p rustmpeg-image --example jxl_encode -- --integer out.jxl 31
 
 # Probe and decode a JXL file (or synthetic test stream) into JxlImage and VideoFrame
-cargo run -p rustmpeg-image --example jxl_decode -- [in.jxl]
+cargo run -p rustmpeg-image --example jxl_decode -- [in.jxl] [raw_pixels] [metadata_directory] [frame_directory]
 
 # Encode and decode a synthetic 64x64 RGBA HALF image across all 11 OpenEXR v2 codecs
 cargo run -p rustmpeg-image --example exr_encode
@@ -520,6 +523,12 @@ pub struct JxlConfig {
 ```
 
 Constructors: `JxlConfig::lossless()`, `JxlConfig::lossless_v2()`, `JxlConfig::lossy(quality)`, and `JxlConfig::lossy_v2(quality)`.
+
+VarDCT quality must be finite and within `1.0..=100.0`; `epf_iters` must be
+within `0..=3`. A nonzero `modular_max_error` applies only to integer Modular
+samples and disables reversible color, palette and squeeze transforms to retain
+the original-channel error bound. See [JPEG XL](../JXL.md) for storage and
+color metadata conventions and verified limits.
 
 ### Matroska muxer
 

@@ -62,7 +62,9 @@ records the skip in the run summary.
 
 Apache-2.0. The VVC module derives from VTM 24.0 (BSD-3-Clause), the AV2
 conformance data from dav2d (BSD-2-Clause), and the OpenEXR module from OpenEXR
-3.5.2 `OpenEXRCore` (BSD-3-Clause); see [`THIRD_PARTY.md`](THIRD_PARTY.md) and
+3.5.2 `OpenEXRCore` (BSD-3-Clause). The JPEG XL metadata decoder includes
+normative RFC 7932 Brotli dictionary data (BSD-3-Clause), not external Brotli
+implementation code; see [`THIRD_PARTY.md`](THIRD_PARTY.md) and
 [`NOTICE`](NOTICE).
 
 <p align="center"><sub><!-- STATS:START -->Rust lines: 182,472 · workspace completion: 63% · unsafe: 0 · source tokens: ~1,729,886 (chars/4)<!-- STATS:END --></sub></p>

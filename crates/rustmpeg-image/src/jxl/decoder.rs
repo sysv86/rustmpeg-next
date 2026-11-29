@@ -4,7 +4,10 @@
 
 use std::num::Wrapping;
 
-use rustmpeg_core::{Buffer, ColorDescription, PixelFormat, Plane, VideoFrame};
+use rustmpeg_core::{
+    Buffer, ColorDescription, ColorPrimaries, ColorRange, MatrixCoefficients, PixelFormat, Plane,
+    TransferFunction, VideoFrame,
+};
 
 use crate::cms::{CmsProfile, CmsRenderingIntent, CmsTransform};
 
@@ -14,7 +17,8 @@ use super::entropy::EntropyDecoder;
 use super::headers::{
     BitDepthHeader, BlendMode, ColourEncoding, ColourSpace, EdgePreservingFilter, ExtraChannelInfo,
     ExtraChannelType, FrameEncoding, FrameHeader, FrameType, GaborFilter, ImageHeader,
-    ImageMetadata, Primaries, Toc, TocGroupKind, TransferFunctionHeader, read_icc,
+    ImageMetadata, Primaries, RenderingIntent, Toc, TocGroupKind, TransferFunctionHeader,
+    WhitePoint, read_icc,
 };
 use super::modular::{ChannelShift, GlobalModularState, ModularChannelInfo, ModularGrid};
 use super::vardct::{
@@ -29,6 +33,9 @@ const MAX_JXL_FRAMES: usize = 65_536;
 
 /// Maximum total float sample count (`width * height * channels`) per canvas or frame.
 const MAX_PIXEL_SAMPLE_BUDGET: u64 = 256 * 1024 * 1024;
+
+/// Maximum retained pixel buffer size across visible animation frames.
+const MAX_OUTPUT_BYTES: usize = 512 * 1024 * 1024;
 
 /// Small alpha floor used when unpremultiplying associated alpha before CMS transforms.
 const SMALL_ALPHA: f32 = 1.0 / ((1u32 << 26) as f32);
@@ -110,10 +117,31 @@ impl JxlDecoder {
             .and_then(|idx| image_header.metadata.ec_info[idx].alpha_associated())
             .unwrap_or(false);
 
+        let cms_profile = if (self.apply_icc || image_header.metadata.xyb_encoded)
+            && let Some(ref bytes) = icc_profile
+        {
+            let profile = CmsProfile::from_icc(bytes)?;
+            if profile.channels() != if is_gray { 1 } else { 3 } {
+                return Err(JxlError::InvalidBitstream(
+                    "ICC profile color channel count mismatch",
+                ));
+            }
+            Some(profile)
+        } else {
+            None
+        };
+
         let total_ch = 3usize
             .checked_add(image_header.metadata.ec_info.len())
             .ok_or(JxlError::LimitExceeded("channel count overflow"))?;
         validate_sample_budget(unoriented_w, unoriented_h, total_ch)?;
+
+        let exact_integer = requires_exact_integer(&image_header.metadata);
+        if exact_integer && (cms_profile.is_some() || image_header.metadata.preview.is_some()) {
+            return Err(JxlError::Unsupported(
+                "high-depth integer ICC conversion or preview",
+            ));
+        }
 
         let mut visible_frames_num = 0usize;
         let mut invisible_frames_num = 0usize;
@@ -147,13 +175,39 @@ impl JxlDecoder {
             (false, true) => JxlPixelLayout::Rgba,
         };
 
-        let bits = image_header.metadata.bit_depth.bits_per_sample();
-        let is_float = matches!(
-            image_header.metadata.bit_depth,
-            BitDepthHeader::FloatSample { .. }
-        );
-        let bit_depth = if is_float || bits > 16 {
+        let alpha_depth = alpha_ec_idx.map(|i| image_header.metadata.ec_info[i].bit_depth);
+        let color_depth = image_header.metadata.bit_depth;
+        let bits = if exact_integer {
+            let BitDepthHeader::IntegerSample { bits_per_sample } = color_depth else {
+                return Err(JxlError::Unsupported(
+                    "high-depth integer extra channels with floating color",
+                ));
+            };
+            if image_header
+                .metadata
+                .ec_info
+                .iter()
+                .any(|ec| matches!(ec.bit_depth, BitDepthHeader::FloatSample { .. }))
+                || alpha_depth.is_some_and(|d| d.bits_per_sample() > bits_per_sample)
+            {
+                return Err(JxlError::Unsupported(
+                    "high-depth integer channels with floating or higher-depth interleaved alpha",
+                ));
+            }
+            bits_per_sample
+        } else {
+            alpha_depth.map_or(color_depth.bits_per_sample(), |d| {
+                d.bits_per_sample().max(color_depth.bits_per_sample())
+            })
+        };
+        let is_float = [Some(color_depth), alpha_depth]
+            .into_iter()
+            .flatten()
+            .any(|d| matches!(d, BitDepthHeader::FloatSample { .. }));
+        let bit_depth = if is_float {
             JxlBitDepth::Float32
+        } else if bits > 16 {
+            JxlBitDepth::Uint32(bits as u8)
         } else if bits > 8 {
             JxlBitDepth::Uint16(bits as u8)
         } else {
@@ -165,11 +219,26 @@ impl JxlDecoder {
         let mut frames = Vec::new();
         let mut decoded_frame_count = 0usize;
         let mut icc_applied = false;
+        let mut output_bytes = 0usize;
+        let frame_bytes = unoriented_w
+            .checked_mul(unoriented_h)
+            .and_then(|n| {
+                n.checked_mul(
+                    layout.channels() * bit_depth.bytes_per_sample()
+                        + 4 * image_header.metadata.ec_info.len(),
+                )
+            })
+            .ok_or(JxlError::LimitExceeded("output frame size overflow"))?;
+        if frame_bytes > MAX_OUTPUT_BYTES {
+            return Err(JxlError::LimitExceeded(
+                "output frame memory budget exceeded",
+            ));
+        }
 
         loop {
             br.zero_pad_to_byte()?;
             if br.bytes_read() >= codestream.len() {
-                break;
+                return Err(JxlError::UnexpectedEof);
             }
             decoded_frame_count += 1;
             if decoded_frame_count > MAX_JXL_FRAMES {
@@ -194,130 +263,93 @@ impl JxlDecoder {
                 && (decoded_frame.header.duration > 0 || decoded_frame.header.is_last);
 
             if visible && decoded_frame.header.frame_type.is_normal_frame() {
-                let mut canvas_chs = decoded_frame.channels;
-                if canvas_chs.len() < 3 {
-                    return Err(JxlError::InvalidBitstream(
-                        "decoded frame missing color channels",
-                    ));
-                }
-
-                // Composite SpotColour extra channels onto RGB after blending and reference save.
-                if !is_gray {
-                    apply_spot_colors(&mut canvas_chs, &image_header.metadata.ec_info);
-                }
-
-                let mut out_channels = if is_gray {
-                    vec![canvas_chs[0].clone()]
+                output_bytes = output_bytes
+                    .checked_add(frame_bytes)
+                    .filter(|&n| n <= MAX_OUTPUT_BYTES)
+                    .ok_or(JxlError::LimitExceeded(
+                        "animation output memory budget exceeded",
+                    ))?;
+                let (packed, extra_channels) = if let Some(grids) = decoded_frame.exact_grids {
+                    pack_exact_integer_frame(&grids, &image_header, bit_depth, alpha_ec_idx)?
                 } else {
-                    vec![
-                        canvas_chs[0].clone(),
-                        canvas_chs[1].clone(),
-                        canvas_chs[2].clone(),
-                    ]
+                    let mut canvas_chs = decoded_frame.channels;
+                    if canvas_chs.len() != total_ch {
+                        return Err(JxlError::InvalidBitstream(
+                            "decoded frame missing color channels",
+                        ));
+                    }
+
+                    // Composite SpotColour extra channels onto RGB after blending and reference save.
+                    if !is_gray {
+                        apply_spot_colors(&mut canvas_chs, &image_header.metadata.ec_info);
+                    }
+
+                    if let Some(profile) = &cms_profile {
+                        convert_icc_output(
+                            &mut canvas_chs,
+                            profile,
+                            image_header.metadata.xyb_encoded,
+                            self.apply_icc,
+                            is_gray,
+                            alpha_ec_idx.filter(|_| alpha_associated),
+                        )?;
+                        icc_applied = self.apply_icc;
+                    }
+
+                    let mut out_channels = if is_gray {
+                        vec![canvas_chs[0].clone()]
+                    } else {
+                        vec![
+                            canvas_chs[0].clone(),
+                            canvas_chs[1].clone(),
+                            canvas_chs[2].clone(),
+                        ]
+                    };
+                    if let Some(a_idx) = alpha_ec_idx {
+                        out_channels.push(
+                            canvas_chs
+                                .get(3 + a_idx)
+                                .ok_or(JxlError::InvalidBitstream(
+                                    "decoded frame missing alpha channel",
+                                ))?
+                                .clone(),
+                        );
+                    }
+
+                    // Apply orientation `1..=8`.
+                    let oriented: Vec<FloatGrid> = out_channels
+                        .into_iter()
+                        .map(|g| apply_orientation(&g, image_header.metadata.orientation))
+                        .collect();
+
+                    let packed =
+                        pack_float_channels(&oriented, bit_depth, color_depth, alpha_depth)?;
+                    let extra_channels = canvas_chs[3..]
+                        .iter()
+                        .map(|g| {
+                            let grid = apply_orientation(g, image_header.metadata.orientation);
+                            if grid.width != width as usize || grid.height != height as usize {
+                                return Err(JxlError::InvalidBitstream(
+                                    "extra channel canvas size mismatch",
+                                ));
+                            }
+                            Ok(grid.data.iter().flat_map(|v| v.to_le_bytes()).collect())
+                        })
+                        .collect::<Result<Vec<Vec<u8>>, JxlError>>()?;
+                    (packed, extra_channels)
                 };
-                if let Some(a_idx) = alpha_ec_idx
-                    && 3 + a_idx < canvas_chs.len()
-                {
-                    out_channels.push(canvas_chs[3 + a_idx].clone());
-                }
-
-                // Apply orientation `1..=8`.
-                let mut oriented: Vec<FloatGrid> = out_channels
-                    .into_iter()
-                    .map(|g| apply_orientation(&g, image_header.metadata.orientation))
-                    .collect();
-
-                // For XYB + embedded ICC, `xyb_to_target_rgb` outputs linear sRGB; apply sRGB OETF
-                // (and optional sRGB -> embedded ICC when `apply_icc` is false).
-                if image_header.metadata.xyb_encoded
-                    && !is_gray
-                    && oriented.len() >= 3
-                    && let Some(ref icc_bytes) = icc_profile
-                {
-                    for ch in oriented.iter_mut().take(3) {
-                        for v in &mut ch.data {
-                            *v = super::vardct::apply_forward_tf(
-                                *v,
-                                super::headers::TransferFunctionHeader::Srgb,
-                                255.0,
-                            );
-                        }
-                    }
-                    if self.apply_icc {
-                        icc_applied = true;
-                    } else if let Ok(dst_prof) = CmsProfile::from_icc(icc_bytes) {
-                        let src_prof = CmsProfile::new_srgb();
-                        if let Ok(xform) =
-                            CmsTransform::new(&src_prof, &dst_prof, CmsRenderingIntent::Perceptual)
-                        {
-                            let mut planes = vec![
-                                oriented[0].data.clone(),
-                                oriented[1].data.clone(),
-                                oriented[2].data.clone(),
-                            ];
-                            if xform.transform_planar(&mut planes).is_ok() {
-                                oriented[0].data = planes.remove(0);
-                                oriented[1].data = planes.remove(0);
-                                oriented[2].data = planes.remove(0);
-                            }
-                        }
-                    }
-                }
-
-                // Optional ICC -> sRGB transform only when `!xyb_encoded` (avoiding double-transform).
-                if self.apply_icc
-                    && !image_header.metadata.xyb_encoded
-                    && !is_gray
-                    && oriented.len() >= 3
-                    && let Some(ref icc_bytes) = icc_profile
-                    && let Ok(src_prof) = CmsProfile::from_icc(icc_bytes)
-                {
-                    let dst_prof = CmsProfile::new_srgb();
-                    if let Ok(xform) =
-                        CmsTransform::new(&src_prof, &dst_prof, CmsRenderingIntent::Perceptual)
-                    {
-                        let mut planes = vec![
-                            oriented[0].data.clone(),
-                            oriented[1].data.clone(),
-                            oriented[2].data.clone(),
-                        ];
-                        // Unpremultiply associated alpha before CMS transform.
-                        if alpha_associated && oriented.len() >= 4 {
-                            let alpha_data = &oriented[3].data;
-                            let n = planes[0].len().min(alpha_data.len());
-                            for i in 0..n {
-                                let inv_a = 1.0 / alpha_data[i].max(SMALL_ALPHA);
-                                planes[0][i] *= inv_a;
-                                planes[1][i] *= inv_a;
-                                planes[2][i] *= inv_a;
-                            }
-                        }
-                        if xform.transform_planar(&mut planes).is_ok() {
-                            if alpha_associated && oriented.len() >= 4 {
-                                let alpha_data = &oriented[3].data;
-                                let n = planes[0].len().min(alpha_data.len());
-                                for i in 0..n {
-                                    let a = alpha_data[i].max(SMALL_ALPHA);
-                                    planes[0][i] *= a;
-                                    planes[1][i] *= a;
-                                    planes[2][i] *= a;
-                                }
-                            }
-                            oriented[0].data = planes.remove(0);
-                            oriented[1].data = planes.remove(0);
-                            oriented[2].data = planes.remove(0);
-                            icc_applied = true;
-                        }
-                    }
-                }
-
-                let packed = pack_float_channels(&oriented, bit_depth)?;
                 frames.push(JxlFrame {
                     width,
                     height,
                     layout,
                     bit_depth,
                     duration_ticks: decoded_frame.header.duration,
+                    timecode: image_header
+                        .metadata
+                        .animation
+                        .filter(|a| a.have_timecodes)
+                        .map(|_| decoded_frame.header.timecode),
+                    extra_channels,
                     name: decoded_frame.header.name.clone(),
                     data: packed,
                 });
@@ -335,25 +367,72 @@ impl JxlDecoder {
         }
 
         let color_encoding = if icc_applied {
-            JxlColorEncoding::Srgb
+            if is_gray {
+                JxlColorEncoding::GraySrgb
+            } else {
+                JxlColorEncoding::Srgb
+            }
         } else if let Some(icc) = icc_profile {
             JxlColorEncoding::Icc(icc)
         } else {
             match &image_header.metadata.colour_encoding {
-                ColourEncoding::Enum(e) => match (e.colour_space, e.primaries, e.tf) {
-                    (ColourSpace::Grey, _, TransferFunctionHeader::Linear) => {
-                        JxlColorEncoding::LinearGray
-                    }
-                    (ColourSpace::Grey, _, _) => JxlColorEncoding::GraySrgb,
-                    (_, Primaries::P3, _) => JxlColorEncoding::DisplayP3,
-                    (_, Primaries::Bt2100, TransferFunctionHeader::Pq) => {
-                        JxlColorEncoding::Bt2020Pq
-                    }
-                    (_, Primaries::Bt2100, TransferFunctionHeader::Hlg) => {
-                        JxlColorEncoding::Bt2020Hlg
-                    }
-                    (_, _, TransferFunctionHeader::Linear) => JxlColorEncoding::LinearSrgb,
-                    _ => JxlColorEncoding::Srgb,
+                ColourEncoding::Enum(e) => match (
+                    e.colour_space,
+                    e.white_point,
+                    e.primaries,
+                    e.tf,
+                    e.rendering_intent,
+                ) {
+                    (
+                        ColourSpace::Grey,
+                        WhitePoint::D65,
+                        Primaries::Srgb,
+                        TransferFunctionHeader::Linear,
+                        RenderingIntent::Relative,
+                    ) => JxlColorEncoding::LinearGray,
+                    (
+                        ColourSpace::Grey,
+                        WhitePoint::D65,
+                        Primaries::Srgb,
+                        TransferFunctionHeader::Srgb,
+                        RenderingIntent::Relative,
+                    ) => JxlColorEncoding::GraySrgb,
+                    (
+                        ColourSpace::Rgb,
+                        WhitePoint::D65,
+                        Primaries::P3,
+                        TransferFunctionHeader::Srgb,
+                        RenderingIntent::Relative,
+                    ) => JxlColorEncoding::DisplayP3,
+                    (
+                        ColourSpace::Rgb,
+                        WhitePoint::D65,
+                        Primaries::Bt2100,
+                        TransferFunctionHeader::Pq,
+                        RenderingIntent::Relative,
+                    ) => JxlColorEncoding::Bt2020Pq,
+                    (
+                        ColourSpace::Rgb,
+                        WhitePoint::D65,
+                        Primaries::Bt2100,
+                        TransferFunctionHeader::Hlg,
+                        RenderingIntent::Relative,
+                    ) => JxlColorEncoding::Bt2020Hlg,
+                    (
+                        ColourSpace::Rgb,
+                        WhitePoint::D65,
+                        Primaries::Srgb,
+                        TransferFunctionHeader::Linear,
+                        RenderingIntent::Relative,
+                    ) => JxlColorEncoding::LinearSrgb,
+                    (
+                        ColourSpace::Rgb,
+                        WhitePoint::D65,
+                        Primaries::Srgb,
+                        TransferFunctionHeader::Srgb,
+                        RenderingIntent::Relative,
+                    ) => JxlColorEncoding::Srgb,
+                    _ => JxlColorEncoding::Enumerated(*e),
                 },
                 ColourEncoding::IccProfile(_) => JxlColorEncoding::Srgb,
             }
@@ -369,15 +448,120 @@ impl JxlDecoder {
             exif: parsed.exif,
             xmp: parsed.xmp,
             animation: image_header.metadata.animation,
+            extra_channel_info: image_header.metadata.ec_info,
             frames,
         })
     }
 
-    /// Decodes the first visible frame of `data` into a `rustmpeg_core::VideoFrame`.
+    /// Decodes the first visible frame of `data` into full-range RGBA8.
+    /// Higher precision samples are quantized because core packed RGB supports only 8 bits.
+    /// Use `decode` to retain storage precision, and disable ICC application to retain the profile.
     pub fn decode_video_frame(&self, data: &[u8]) -> Result<VideoFrame, JxlError> {
         let img = self.decode(data)?;
-        img.frames[0].to_video_frame()
+        let mut frame = img.frames[0].to_video_frame()?;
+        (frame.color.primaries, frame.color.transfer) = match img.color_encoding {
+            JxlColorEncoding::Srgb | JxlColorEncoding::GraySrgb => {
+                (ColorPrimaries::Bt709, TransferFunction::Srgb)
+            }
+            JxlColorEncoding::LinearSrgb | JxlColorEncoding::LinearGray => {
+                (ColorPrimaries::Bt709, TransferFunction::Linear)
+            }
+            JxlColorEncoding::DisplayP3 => (ColorPrimaries::DisplayP3, TransferFunction::Srgb),
+            JxlColorEncoding::Bt2020Pq => (ColorPrimaries::Bt2020, TransferFunction::Pq),
+            JxlColorEncoding::Bt2020Hlg => (ColorPrimaries::Bt2020, TransferFunction::Hlg),
+            JxlColorEncoding::Enumerated(e) => {
+                let primaries = match (e.white_point, e.primaries) {
+                    (WhitePoint::D65, Primaries::Srgb) => ColorPrimaries::Bt709,
+                    (WhitePoint::D65, Primaries::Bt2100) => ColorPrimaries::Bt2020,
+                    (WhitePoint::D65, Primaries::P3) => ColorPrimaries::DisplayP3,
+                    _ => ColorPrimaries::Unknown,
+                };
+                let transfer = match e.tf {
+                    TransferFunctionHeader::Bt709 => TransferFunction::Sdr,
+                    TransferFunctionHeader::Linear => TransferFunction::Linear,
+                    TransferFunctionHeader::Srgb => TransferFunction::Srgb,
+                    TransferFunctionHeader::Pq => TransferFunction::Pq,
+                    TransferFunctionHeader::Hlg => TransferFunction::Hlg,
+                    _ => TransferFunction::Unknown,
+                };
+                (primaries, transfer)
+            }
+            JxlColorEncoding::Icc(_) => (ColorPrimaries::Unknown, TransferFunction::Unknown),
+        };
+        Ok(frame)
     }
+}
+
+/// Converts the final canvas to the requested ICC or sRGB output space.
+fn convert_icc_output(
+    channels: &mut [FloatGrid],
+    profile: &CmsProfile,
+    xyb: bool,
+    apply_icc: bool,
+    gray: bool,
+    associated_alpha: Option<usize>,
+) -> Result<(), JxlError> {
+    use super::vardct::{apply_forward_tf, srgb_to_linear_f32};
+
+    let (color, extra) = channels.split_at_mut(3);
+    let mut planes: Vec<Vec<f32>> = color.iter().map(|ch| ch.data.clone()).collect();
+    let pixels = planes[0].len();
+    if planes.iter().any(|p| p.len() != pixels) {
+        return Err(JxlError::InvalidBitstream("ICC color plane size mismatch"));
+    }
+    let alpha = associated_alpha
+        .map(|idx| {
+            extra.get(idx).ok_or(JxlError::InvalidBitstream(
+                "missing associated alpha channel",
+            ))
+        })
+        .transpose()?;
+    if let Some(alpha) = alpha {
+        if alpha.data.len() != pixels {
+            return Err(JxlError::InvalidBitstream("ICC alpha plane size mismatch"));
+        }
+        for plane in &mut planes {
+            for (v, a) in plane.iter_mut().zip(&alpha.data) {
+                *v /= a.max(SMALL_ALPHA);
+            }
+        }
+    }
+
+    let srgb = CmsProfile::new_srgb();
+    if xyb {
+        // The XYB inverse transform yields linear sRGB for an embedded ICC profile.
+        for plane in &mut planes {
+            for v in plane {
+                *v = apply_forward_tf(*v, TransferFunctionHeader::Srgb, 255.0);
+            }
+        }
+        if !apply_icc {
+            CmsTransform::new(&srgb, profile, CmsRenderingIntent::Perceptual)?
+                .transform_planar(&mut planes)?;
+        }
+    } else {
+        CmsTransform::new(profile, &srgb, CmsRenderingIntent::Perceptual)?
+            .transform_planar(&mut planes)?;
+    }
+
+    if gray && apply_icc {
+        // Preserve the grayscale layout using luminance in linear sRGB, followed by its OETF.
+        for i in 0..pixels {
+            let luma = 0.2126 * srgb_to_linear_f32(planes[0][i])
+                + 0.7152 * srgb_to_linear_f32(planes[1][i])
+                + 0.0722 * srgb_to_linear_f32(planes[2][i]);
+            planes[0][i] = apply_forward_tf(luma, TransferFunctionHeader::Srgb, 255.0);
+        }
+    }
+    for (ch, mut plane) in color.iter_mut().zip(planes).take(if gray { 1 } else { 3 }) {
+        if let Some(alpha) = alpha {
+            for (v, a) in plane.iter_mut().zip(&alpha.data) {
+                *v *= a.max(SMALL_ALPHA);
+            }
+        }
+        ch.data = plane;
+    }
+    Ok(())
 }
 
 fn validate_sample_budget(width: usize, height: usize, channels: usize) -> Result<(), JxlError> {
@@ -396,6 +580,54 @@ fn validate_sample_budget(width: usize, height: usize, channels: usize) -> Resul
 struct InternalDecodedFrame {
     header: FrameHeader,
     channels: Vec<FloatGrid>,
+    exact_grids: Option<Vec<ModularGrid>>,
+}
+
+fn requires_exact_integer(meta: &ImageMetadata) -> bool {
+    std::iter::once(meta.bit_depth)
+        .chain(meta.ec_info.iter().map(|ec| ec.bit_depth))
+        .any(|d| {
+            matches!(
+                d,
+                BitDepthHeader::IntegerSample {
+                    bits_per_sample: 17..=31
+                }
+            )
+        })
+}
+
+fn validate_exact_integer_frame(header: &FrameHeader, image: &ImageHeader) -> Result<(), JxlError> {
+    if header.encoding != FrameEncoding::Modular
+        || header.frame_type != FrameType::RegularFrame
+        || !header.is_keyframe()
+        || image.metadata.xyb_encoded
+        || header.do_ycbcr
+        || header.flags.patches()
+        || header.flags.splines()
+        || header.flags.noise()
+        || header.flags.use_lf_frame()
+        || header.upsampling != 1
+        || header.ec_upsampling.iter().any(|&u| u != 1)
+        || header.restoration_filter != super::headers::RestorationFilter::disabled()
+        || header.have_crop
+        || header.width != image.size.width
+        || header.height != image.size.height
+        || header.blending_info.mode != BlendMode::Replace
+        || header
+            .ec_blending_info
+            .iter()
+            .any(|b| b.mode != BlendMode::Replace)
+        || image
+            .metadata
+            .ec_info
+            .iter()
+            .any(|ec| matches!(ec.ty, ExtraChannelType::SpotColour { .. }))
+    {
+        return Err(JxlError::Unsupported(
+            "high-depth integer frame requires full-canvas unrendered Modular replacement",
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -410,6 +642,10 @@ fn decode_one_frame_internal(
     is_preview: bool,
 ) -> Result<InternalDecodedFrame, JxlError> {
     let frame_header = FrameHeader::parse(br, image_header)?;
+    let exact_integer = requires_exact_integer(&image_header.metadata);
+    if exact_integer {
+        validate_exact_integer_frame(&frame_header, image_header)?;
+    }
     let total_ch = 3usize
         .checked_add(image_header.metadata.ec_info.len())
         .ok_or(JxlError::LimitExceeded("channel count overflow"))?;
@@ -524,33 +760,20 @@ fn decode_one_frame_internal(
     }
     let extra_channel_from = mod_channels.len();
     let color_up_shift = frame_header.upsampling.trailing_zeros();
-    for (&ec_up, ec_info) in frame_header
-        .ec_upsampling
-        .iter()
-        .zip(image_header.metadata.ec_info.iter())
-    {
-        if ec_up < frame_header.upsampling {
-            // Extra channel has higher resolution than color channels: use DivCeil(frame_dim, ec_up).
-            let ec_w = frame_header.sample_width(ec_up);
-            let ec_h = frame_header.sample_height(ec_up);
-            mod_channels.push(ModularChannelInfo::new(
-                ec_w,
-                ec_h,
-                ChannelShift::from_shift(ec_info.dim_shift),
-            ));
-        } else {
-            let ec_up_shift = ec_up.trailing_zeros();
-            let actual_shift = (ec_up_shift + ec_info.dim_shift).saturating_sub(color_up_shift);
-            mod_channels.push(ModularChannelInfo::new(
-                color_w,
-                color_h,
-                ChannelShift::from_shift(actual_shift),
-            ));
-        }
+    for &ec_up in &frame_header.ec_upsampling {
+        // FrameHeader already includes dim_shift in the effective upsampling factor.
+        let actual_shift = ec_up.trailing_zeros().checked_sub(color_up_shift).ok_or(
+            JxlError::InvalidBitstream("extra channel upsampling below color upsampling"),
+        )?;
+        mod_channels.push(ModularChannelInfo::new(
+            color_w,
+            color_h,
+            ChannelShift::from_shift(actual_shift),
+        ));
     }
 
     let pass_shifts = frame_header.pass_shifts();
-    let mut gmodular = GlobalModularState::parse(
+    let mut gmodular = GlobalModularState::parse_with_policy(
         lf_global_br,
         mod_channels,
         extra_channel_from,
@@ -559,6 +782,7 @@ fn decode_one_frame_internal(
         frame_header.width,
         frame_header.height,
         &pass_shifts,
+        exact_integer,
     )?;
 
     let num_lf_groups = frame_header.num_lf_groups();
@@ -580,7 +804,12 @@ fn decode_one_frame_internal(
                     );
                     &mut lfg_br
                 };
-                gmodular.decode_lf_group(active_br, lf_idx, num_lf_groups)?;
+                gmodular.decode_lf_group_with_policy(
+                    active_br,
+                    lf_idx,
+                    num_lf_groups,
+                    exact_integer,
+                )?;
             }
 
             if !single_section {
@@ -593,29 +822,39 @@ fn decode_one_frame_internal(
                                 group_idx,
                             },
                         )?);
-                        gmodular.decode_pass_group(
+                        gmodular.decode_pass_group_with_policy(
                             &mut pg_br,
                             pass_idx,
                             group_idx,
                             num_lf_groups,
                             num_groups,
+                            exact_integer,
                         )?;
                     }
                 }
             } else {
                 for pass_idx in 0..num_passes {
                     for group_idx in 0..num_groups {
-                        gmodular.decode_pass_group(
+                        gmodular.decode_pass_group_with_policy(
                             lf_global_br,
                             pass_idx,
                             group_idx,
                             num_lf_groups,
                             num_groups,
+                            exact_integer,
                         )?;
                     }
                 }
             }
 
+            if exact_integer {
+                let mod_grids = gmodular.finish_exact()?;
+                return Ok(InternalDecodedFrame {
+                    header: frame_header,
+                    channels: Vec::new(),
+                    exact_grids: Some(mod_grids),
+                });
+            }
             let mod_grids = gmodular.finish();
             extract_modular_color_and_ec_floats(
                 &mod_grids,
@@ -801,7 +1040,30 @@ fn decode_one_frame_internal(
     if !late_ec_upsample {
         for (ec_idx, ch) in ec_floats.iter_mut().enumerate() {
             let ec_up = frame_header.ec_upsampling.get(ec_idx).copied().unwrap_or(1);
-            if ec_up > 1 {
+            if ec_up > 8 {
+                if frame_header.frame_type == FrameType::LfFrame {
+                    return Err(JxlError::Unsupported(
+                        "LF frame extra-channel upsampling greater than 8",
+                    ));
+                }
+                // F.2 permits cumulative factors through 64. The available K.2 kernels
+                // define factors through 8; the extension to nonconstant planes has
+                // not been independently verified. Constant finite planes are invariant
+                // under any normalized, min/max-clamped interpolation kernel.
+                let value = ch
+                    .data
+                    .first()
+                    .copied()
+                    .ok_or(JxlError::InvalidBitstream("empty subsampled extra channel"))?;
+                if !value.is_finite() || ch.data.iter().any(|v| v.to_bits() != value.to_bits()) {
+                    return Err(JxlError::Unsupported(
+                        "nonconstant extra-channel upsampling greater than 8",
+                    ));
+                }
+                let mut grid = FloatGrid::new(target_w, target_h);
+                grid.data.fill(value);
+                *ch = grid;
+            } else if ec_up > 1 {
                 *ch = upsample_5x5_grid(ch, ec_up, target_w, target_h, &image_header.metadata);
             }
             if frame_header.frame_type != FrameType::LfFrame
@@ -929,6 +1191,7 @@ fn decode_one_frame_internal(
         return Ok(InternalDecodedFrame {
             header: frame_header,
             channels: chs,
+            exact_grids: None,
         });
     }
 
@@ -996,7 +1259,101 @@ fn decode_one_frame_internal(
     Ok(InternalDecodedFrame {
         header: frame_header,
         channels: final_channels,
+        exact_grids: None,
     })
+}
+
+/// Pack reconstructed nominal integer samples without passing through a float grid.
+fn pack_exact_integer_frame(
+    grids: &[ModularGrid],
+    image: &ImageHeader,
+    storage: JxlBitDepth,
+    alpha: Option<usize>,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), JxlError> {
+    let color_count = if image.metadata.grayscale() { 1 } else { 3 };
+    let w = image.size.width as usize;
+    let h = image.size.height as usize;
+    let n = w
+        .checked_mul(h)
+        .ok_or(JxlError::LimitExceeded("integer canvas overflow"))?;
+    let depths = std::iter::repeat_n(image.metadata.bit_depth, color_count)
+        .chain(image.metadata.ec_info.iter().map(|ec| ec.bit_depth))
+        .collect::<Vec<_>>();
+    if grids.len() != depths.len()
+        || grids
+            .iter()
+            .any(|g| g.width != w || g.height != h || g.data.len() != n)
+    {
+        return Err(JxlError::InvalidBitstream(
+            "high-depth integer channel geometry mismatch",
+        ));
+    }
+    let maxes = depths
+        .iter()
+        .map(|d| match *d {
+            BitDepthHeader::IntegerSample {
+                bits_per_sample: b @ 1..=31,
+            } => Ok((1u64 << b) - 1),
+            _ => Err(JxlError::Unsupported(
+                "mixed high-depth and floating-point channels",
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (g, &max) in grids.iter().zip(&maxes) {
+        if g.data.iter().any(|&s| s < 0 || s as u64 > max) {
+            return Err(JxlError::InvalidBitstream(
+                "integer sample outside nominal range",
+            ));
+        }
+    }
+    let (ow, oh) = (
+        image.width_with_orientation() as usize,
+        image.height_with_orientation() as usize,
+    );
+    let out_max = match storage {
+        JxlBitDepth::Uint8(_) => 255,
+        JxlBitDepth::Uint16(_) => 65535,
+        JxlBitDepth::Uint32(b) => (1u64 << b) - 1,
+        JxlBitDepth::Float32 => {
+            return Err(JxlError::Unsupported("floating exact integer storage"));
+        }
+    };
+    let mut packed = Vec::with_capacity(
+        n * (color_count + usize::from(alpha.is_some())) * storage.bytes_per_sample(),
+    );
+    let mut extras: Vec<Vec<u8>> = (0..image.metadata.ec_info.len())
+        .map(|_| Vec::with_capacity(n * 4))
+        .collect();
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy) = match image.metadata.orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                8 => (w - 1 - y, x),
+                _ => (x, y),
+            };
+            let i = sy * w + sx;
+            for c in (0..color_count).chain(alpha.map(|a| color_count + a)) {
+                let sample = grids[c].data[i] as u64;
+                let scaled = (sample * out_max + maxes[c] / 2) / maxes[c];
+                packed.extend_from_slice(&scaled.to_le_bytes()[..storage.bytes_per_sample()]);
+            }
+            for (ec, out) in extras.iter_mut().enumerate() {
+                let c = color_count + ec;
+                let value = grids[c].data[i] as u32;
+                if depths[c].bits_per_sample() > 16 {
+                    out.extend_from_slice(&value.to_le_bytes());
+                } else {
+                    out.extend_from_slice(&(value as f32 / maxes[c] as f32).to_le_bytes());
+                }
+            }
+        }
+    }
+    Ok((packed, extras))
 }
 
 fn modular_grid_to_float_grid(grid: &ModularGrid, bit_depth: BitDepthHeader) -> FloatGrid {
@@ -1283,7 +1640,12 @@ fn upsample_5x5_grid(
                     for i in 0..25 {
                         sum = nb[i].mul_add(kernel[k + i], sum);
                     }
-                    dst_row[dst_x] = sum.clamp(min_v, max_v);
+                    // All-NaN floating-point neighborhoods have no ordered extrema.
+                    dst_row[dst_x] = if min_v <= max_v {
+                        sum.clamp(min_v, max_v)
+                    } else {
+                        sum
+                    };
                 }
             }
         }
@@ -2807,6 +3169,8 @@ fn apply_orientation(grid: &FloatGrid, orientation: u32) -> FloatGrid {
 fn pack_float_channels(
     channels: &[FloatGrid],
     bit_depth: JxlBitDepth,
+    color_depth: BitDepthHeader,
+    alpha_depth: Option<BitDepthHeader>,
 ) -> Result<Vec<u8>, JxlError> {
     if channels.is_empty() {
         return Ok(Vec::new());
@@ -2820,33 +3184,40 @@ fn pack_float_channels(
         }
     }
     let n_ch = channels.len();
+    let nominal_max = |c: usize| {
+        let depth = if c + 1 == n_ch {
+            alpha_depth.unwrap_or(color_depth)
+        } else {
+            color_depth
+        };
+        (1u32 << depth.bits_per_sample()) - 1
+    };
     let total_bytes = num_px
         .checked_mul(n_ch)
         .and_then(|n| n.checked_mul(bit_depth.bytes_per_sample()))
         .ok_or(JxlError::LimitExceeded("output pixel buffer overflow"))?;
 
     match bit_depth {
-        JxlBitDepth::Uint8(bits) => {
-            let max_v = ((1u32 << bits) - 1) as f32;
-            let scale = 255.0 / max_v.max(1.0);
+        JxlBitDepth::Uint32(_) => Err(JxlError::Unsupported("rendered high-depth integer output")),
+        JxlBitDepth::Uint8(_) => {
             let mut out = Vec::with_capacity(total_bytes);
             for i in 0..num_px {
-                for ch in channels {
-                    let raw = (ch.data[i].clamp(0.0, 1.0) * max_v).round();
-                    let v8 = (raw * scale).round().clamp(0.0, 255.0) as u8;
+                for (c, ch) in channels.iter().enumerate() {
+                    let max_v = nominal_max(c);
+                    let raw = (ch.data[i].clamp(0.0, 1.0) * max_v as f32).round() as u32;
+                    let v8 = ((raw * 255 + max_v / 2) / max_v) as u8;
                     out.push(v8);
                 }
             }
             Ok(out)
         }
-        JxlBitDepth::Uint16(bits) => {
-            let max_v = ((1u32 << bits) - 1) as f32;
-            let scale = 65535.0 / max_v.max(1.0);
+        JxlBitDepth::Uint16(_) => {
             let mut out = Vec::with_capacity(total_bytes);
             for i in 0..num_px {
-                for ch in channels {
-                    let raw = (ch.data[i].clamp(0.0, 1.0) * max_v).round();
-                    let v16 = (raw * scale).round().clamp(0.0, 65535.0) as u16;
+                for (c, ch) in channels.iter().enumerate() {
+                    let max_v = nominal_max(c);
+                    let raw = (ch.data[i].clamp(0.0, 1.0) * max_v as f32).round() as u32;
+                    let v16 = ((raw * 65535 + max_v / 2) / max_v) as u16;
                     out.extend_from_slice(&v16.to_le_bytes());
                 }
             }
@@ -2865,18 +3236,34 @@ fn pack_float_channels(
 }
 
 impl JxlFrame {
-    /// Converts this `JxlFrame` into an 8-bit `Rgba8` `rustmpeg_core::VideoFrame`.
+    /// Converts this `JxlFrame` into full-range 8-bit `Rgba8`, quantizing higher bit depths.
+    /// The frame alone has no color encoding metadata; use `JxlDecoder::decode_video_frame`
+    /// to transfer the image-level color description when available.
     pub fn to_video_frame(&self) -> Result<VideoFrame, JxlError> {
         let stride = (self.width as usize)
             .checked_mul(4)
             .ok_or(JxlError::LimitExceeded("RGBA8 stride overflow"))?;
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(self.layout.channels()))
+            .and_then(|n| n.checked_mul(self.bit_depth.bytes_per_sample()))
+            .ok_or(JxlError::LimitExceeded("pixel buffer size overflow"))?;
+        if expected != self.data.len() {
+            return Err(JxlError::InvalidConfig("frame pixel buffer size mismatch"));
+        }
         let rgba8 = self.to_rgba8();
         let frame = VideoFrame::from_planes(
             PixelFormat::Rgba8,
             8,
             self.width,
             self.height,
-            ColorDescription::default(),
+            ColorDescription {
+                range: ColorRange::Full,
+                matrix: MatrixCoefficients::Identity,
+                primaries: ColorPrimaries::Unknown,
+                transfer: TransferFunction::Unknown,
+                ..ColorDescription::default()
+            },
             [
                 Plane::new(Buffer::from_vec(rgba8), stride, self.width, self.height),
                 Plane::empty(),
@@ -2887,6 +3274,7 @@ impl JxlFrame {
     }
 
     /// Converts the frame's pixel buffer into 8-bit interleaved RGBA (`width * height * 4` bytes).
+    /// Returns an empty buffer for inconsistent dimensions or pixel data length.
     #[must_use]
     pub fn to_rgba8(&self) -> Vec<u8> {
         let Some(num_px) = (self.width as usize).checked_mul(self.height as usize) else {
@@ -2902,8 +3290,8 @@ impl JxlFrame {
         else {
             return Vec::new();
         };
-        if self.data.len() < expected_bytes {
-            return vec![0u8; out_len];
+        if self.data.len() != expected_bytes {
+            return Vec::new();
         }
 
         let mut out = Vec::with_capacity(out_len);
@@ -2917,6 +3305,19 @@ impl JxlFrame {
                         let lo = self.data[idx * 2];
                         let hi = self.data[idx * 2 + 1];
                         ((u32::from(u16::from_le_bytes([lo, hi])) * 255 + 32767) / 65535) as u8
+                    }
+                    JxlBitDepth::Uint32(bits) => {
+                        if !(17..=31).contains(&bits) {
+                            return Vec::new();
+                        }
+                        let value = u64::from(u32::from_le_bytes(
+                            self.data[idx * 4..idx * 4 + 4].try_into().unwrap(),
+                        ));
+                        let max = (1u64 << bits) - 1;
+                        if value > max {
+                            return Vec::new();
+                        }
+                        ((value * 255 + max / 2) / max) as u8
                     }
                     JxlBitDepth::Float32 => {
                         let b = &self.data[idx * 4..idx * 4 + 4];
@@ -2944,5 +3345,70 @@ impl JxlFrame {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jxl::{AnimationHeader, JxlConfig, JxlEncoder};
+
+    #[test]
+    fn rejects_animation_truncated_at_complete_nonfinal_frame() {
+        let mut frame = JxlFrame::new_u8(2, 2, JxlPixelLayout::Gray, vec![12, 30, 50, 80]).unwrap();
+        frame.duration_ticks = 10;
+        let mut image = JxlImage::from_single_frame(frame.clone());
+        image.frames.push(frame);
+        image.animation = Some(AnimationHeader {
+            tps_numerator: 1000,
+            tps_denominator: 1,
+            num_loops: 0,
+            have_timecodes: false,
+        });
+        let data = JxlEncoder::new(JxlConfig::lossless_v2())
+            .encode(&image)
+            .unwrap();
+        let parsed = parse_container(&data).unwrap();
+        let mut reader = BitReader::new(&parsed.codestream);
+        let header = ImageHeader::parse(&mut reader).unwrap();
+        reader.zero_pad_to_byte().unwrap();
+        let first = FrameHeader::parse(&mut reader, &header).unwrap();
+        assert!(!first.is_last);
+        let toc = Toc::parse(&mut reader, &first).unwrap();
+        let end = reader.bytes_read() + toc.total_size;
+        assert_eq!(JxlDecoder::new().decode(&data).unwrap().frames.len(), 2);
+        assert!(matches!(
+            JxlDecoder::new().decode(&parsed.codestream[..end]),
+            Err(JxlError::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn mixed_nominal_depths_preserve_full_storage_range() {
+        let mut gray = FloatGrid::new(1, 1);
+        gray.data[0] = 4095.0 / 8191.0;
+        let mut alpha = FloatGrid::new(1, 1);
+        alpha.data[0] = 12345.0 / 65535.0;
+        let packed = pack_float_channels(
+            &[gray, alpha],
+            JxlBitDepth::Uint16(16),
+            BitDepthHeader::IntegerSample {
+                bits_per_sample: 13,
+            },
+            Some(BitDepthHeader::IntegerSample {
+                bits_per_sample: 16,
+            }),
+        )
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([packed[0], packed[1]]), 32763);
+        assert_eq!(u16::from_le_bytes([packed[2], packed[3]]), 12345);
+    }
+
+    #[test]
+    fn nan_only_upsampling_neighborhood_does_not_panic() {
+        let mut src = FloatGrid::new(1, 1);
+        src.data[0] = f32::NAN;
+        let out = upsample_5x5_grid(&src, 2, 2, 2, &ImageMetadata::default());
+        assert!(out.data.iter().all(|v| v.is_nan()));
     }
 }

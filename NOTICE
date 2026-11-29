@@ -37,6 +37,12 @@ The APV decoder conformance vector
 (https://github.com/AcademySoftwareFoundation/openapv),
 Copyright (c) 2022 Samsung Electronics Co., Ltd., BSD 3-Clause License.
 
+The Brotli static dictionary and transform data in
+`crates/rustmpeg-image/src/jxl/brotli_data/` are normative data extracted from
+RFC 7932, Section 8 and Appendices A/B, Copyright (c) 2016 IETF Trust and the
+persons identified as authors of the code, Revised BSD (BSD-3-Clause).
+The applicable full notice is retained in that directory's LICENSE file.
+
 See THIRD_PARTY.md for the full license texts. Standalone copies are in
 Licenses/; the root LICENSE, NOTICE, THIRD_PARTY.md, and LICENSING.md remain
 canonical.

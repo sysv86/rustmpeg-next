@@ -40,7 +40,30 @@ fn main() -> Result<(), JxlError> {
 
     let decoded = decoder.decode(&input_bytes)?;
     if let Some(raw_out) = std::env::args().nth(2) {
-        std::fs::write(&raw_out, &decoded.frames[0].data).unwrap();
+        std::fs::write(&raw_out, &decoded.frames[0].data)
+            .map_err(|_| JxlError::InvalidConfig("failed to write raw pixels"))?;
+    }
+    // Optional metadata directory for independent container comparisons.
+    if let Some(dir) = std::env::args().nth(3) {
+        let dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(dir)
+            .map_err(|_| JxlError::InvalidConfig("failed to create metadata directory"))?;
+        for (name, payload) in [("exif.bin", &decoded.exif), ("xmp.xml", &decoded.xmp)] {
+            if let Some(payload) = payload {
+                std::fs::write(dir.join(name), payload)
+                    .map_err(|_| JxlError::InvalidConfig("failed to write metadata"))?;
+            }
+        }
+    }
+    // Export every visible frame independently for animation oracle comparisons.
+    if let Some(dir) = std::env::args().nth(4) {
+        let dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(dir)
+            .map_err(|_| JxlError::InvalidConfig("failed to create frame directory"))?;
+        for (index, frame) in decoded.frames.iter().enumerate() {
+            std::fs::write(dir.join(format!("frame-{index}.raw")), &frame.data)
+                .map_err(|_| JxlError::InvalidConfig("failed to write frame pixels"))?;
+        }
     }
     let video_frame = decoded.frames[0].to_video_frame()?;
     println!(

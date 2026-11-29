@@ -1,6 +1,6 @@
 # JPEG XL (ISO/IEC 18181-1 & 18181-2)
 
-Status: **implemented (v2 decoder + clean-room encoder, CPU + `std::simd`)**. `rustmpeg-image::jxl`
+Status: **implemented, beta candidate (v2 decoder + clean-room encoder, CPU + `std::simd`)**. `rustmpeg-image::jxl`
 provides a JPEG XL decoder and a clean-room Apache-2.0 encoder written from scratch
 in safe Rust (`#![forbid(unsafe_code)]`) with `moxcms` ICCv4/CICP color management.
 The AGPL-3.0 `jxl-encoder` crate is strictly excluded by license policy and was not
@@ -14,7 +14,7 @@ referenced, transcribed, or linked.
   - Legacy JPEG bitstream reconstruction (`jbrd`) is explicitly rejected with
     `JxlError::Unsupported` per `docs/CONCEPT.md`.
 - **Headers and TOC (`ISO/IEC 18181-1` Annex D, E, F)**:
-  - `SizeHeader`, `BitDepthHeader` (`8`, `10`, `12`, `16`, and `32`-bit float),
+  - `SizeHeader`, `BitDepthHeader` (integer 1–31 and floating-point depths),
     `ExtraChannelInfo` (alpha, depth, spot, selection mask, black, CFA, thermal),
     `ColourEncoding` (enumerated sRGB, Linear sRGB, Display P3, Rec.2020/BT.2100 PQ,
     Rec.2020/BT.2100 HLG, DCI-P3, BT.709, plus compressed ICC stream decoding and
@@ -43,7 +43,7 @@ referenced, transcribed, or linked.
     smooth tendency.
   - Clean-room `encode_modular_subimage_v2` supporting lossless and controlled
     near-lossless (`modular_max_error`) coding across all pixel layouts (`Gray`,
-    `GrayAlpha`, `Rgb`, `Rgba`), bit depths (`Uint8`, `Uint16`, `Float32`),
+    `GrayAlpha`, `Rgb`, `Rgba`) for integer samples, lossless coding for `Float32`,
     predictors, automatic lossless `Palette` extraction (`<= 256` colors),
     multi-level Haar-like `Squeeze` decomposition, 4-context `MaConfig` adaptive
     decision trees, and YCoCg RCT (`rct_type = 6`).
@@ -102,6 +102,82 @@ and `crates/rustmpeg-image/tests/jxl.rs`. They add the following behaviour:
   updates, and encoder validation of frame geometry, bit depths, `Uint16` buffers,
   synthesized animation, and embedded ICC pre-transforms.
 
+## Beta hardening and remaining limits (2026-11-29)
+
+- Integer frames use normalized full-range storage for nominal depths 1–16;
+  near-lossless error is bounded in nominal integer samples. Reversible color,
+  palette and squeeze transforms are disabled for nonzero error bounds.
+- `JxlBitDepth::Uint32(17..=31)` and `JxlFrame::new_u32` use exact nominal
+  little-endian u32 values, not full-range u32 or normalized floats. Lossless
+  Modular encoding of high-depth integers emits level-10 streams with optional
+  reversible YCoCg for RGB; exact integer decoding accepts checked RCT inverses.
+  The exact decoder path preserves adjacent 31-bit values and image orientation
+  without a floating-point intermediate. Conversion to RGBA8 is explicitly
+  quantized; use the native frame for lossless processing.
+- VarDCT writes the global Modular header even when alpha is entirely tiled,
+  including odd dimensions and 256-pixel group boundaries. Invalid coefficient
+  shifts and unused LF block entries fail with typed errors.
+- Exact noncanonical color metadata is retained in `JxlColorEncoding::Enumerated`.
+  ICC conversion errors propagate rather than silently returning unconverted
+  pixels. `with_apply_icc(false)` preserves embedded ICC data for Modular images.
+- `VideoFrame` conversion uses the declared BT.709 or BT.2020 non-constant-luminance
+  matrix and full/limited range for planar YUV; chroma is nearest-neighbor sampled.
+  Packed RGB input is interpreted as full range. Encoding preserves supported
+  color primaries and transfer functions; unknown color metadata is rejected.
+  Decoding to `VideoFrame` yields full-range RGBA8, so use `JxlImage` for higher
+  sample precision or exact embedded color metadata.
+- Truncated animations, invalid container order, oversized metadata, entropy
+  cluster indices and malformed bit-width arithmetic produce errors. Limits
+  include 256 MiB of assembled container codestream, 16 MiB per retained metadata
+  payload, 256 Mi samples for grids and 512 MiB of retained animation pixels.
+
+The public API now retains image-level `extra_channel_info` and each frame's
+`extra_channels` in metadata order, including the first alpha plane. These planes
+contain full-resolution, oriented little-endian samples: nominal u32 for integer
+depths 17–31, normalized Float32 otherwise. They are not the original coded grids.
+`JxlFrame::timecode` preserves animation timecodes.
+Callers constructing these public structs directly must initialize the new fields;
+`JxlImage` implements `PartialEq` rather than `Eq` because spot-color metadata
+contains floating-point values. Full-resolution extra planes, associated alpha
+in Modular mode, and animation timecodes can be encoded and decoded. Inconsistent
+duplicate alpha planes and timecode presence are rejected. Finite binary32
+values, including signed zero, subnormals and extended-range samples, are supported.
+
+The beta candidate is not a claim of full ISO/IEC 18181 conformance. Remaining
+limits include nonconstant effective extra-channel upsampling factors above 8,
+encoding subsampled extra planes or rendered spot-color planes, VarDCT encoding
+of associated alpha, near-lossless encoding with explicit extra planes,
+nonfinite input samples, and unsupported extra-channel
+sample formats. Constant finite extra planes with cumulative factors 16, 32
+and 64 have internal regular-frame coverage but failed external oracle decoding;
+interoperability is not established. LF frames with cumulative factors above 8
+remain unsupported. Exact high-depth integer decoding is currently limited to
+full-canvas regular Modular replacement frames with no transform or checked RCT:
+mixed floating channels, first alpha deeper than the main image, crop/blend,
+Palette/Squeeze transforms, filters, subsampling, spot compositing, preview,
+XYB/YCbCr, applied ICC,
+patches, noise, splines and LF frames are rejected. High-depth lossy encoding is
+unsupported. RCT inverses cover all 42 types with widened intermediates and
+checked results; average variants (type modulo 7 equal to 4 or 5) reject sums
+outside signed i32 because the independent decoder disagrees and full H.2 text
+was not available. No silent integer wrap is accepted in this exact path.
+
+`brob` Exif/XML now uses a private independent bounded Brotli decoder implementing
+RFC 7932 sections 3–10. It accepts compressed and uncompressed meta-blocks,
+metadata skip blocks, canonical prefix codes, block switching, literal contexts,
+context maps, backward copies and static dictionary references (all 121
+transform IDs). The normative dictionary, word-size bits and transform data are
+isolated under BSD-3-Clause with checksums and provenance in `THIRD_PARTY.md`;
+the implementation remains independent. Compressed-only
+metadata errors propagate, ordinary Exif/XML takes precedence regardless of order,
+and unknown auxiliary boxes remain ignored. Bounds: 32 MiB compressed input,
+16 MiB decoded XML, 16 MiB + 4 bytes decoded Exif before offset removal,
+16,384 meta-blocks, 65,536 prefix trees and 65,536 zero-output dictionary
+commands. No external dependency is linked.
+Legacy JPEG reconstruction remains explicitly out of scope. Independent coverage
+of all ICC, orientation, blending, progressive and extra-channel combinations is
+incomplete.
+
 ## API
 
 ```rust
@@ -142,7 +218,7 @@ src/
     encoder.rs      clean-room JxlEncoder (v1 & v2 ModularLossless and VarDctLossy)
 ```
 
-## Verification
+## Verification (historical patch set 0001–0005)
 
 - `crates/rustmpeg-image/tests/jxl.rs` and module unit tests (26 JXL tests: 13
   integration + 13 unit; `cargo test -p rustmpeg-image` runs 52 tests total, including
@@ -208,3 +284,106 @@ existing `jxl_decode` / `jxl_encode` examples. No case was skipped.
 
 These are black-box comparisons of observable pixels, not a claim of full ISO/IEC
 18181 conformance; no new dependency, `unsafe`, or C build step was introduced.
+
+## Beta candidate verification (2026-11-29)
+
+Using the pinned nightly toolchain (Cargo and rustc resolved from `~/.cargo/bin`):
+
+| Command | Observed result |
+| :-- | :-- |
+| `cargo check --workspace` | Exit 0 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Exit 0; existing Cargo manifest warnings remain |
+| `cargo test --workspace` | Exit 0; 860 passed, 0 failed, 13 existing ignored AV2 tests |
+| JPEG XL scoped tests | Exit 0; 38 unit and 24 integration tests (62 total) |
+| `cargo fmt --all -- --check` | Exit 0 |
+| `python3 scripts/check-licenses.py` | Exit 0; 138 packages, 204 SPDX headers, three RFC 7932 data hashes checked |
+
+Independent black-box tests used installed `cjxl` and `djxl` v0.13.0
+(`5a7da834`) and the `jxl_decode`/`jxl_encode` examples. Synthetic data was
+generated locally; no external implementation source or test files were imported.
+
+- Lossless: 32/32 byte-exact cases across eight grayscale/RGB/RGBA, odd-sized,
+  palette, noise, gradient and 16-bit images with `cjxl -d 0 -e {1,3,7,9}`.
+- Lossy: 42/42 cases decoded with the same output length and maximum absolute
+  difference at most 1/255 against `djxl` PAM output. Seven 8-bit images (1x1,
+  1x259, 259x1, 35x49 RGBA, 71x53 palette, 95x73 noise, 301x273 smooth RGB)
+  were encoded using `cjxl -d {0.5,1,3} -e {3,7} --num_threads=1`.
+  The largest per-image mean absolute difference was 0.277992/255.
+- A separate 37x29 RGB and RGBA lossless comparison was byte-exact (3219 and
+  4292 bytes); RGBA lossy `-d 1 -e 3 --resampling=2 --ec_resampling=4` had
+  maximum difference 1/255 and mean 0.226235/255, including alpha.
+- Our own lossless 64x64 encoder output decoded by `djxl` to PPM matched all
+  12288 RGB bytes. Alpha is not represented by that comparison.
+
+Reproducible release gate: `python3 scripts/check-jxl-oracle.py` (requires the
+pinned Rust toolchain and `cjxl`/`djxl`; optional `brotli`; no Python dependencies). The script
+builds the examples, generates its own fixtures and fails on any mismatch.
+On v0.13.0 (`5a7da834`) it passed 147 comparisons with `brotli` 1.2.1 installed: 44 byte-exact integer lossless
+cases (including 16-bit RGB), six bit-exact binary32 lossless cases (including
+subnormals and extended-range HDR), 69 lossy cases with maximum difference 1/255
+(including progressive AC/DC, resampling 2/4, and 255/256/257 group boundaries),
+8 encoder-to-oracle cases for RGBA at 1x1, 257x3, 3x257 and 273x265,
+six nominal integer fixtures at depths 17/20/24/25/30/31 with exact internal
+u32 samples and exact normalized Float32 output from the external decoder,
+seven byte-exact `brob` cases (Exif/XML at qualities 0/1/3/5/9/11 and a
+dictionary-dependent XML fixture), and seven retained-vector frame comparisons.
+The latter compare the existing extended-size container (exact RGB), PQ
+gradient (exact u16), spline rendering (maximum difference 1/255), and four
+cropped/blended animation frames (exact RGBA). These are existing in-tree
+fixtures, not newly imported third-party data.
+The external PFM comparison cannot prove nominal integer adjacency above 24 bits;
+the internal tests cover all 17–31 depths, adjacent values and multigroup data.
+Encoder alpha was byte-exact in every case. The independently generated
+273x265 RGBA v1/v2 lossy and v2 lossless streams also passed the same comparison
+with `djxl` (maximum difference 1/255 for lossy color, zero for alpha and
+lossless samples).
+
+The generated extra-plane/associated-alpha/timecode animation fixture from
+`tests/jxl_extended.rs` was also decoded by `djxl --output_extra_channels
+--output_frames` to PFM: both frames, grayscale, depth, alpha and thermal
+planes matched the expected normalized samples. `jxlinfo -v` confirmed the
+channel names/types/depths, alpha association, timing and both timecodes.
+The same oracle rejected the generated constant cumulative-factor 16/32/64
+fixtures, including after wrapping with `jxll=10`; those cases have internal regression coverage only and are not
+independently verified as interoperable.
+
+Separate Brotli black-box validation using `brotli` 1.2.1 after dictionary
+integration passed the original 54 streams plus an Exif fixture (55/55 exact)
+and an expanded 253/253 valid streams spanning qualities 0/1/3/5/9/11,
+windows 10/16/24, and lengths up to 1048577 bytes. Among 430 mutated streams,
+200 were accepted by both decoders and byte-exact, 230 rejected by both; no
+discrepancies. The module tests exercised 3072 malformed inputs and 5082
+dictionary length/index-boundary/transform combinations. The extraction script
+`scripts/extract-brotli-rfc7932.py` regenerates the three normative data files
+from a local, hash-verified RFC text; the license audit checks all three hashes.
+
+Independent high-depth RCT checks used generated 513x257 RGB images at 17, 24
+and 31 bits (395523 samples each) with YCoCg. All 17/24-bit integers were
+recovered exactly from the oracle PFM; all 31-bit samples matched normalized
+Float32. Among 84 separate fixtures for 42 RCT types at depths 24 and 31, all
+42 recovered exact 24-bit integers and 30/42 matched normalized 31-bit Float32.
+The remaining 12 average-variant cases disagreed on overflowing intermediate
+sums and are explicitly rejected. Internal tests verify exact nominal integer
+reconstruction and checked overflow independently of Float32 export precision.
+
+The process-isolated mutation gate, `python3 scripts/check-jxl-robustness.py`,
+requires POSIX resource limits and generates eleven local seed streams when
+Brotli is installed, including 31-bit integer and compressed-metadata fixtures
+with and without dictionary references. It uses a 2048 MiB address-space limit
+and 5-second per-case timeout.
+The final implementation passed 16384 release mutations (seed 18187; 890
+decoded, 15494 typed errors) and 16384 debug mutations (seed 18188; 874
+decoded, 15510 typed errors).
+No panic, abort, unexpected exit or timeout occurred. This is deterministic
+mutation testing, not exhaustive coverage-guided or long-duration fuzzing.
+
+The observed comparisons cover the listed cases only. Full profile conformance,
+exhaustive independent coverage and long-duration fuzzing are not established.
+
+Provenance review note: during the decoder audit, a search for Annex F.2
+incidentally displayed a third-party implementation snippet. The agent reported
+that it did not open or use that source; no snippet was transcribed or imported.
+The change was derived from the format specification and independently tested.
+Subsequent searches for F.2/K.2 again surfaced implementation-documentation
+snippets; these were not opened or used to derive code. Reviewer assessment is
+required before any broader clean-room provenance claim.

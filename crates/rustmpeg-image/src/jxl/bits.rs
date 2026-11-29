@@ -290,6 +290,9 @@ impl<'a> BitReader<'a> {
     /// Returns [`JxlError::UnexpectedEof`] if fewer than `n` bits remain.
     #[inline]
     pub fn read_bits(&mut self, n: usize) -> Result<u32, JxlError> {
+        if n > 32 {
+            return Err(JxlError::InvalidBitstream("bit read width exceeds 32"));
+        }
         if n == 0 {
             return Ok(0);
         }
@@ -314,6 +317,9 @@ impl<'a> BitReader<'a> {
     ///
     /// Returns [`JxlError::UnexpectedEof`] if `n` exceeds the remaining bits.
     pub fn skip_bits(&mut self, mut n: usize) -> Result<(), JxlError> {
+        if n > self.remaining_bits() {
+            return Err(JxlError::UnexpectedEof);
+        }
         if let Some(rem) = self.remaining_buf_bits.checked_sub(n) {
             self.num_read_bits += n;
             self.remaining_buf_bits = rem;
@@ -324,9 +330,6 @@ impl<'a> BitReader<'a> {
         self.num_read_bits += self.remaining_buf_bits;
         self.buf = 0;
         self.remaining_buf_bits = 0;
-        if n > self.bytes.len().saturating_mul(8) {
-            return Err(JxlError::UnexpectedEof);
-        }
         let skip_bytes = n / 8;
         self.bytes = &self.bytes[skip_bytes..];
         self.num_read_bits += skip_bytes * 8;
@@ -377,7 +380,9 @@ impl<'a> BitReader<'a> {
             U32Specifier::Constant(c) => Ok(c),
             U32Specifier::Bits { offset, bits } => {
                 let extra = self.read_bits(bits as usize)?;
-                Ok(offset.wrapping_add(extra))
+                offset
+                    .checked_add(extra)
+                    .ok_or(JxlError::InvalidBitstream("U32 value overflow"))
             }
         }
     }
@@ -689,12 +694,68 @@ mod tests {
 
     #[test]
     fn signed_packing_round_trips() {
-        for v in [-100_000, -255, -2, -1, 0, 1, 2, 255, 100_000] {
+        for v in [
+            i32::MIN,
+            -100_000,
+            -255,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            255,
+            100_000,
+            i32::MAX,
+        ] {
             assert_eq!(unpack_signed(pack_signed(v)), v);
         }
-        for v in [-1_000_000_000i64, -1, 0, 1, 1_000_000_000i64] {
+        for v in [
+            i64::MIN,
+            -1_000_000_000i64,
+            -1,
+            0,
+            1,
+            1_000_000_000i64,
+            i64::MAX,
+        ] {
             assert_eq!(unpack_signed_u64(pack_signed_i64(v)), v);
         }
+    }
+
+    #[test]
+    fn failed_skip_preserves_reader_position_and_reservoir() {
+        let mut r = BitReader::new(&[0xd7, 0x23]);
+        assert_eq!(r.read_bits(3).unwrap(), 7);
+        assert!(matches!(r.skip_bits(14), Err(JxlError::UnexpectedEof)));
+        assert_eq!(r.num_read_bits(), 3);
+        assert_eq!(r.remaining_bits(), 13);
+        assert_eq!(r.read_bits(13).unwrap(), 0x47a);
+    }
+
+    #[test]
+    fn finite_binary16_values_roundtrip_exhaustively() {
+        for bits in 0..=u16::MAX {
+            if bits & 0x7c00 == 0x7c00 {
+                assert!(f16_bits_to_f32(bits).is_err());
+            } else {
+                let value = f16_bits_to_f32(bits).unwrap();
+                assert_eq!(f32_to_f16_bits(value).unwrap(), bits, "{bits:#06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_read_width_and_u32_overflow_are_rejected() {
+        let mut r = BitReader::new(&[0xff; 8]);
+        assert!(matches!(
+            r.read_bits(33),
+            Err(JxlError::InvalidBitstream(_))
+        ));
+        let overflow = U32Specifier::u(u32::MAX, 1);
+        assert!(matches!(
+            r.read_u32(overflow, overflow, overflow, overflow),
+            Err(JxlError::InvalidBitstream(_))
+        ));
     }
 
     #[test]

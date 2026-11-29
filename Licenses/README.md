@@ -26,6 +26,7 @@ the root [`LICENSE`](../LICENSE).
 | liblc3 | [`Apache-2.0.md`](Apache-2.0.md) | LC3 normative tables only (`crates/rustmpeg-audio/src/lc3/tables.rs`, `enc_tables.rs`). Copyright 2022 Google LLC; the Apache-2.0 text is the same license text. |
 | OpenAPV | [`BSD-3-Clause.md`](BSD-3-Clause.md) | The single APV conformance vector `crates/rustmpeg-video/tests/data/apv/qp_F.apv`. No OpenAPV source is copied, compiled, or linked. |
 | rusty-opus / RFC 6716 Appendix A | [`BSD-3-Clause.md`](BSD-3-Clause.md) | SILK constant tables only (`crates/rustmpeg-audio/src/opus/silk/`). Normative RFC 6716 data, cross-checked against `rusty-opus`. |
+| RFC 7932 Section 8 and Appendices A/B | [IETF Revised BSD notice](../crates/rustmpeg-image/src/jxl/brotli_data/LICENSE) | Normative static dictionary and transform data only; independently implemented Brotli metadata decoder. |
 
 The copyright holder for each entry is recorded in
 [`THIRD_PARTY.md`](../THIRD_PARTY.md) and [`NOTICE`](../NOTICE); the texts in this

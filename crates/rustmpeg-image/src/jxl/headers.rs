@@ -391,8 +391,11 @@ impl ExtraChannelInfo {
             U32Specifier::c(4),
             U32Specifier::u(1, 3),
         )?;
-        if dim_shift > 3 {
-            return Err(JxlError::InvalidBitstream("ExtraChannelInfo dim_shift > 3"));
+        // F.2 limits cumulative frame upsampling to 64, even if the raw factor is one.
+        if dim_shift > 6 {
+            return Err(JxlError::InvalidBitstream(
+                "ExtraChannelInfo dim_shift exceeds 6",
+            ));
         }
         let name = reader.read_name()?;
         let ty = match raw_ty {
@@ -2113,7 +2116,7 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
             1 => {
                 let num = usize::try_from(read_icc_varint(&mut commands_stream)?)
                     .map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
-                if num > data.len() {
+                if num > data.len() || num > output_size_usize - out.len() {
                     return Err(JxlError::InvalidBitstream("ICC literal run out of bounds"));
                 }
                 let (bytes, rest) = data.split_at(num);
@@ -2123,7 +2126,7 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
             2 | 3 => {
                 let num = usize::try_from(read_icc_varint(&mut commands_stream)?)
                     .map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
-                if num > data.len() {
+                if num > data.len() || num > output_size_usize - out.len() {
                     return Err(JxlError::InvalidBitstream("ICC shuffle run out of bounds"));
                 }
                 let (bytes, rest) = data.split_at(num);
@@ -2159,7 +2162,7 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
                 }
                 let num = usize::try_from(read_icc_varint(&mut commands_stream)?)
                     .map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
-                if data.len() < num {
+                if data.len() < num || num > output_size_usize - out.len() {
                     return Err(JxlError::InvalidBitstream("ICC command 4 data truncated"));
                 }
                 let (bytes, rest) = data.split_at(num);
@@ -2760,7 +2763,7 @@ pub struct FrameHeader {
     pub jpeg_upsampling: [u32; 3],
     /// Colour upsampling factor (`1`, `2`, `4`, or `8`).
     pub upsampling: u32,
-    /// Per-extra-channel upsampling factor (`1`, `2`, `4`, or `8`).
+    /// Effective extra-channel upsampling factor, including `dim_shift` (`1..=64`, powers of two).
     pub ec_upsampling: Vec<u32>,
     /// Group dimension shift (`group_dim = 128 << group_size_shift`; default `1` -> `256`).
     pub group_size_shift: u32,
@@ -2888,13 +2891,22 @@ impl FrameHeader {
                 )?;
                 let dim_shift = meta.ec_info[i].dim_shift;
                 let ec_u = raw_u << dim_shift;
-                if ec_u < upsampling || ec_u > 8 {
+                if ec_u < upsampling {
                     return Err(JxlError::InvalidBitstream(
                         "invalid extra channel upsampling factor",
                     ));
                 }
                 *slot = ec_u;
             }
+        }
+
+        if ec_upsampling
+            .iter()
+            .any(|&factor| factor > 64 || factor < upsampling)
+        {
+            return Err(JxlError::InvalidBitstream(
+                "effective extra-channel upsampling outside F.2 bounds",
+            ));
         }
 
         let group_size_shift = if encoding == FrameEncoding::Modular {
@@ -3112,8 +3124,23 @@ impl FrameHeader {
                 U32Specifier::c(4),
                 U32Specifier::c(8),
             )?;
-            for (i, &ecu) in self.ec_upsampling.iter().enumerate() {
-                let dim_shift = meta.ec_info.get(i).map_or(0, |ec| ec.dim_shift);
+            if self.ec_upsampling.len() != meta.ec_info.len() {
+                return Err(JxlError::InvalidConfig(
+                    "extra-channel upsampling count mismatch",
+                ));
+            }
+            for (ecu, ec) in self.ec_upsampling.iter().copied().zip(&meta.ec_info) {
+                let dim_shift = ec.dim_shift;
+                if dim_shift > 6
+                    || ecu > 64
+                    || ecu < self.upsampling
+                    || !ecu.is_power_of_two()
+                    || ecu < (1 << dim_shift)
+                {
+                    return Err(JxlError::InvalidConfig(
+                        "invalid effective extra-channel upsampling",
+                    ));
+                }
                 let raw_u = ecu >> dim_shift;
                 writer.write_u32(
                     raw_u,

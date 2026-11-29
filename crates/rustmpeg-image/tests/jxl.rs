@@ -3,11 +3,13 @@
 //! Integration tests for the `rustmpeg-image` JPEG XL (ISO/IEC 18181-1 & 18181-2)
 //! decoder and clean-room encoder (v1 and v2 pipelines).
 
-use rustmpeg_core::{ColorDescription, PixelFormat, VideoFrame};
+use rustmpeg_core::{
+    Buffer, ColorDescription, ColorPrimaries, ColorRange, PixelFormat, TransferFunction, VideoFrame,
+};
 use rustmpeg_image::jxl::{
-    AnimationHeader, JxlBitDepth, JxlColorEncoding, JxlConfig, JxlContainerKind, JxlDecoder,
-    JxlEncoder, JxlEncodingMode, JxlEntropyMode, JxlError, JxlFrame, JxlImage, JxlPixelLayout,
-    Predictor,
+    AnimationHeader, EnumColourEncoding, JxlBitDepth, JxlColorEncoding, JxlConfig,
+    JxlContainerKind, JxlDecoder, JxlEncoder, JxlEncodingMode, JxlEntropyMode, JxlError, JxlFrame,
+    JxlImage, JxlPixelLayout, Predictor, TransferFunctionHeader, WhitePoint,
 };
 
 fn make_rgb_pattern(width: u32, height: u32) -> Vec<u8> {
@@ -223,6 +225,8 @@ fn modular_lossless_16bit_and_float32_roundtrip() {
         layout: JxlPixelLayout::Rgb,
         bit_depth: JxlBitDepth::Float32,
         duration_ticks: 0,
+        timecode: None,
+        extra_channels: Vec::new(),
         name: String::new(),
         data: f32_bytes.clone(),
     };
@@ -381,12 +385,30 @@ fn wide_gamut_hdr_and_embedded_icc_profile_roundtrip() {
     let icc_encoded = JxlEncoder::new(icc_cfg)
         .encode(&icc_img)
         .expect("encode embedded ICC");
-    let icc_decoded = decoder.decode(&icc_encoded).expect("decode embedded ICC");
+    // This is a synthetic payload for Annex E transport, not a usable ICC profile.
+    let icc_decoded = JxlDecoder::new()
+        .with_apply_icc(false)
+        .decode(&icc_encoded)
+        .expect("decode embedded ICC without color conversion");
     assert_eq!(
         icc_decoded.color_encoding,
         JxlColorEncoding::Icc(synthetic_icc)
     );
     assert_eq!(icc_decoded.frames[0].data, rgb);
+    assert!(decoder.decode(&icc_encoded).is_err());
+
+    let valid_icc = moxcms::ColorProfile::new_srgb().encode().unwrap();
+    icc_img.color_encoding = JxlColorEncoding::Icc(valid_icc.clone());
+    let encoded = JxlEncoder::new(JxlConfig::lossy_v2(90.0))
+        .encode(&icc_img)
+        .unwrap();
+    let decoded = JxlDecoder::new()
+        .with_apply_icc(false)
+        .decode(&encoded)
+        .unwrap();
+    assert_eq!(decoded.color_encoding, JxlColorEncoding::Icc(valid_icc));
+    let converted = decoder.decode(&encoded).unwrap();
+    assert_eq!(converted.color_encoding, JxlColorEncoding::Srgb);
 }
 
 #[test]
@@ -420,6 +442,7 @@ fn container_exif_xmp_animation_and_video_frame_roundtrip() {
             num_loops: 0,
             have_timecodes: false,
         }),
+        extra_channel_info: Vec::new(),
         frames: vec![f0, f1],
     };
 
@@ -814,4 +837,156 @@ fn adversarial_malformed_bitstreams_never_panic() {
             .encode(&bad_img)
             .is_err()
     );
+}
+
+#[test]
+fn encoder_rejects_inconsistent_public_inputs() {
+    let base = JxlImage::from_single_frame(
+        JxlFrame::new_u8(2, 2, JxlPixelLayout::Rgb, vec![128; 12]).unwrap(),
+    );
+    let encoder = JxlEncoder::new(JxlConfig::lossless());
+    let mut image = base.clone();
+    image.frames[0].data.push(0);
+    assert!(encoder.encode(&image).is_err());
+    image = base.clone();
+    image.color_encoding = JxlColorEncoding::GraySrgb;
+    assert!(encoder.encode(&image).is_err());
+    image.color_encoding = JxlColorEncoding::Icc(Vec::new());
+    assert!(encoder.encode(&image).is_err());
+    image = base.clone();
+    image.bit_depth = JxlBitDepth::Uint16(8);
+    image.frames[0].bit_depth = image.bit_depth;
+    image.frames[0].data.resize(24, 0);
+    assert!(encoder.encode(&image).is_err());
+    for quality in [f32::NAN, f32::INFINITY, 0.0, 101.0] {
+        assert!(
+            JxlEncoder::new(JxlConfig::lossy(quality))
+                .encode(&base)
+                .is_err()
+        );
+    }
+    let mut cfg = JxlConfig::lossy_v2(90.0);
+    cfg.epf_iters = 4;
+    assert!(JxlEncoder::new(cfg).encode(&base).is_err());
+    let mut bad_icc = base.clone();
+    bad_icc.color_encoding = JxlColorEncoding::Icc(vec![0; 128]);
+    assert!(
+        JxlEncoder::new(JxlConfig::lossy(90.0))
+            .encode(&bad_icc)
+            .is_err()
+    );
+}
+
+#[test]
+fn modular_nominal_depths_use_full_storage_range() {
+    for bits in 1..=16u8 {
+        let max = (1u32 << bits) - 1;
+        let values = [0, max / 4, max / 2, max - 1, max];
+        let (bit_depth, data) = if bits <= 8 {
+            (
+                JxlBitDepth::Uint8(bits),
+                values
+                    .iter()
+                    .map(|&v| ((v * 255 + max / 2) / max) as u8)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (
+                JxlBitDepth::Uint16(bits),
+                values
+                    .iter()
+                    .flat_map(|&v| (((v * 65535 + max / 2) / max) as u16).to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let frame = JxlFrame {
+            width: 5,
+            height: 1,
+            layout: JxlPixelLayout::Gray,
+            bit_depth,
+            duration_ticks: 0,
+            timecode: None,
+            extra_channels: Vec::new(),
+            name: String::new(),
+            data: data.clone(),
+        };
+        let image = JxlImage::from_single_frame(frame);
+        for config in [JxlConfig::lossless(), JxlConfig::lossless_v2()] {
+            let bytes = JxlEncoder::new(config).encode(&image).unwrap();
+            let decoded = JxlDecoder::new().decode(&bytes).unwrap();
+            assert_eq!(decoded.bit_depth, bit_depth);
+            assert_eq!(decoded.frames[0].data, data, "depth {bits}");
+        }
+    }
+}
+
+#[test]
+fn video_frame_color_range_and_metadata() {
+    let mut vf =
+        VideoFrame::new(PixelFormat::I444, 8, 3, 1, ColorDescription::BT709_LIMITED).unwrap();
+    vf.planes[0].data = Buffer::from_vec(vec![16, 235, 63]);
+    vf.planes[1].data = Buffer::from_vec(vec![128, 128, 102]);
+    vf.planes[2].data = Buffer::from_vec(vec![128, 128, 240]);
+    let encoder = JxlEncoder::new(JxlConfig::lossless_v2());
+    let bytes = encoder.encode_video_frame(&vf).unwrap();
+    let decoded = JxlDecoder::new().decode(&bytes).unwrap();
+    assert_eq!(decoded.frames[0].data, [0, 0, 0, 255, 255, 255, 255, 1, 0]);
+    let output = JxlDecoder::new().decode_video_frame(&bytes).unwrap();
+    assert_eq!(output.color.range, ColorRange::Full);
+    assert_eq!(output.color.transfer, TransferFunction::Sdr);
+    assert_eq!(output.color.primaries, ColorPrimaries::Bt709);
+
+    let mut img = JxlImage::from_single_frame(
+        JxlFrame::new_u8(1, 1, JxlPixelLayout::Rgb, vec![10, 20, 30]).unwrap(),
+    );
+    img.color_encoding = JxlColorEncoding::Enumerated(EnumColourEncoding {
+        tf: TransferFunctionHeader::Gamma(4_000_000),
+        white_point: WhitePoint::E,
+        ..EnumColourEncoding::srgb()
+    });
+    let bytes = encoder.encode(&img).unwrap();
+    let decoded = JxlDecoder::new().decode(&bytes).unwrap();
+    assert_eq!(decoded.color_encoding, img.color_encoding);
+    assert_eq!(decoded.frames[0].data, img.frames[0].data);
+}
+
+#[test]
+fn vardct_tiny_and_group_boundary_images() {
+    for (w, h) in [
+        (1, 1),
+        (1, 17),
+        (17, 1),
+        (7, 9),
+        (15, 17),
+        (255, 3),
+        (257, 3),
+        (3, 257),
+    ] {
+        let data = make_rgba_pattern(w, h);
+        let image = JxlImage::from_single_frame(
+            JxlFrame::new_u8(w, h, JxlPixelLayout::Rgba, data.clone()).unwrap(),
+        );
+        for config in [JxlConfig::lossy(90.0), JxlConfig::lossy_v2(90.0)] {
+            let label = format!("{w}x{h}, {config:?}");
+            let bytes = JxlEncoder::new(config)
+                .encode(&image)
+                .unwrap_or_else(|err| panic!("encode {label}: {err}"));
+            let decoded = JxlDecoder::new()
+                .decode(&bytes)
+                .unwrap_or_else(|err| panic!("decode {label}: {err}"));
+            assert_eq!(
+                (decoded.width, decoded.height, decoded.layout),
+                (w, h, JxlPixelLayout::Rgba)
+            );
+            assert_eq!(decoded.frames[0].data.len(), data.len());
+            assert!(
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(decoded.frames[0].data.as_chunks::<4>().0)
+                    .all(|(a, b)| a[3] == b[3]),
+                "alpha {w}x{h}"
+            );
+        }
+    }
 }

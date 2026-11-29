@@ -484,11 +484,12 @@ impl ModularGrid {
 
     /// Copies a sub-rectangle from `src` into `self` at `(dst_x, dst_y)`.
     pub fn copy_from_rect(&mut self, dst_x: usize, dst_y: usize, src: &ModularGrid) {
-        for y in 0..src.height {
-            if dst_y + y >= self.height {
-                break;
-            }
-            let copy_w = src.width.min(self.width.saturating_sub(dst_x));
+        let copy_w = src.width.min(self.width.saturating_sub(dst_x));
+        let copy_h = src.height.min(self.height.saturating_sub(dst_y));
+        if copy_w == 0 || copy_h == 0 {
+            return;
+        }
+        for y in 0..copy_h {
             let dst_row = &mut self.row_mut(dst_y + y)[dst_x..dst_x + copy_w];
             let src_row = &src.row(y)[..copy_w];
             dst_row.copy_from_slice(src_row);
@@ -501,6 +502,9 @@ impl ModularGrid {
         let w = rect_w.min(self.width.saturating_sub(src_x));
         let h = rect_h.min(self.height.saturating_sub(src_y));
         let mut out = Self::new(w, h);
+        if w == 0 || h == 0 {
+            return out;
+        }
         for y in 0..h {
             out.row_mut(y)
                 .copy_from_slice(&self.row(src_y + y)[src_x..src_x + w]);
@@ -1353,6 +1357,24 @@ impl ModularChannels {
             nb_meta_channels: 0,
         }
     }
+
+    fn validate_sample_budget(&self) -> Result<(), JxlError> {
+        validate_channel_sample_budget(&self.info)
+    }
+}
+
+// Bound the combined allocation, including intermediate transform channels.
+fn validate_channel_sample_budget(info: &[ModularChannelInfo]) -> Result<(), JxlError> {
+    let mut remaining = MAX_MODULAR_GRID_PIXELS as u64;
+    for ch in info {
+        let samples = u64::from(ch.width) * u64::from(ch.height);
+        remaining = remaining
+            .checked_sub(samples)
+            .ok_or(JxlError::LimitExceeded(
+                "Modular channel sample count exceeds allocation budget",
+            ))?;
+    }
+    Ok(())
 }
 
 /// Reversible Colour Transform (RCT) parameters (ISO/IEC 18181-1 Annex H.2).
@@ -1543,6 +1565,86 @@ impl Rct {
             b_slice[i] = e;
             c_slice[i] = f;
         }
+    }
+
+    /// Inverts RCT with widened intermediates and checked i32 outputs.
+    /// Rejects ambiguous overflowing averages in types 4 and 5.
+    pub(crate) fn inverse_exact(&self, grids: &mut [ModularGrid]) -> Result<(), JxlError> {
+        if self.rct_type >= 42 {
+            return Err(JxlError::InvalidBitstream("rct_type >= 42"));
+        }
+        let ty = self.rct_type % 7;
+        let permutation = self.rct_type / 7;
+        let begin = self.begin_c as usize;
+        let triplet = grids
+            .get_mut(
+                begin
+                    ..begin
+                        .checked_add(3)
+                        .ok_or(JxlError::InvalidBitstream("RCT channel index overflow"))?,
+            )
+            .ok_or(JxlError::InvalidBitstream("RCT channel index out of range"))?;
+        let [a, b, c] = triplet else {
+            return Err(JxlError::InvalidBitstream("RCT channel count mismatch"));
+        };
+        if a.width != b.width
+            || a.width != c.width
+            || a.height != b.height
+            || a.height != c.height
+            || a.data.len() != b.data.len()
+            || a.data.len() != c.data.len()
+        {
+            return Err(JxlError::InvalidBitstream("RCT channel geometry mismatch"));
+        }
+        // ISO/IEC 18181-1:2024 D.3: reconstructed samples fit i32; intermediate
+        // arithmetic may require i64. Do not silently wrap reconstructed values.
+        for ((a, b), c) in a.data.iter_mut().zip(&mut b.data).zip(&mut c.data) {
+            let (a64, b64, c64) = (i64::from(*a), i64::from(*b), i64::from(*c));
+            let (d, e, f) = if ty == 6 {
+                let t = a64 - (c64 >> 1);
+                let green = c64 + t;
+                let blue = t - (b64 >> 1);
+                (blue + b64, green, blue)
+            } else {
+                let d = a64;
+                let f = if ty & 1 != 0 { c64 + a64 } else { c64 };
+                let e = match ty >> 1 {
+                    1 => b64 + a64,
+                    2 => {
+                        let sum = a64 + f;
+                        // The independent decoder disagrees with widened averages outside
+                        // i32. Without the complete H.2 text, fail closed on this case.
+                        if i32::try_from(sum).is_err() {
+                            return Err(JxlError::Unsupported(
+                                "high-depth RCT average exceeds signed 32-bit range",
+                            ));
+                        }
+                        b64 + (sum >> 1)
+                    }
+                    _ => b64,
+                };
+                (d, e, f)
+            };
+            let [d, e, f] = [d, e, f].map(i32::try_from);
+            let (Ok(d), Ok(e), Ok(f)) = (d, e, f) else {
+                return Err(JxlError::InvalidBitstream(
+                    "RCT inverse sample exceeds signed 32-bit range",
+                ));
+            };
+            let [r, g, b_out] = match permutation {
+                0 => [d, e, f],
+                1 => [f, d, e],
+                2 => [e, f, d],
+                3 => [d, f, e],
+                4 => [e, d, f],
+                5 => [f, e, d],
+                _ => return Err(JxlError::InvalidBitstream("invalid RCT permutation")),
+            };
+            *a = r;
+            *b = g;
+            *c = b_out;
+        }
+        Ok(())
     }
 }
 
@@ -1776,13 +1878,13 @@ impl Palette {
         let bd = bit_depth.min(24);
 
         let mut targets = vec![ModularGrid::new(width, height); num_c];
-        let mut need_delta = Vec::new();
+        let mut need_delta = false;
 
         for y in 0..height {
             for x in 0..width {
                 let index = index_grid.get(x, y);
                 if index < nb_deltas {
-                    need_delta.push((x, y));
+                    need_delta = true;
                 }
                 if (0..palette_size).contains(&index) {
                     for (c, target) in targets.iter_mut().enumerate() {
@@ -1832,7 +1934,7 @@ impl Palette {
             }
         }
 
-        if !need_delta.is_empty() {
+        if need_delta {
             let wp = if self.d_pred == Predictor::SelfCorrecting {
                 self.wp_header.as_ref()
             } else {
@@ -1840,19 +1942,14 @@ impl Palette {
             };
             for target in &mut targets {
                 let mut pred_state = PredictorState::new(width as u32, Vec::new(), wp);
-                let mut delta_idx = 0usize;
-                'row_loop: for y in 0..height {
+                for y in 0..height {
                     for x in 0..width {
                         let sc = pred_state.step_sc();
                         let mut val = target.get(x, y);
-                        if delta_idx < need_delta.len() && need_delta[delta_idx] == (x, y) {
+                        if index_grid.get(x, y) < nb_deltas {
                             let diff = self.d_pred.predict(&pred_state, sc.as_ref());
                             val = val.wrapping_add(diff);
                             target.set(x, y, val);
-                            delta_idx += 1;
-                            if delta_idx >= need_delta.len() {
-                                break 'row_loop;
-                            }
                         }
                         pred_state.record(val, sc.as_ref());
                     }
@@ -2351,7 +2448,8 @@ impl TransformInfo {
             Self::Rct(rct) => rct.prepare_channels(channels),
             Self::Palette(pal) => pal.prepare_channels(channels),
             Self::Squeeze(sq) => sq.prepare_channels(channels),
-        }
+        }?;
+        channels.validate_sample_budget()
     }
 
     /// Applies the inverse transform to `grids`.
@@ -2360,6 +2458,26 @@ impl TransformInfo {
             Self::Rct(rct) => rct.inverse(grids),
             Self::Palette(pal) => pal.inverse(grids, bit_depth),
             Self::Squeeze(sq) => sq.inverse(grids),
+        }
+    }
+
+    /// Rejects transforms not yet verified for high-depth integer reconstruction.
+    pub(crate) fn validate_exact(&self) -> Result<(), JxlError> {
+        match self {
+            Self::Rct(rct) if rct.rct_type < 42 => Ok(()),
+            _ => Err(JxlError::Unsupported(
+                "unverified high-depth integer Modular transform",
+            )),
+        }
+    }
+
+    fn inverse_exact(&self, grids: &mut [ModularGrid]) -> Result<(), JxlError> {
+        self.validate_exact()?;
+        match self {
+            Self::Rct(rct) => rct.inverse_exact(grids),
+            _ => Err(JxlError::Unsupported(
+                "unverified high-depth integer Modular transform",
+            )),
         }
     }
 }
@@ -2441,6 +2559,7 @@ pub fn decode_modular_channels(
     wp_header: &WpHeader,
     stream_index: u32,
 ) -> Result<Vec<ModularGrid>, JxlError> {
+    validate_channel_sample_budget(channel_info)?;
     let dist_multiplier = channel_info
         .iter()
         .map(|info| info.width)
@@ -2607,6 +2726,24 @@ pub fn decode_modular_subimage(
     global_ma_config: Option<&MaConfig>,
     stream_index: u32,
 ) -> Result<Vec<ModularGrid>, JxlError> {
+    decode_modular_subimage_with_policy(
+        br,
+        initial_channels,
+        bit_depth,
+        global_ma_config,
+        stream_index,
+        false,
+    )
+}
+
+fn decode_modular_subimage_with_policy(
+    br: &mut BitReader<'_>,
+    initial_channels: Vec<ModularChannelInfo>,
+    bit_depth: u32,
+    global_ma_config: Option<&MaConfig>,
+    stream_index: u32,
+    exact_integer: bool,
+) -> Result<Vec<ModularGrid>, JxlError> {
     if bit_depth == 0 || bit_depth > 32 {
         return Err(JxlError::InvalidBitstream("invalid Modular bit_depth"));
     }
@@ -2615,7 +2752,11 @@ pub fn decode_modular_subimage(
     }
     let mut header = ModularHeader::parse(br)?;
     let mut tr_channels = ModularChannels::new(initial_channels);
+    tr_channels.validate_sample_budget()?;
     for tr in &mut header.transform {
+        if exact_integer {
+            tr.validate_exact()?;
+        }
         tr.prepare_channels(&mut tr_channels)?;
     }
     if tr_channels.info.len() > (1 << 16) {
@@ -2661,7 +2802,11 @@ pub fn decode_modular_subimage(
     };
 
     for tr in header.transform.iter().rev() {
-        tr.inverse(&mut grids, bit_depth);
+        if exact_integer {
+            tr.inverse_exact(&mut grids)?;
+        } else {
+            tr.inverse(&mut grids, bit_depth);
+        }
     }
 
     Ok(grids)
@@ -2831,7 +2976,10 @@ pub fn encode_modular_subimage_v2(
         has_palette_lead = true;
     }
 
-    if !has_palette_lead
+    // Quantize in the original sample domain: inverse RCT and Squeeze can
+    // amplify independently bounded residual errors.
+    if mul == 1
+        && !has_palette_lead
         && opts.use_rct_ycocg
         && work_grids.len() >= 3
         && work_grids[0].width == work_grids[1].width
@@ -2847,7 +2995,8 @@ pub fn encode_modular_subimage_v2(
         transform.push(TransformInfo::Rct(rct));
     }
 
-    if !has_palette_lead
+    if mul == 1
+        && !has_palette_lead
         && opts.enable_squeeze
         && work_grids.iter().all(|g| g.width >= 16 && g.height >= 16)
     {
@@ -3022,11 +3171,57 @@ impl GlobalModularState {
         frame_height: u32,
         pass_shifts: &BTreeMap<u32, (i32, i32)>,
     ) -> Result<Self, JxlError> {
+        Self::parse_with_policy(
+            br,
+            initial_channels,
+            extra_channel_from,
+            group_dim,
+            bit_depth,
+            frame_width,
+            frame_height,
+            pass_shifts,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn parse_with_policy(
+        br: &mut BitReader<'_>,
+        initial_channels: Vec<ModularChannelInfo>,
+        extra_channel_from: usize,
+        group_dim: u32,
+        bit_depth: u32,
+        frame_width: u32,
+        frame_height: u32,
+        pass_shifts: &BTreeMap<u32, (i32, i32)>,
+        exact_integer: bool,
+    ) -> Result<Self, JxlError> {
         if bit_depth == 0 || bit_depth > 32 {
             return Err(JxlError::InvalidBitstream("invalid Modular bit_depth"));
         }
-        if group_dim == 0 {
-            return Err(JxlError::InvalidBitstream("group_dim cannot be 0"));
+        let lf_dim =
+            group_dim
+                .checked_mul(8)
+                .filter(|&d| d != 0)
+                .ok_or(JxlError::InvalidBitstream(
+                    "invalid Modular group dimension",
+                ))?;
+        let num_passes = pass_shifts
+            .last_key_value()
+            .map_or(1u64, |(&k, _)| u64::from(k) + 1);
+        let num_groups = u64::from(frame_width.div_ceil(group_dim))
+            * u64::from(frame_height.div_ceil(group_dim));
+        let num_lf_groups =
+            u64::from(frame_width.div_ceil(lf_dim)) * u64::from(frame_height.div_ceil(lf_dim));
+        if num_passes > 65536
+            || num_groups
+                .checked_mul(num_passes)
+                .and_then(|n| n.checked_add(num_lf_groups))
+                .is_none_or(|n| n > 65536)
+        {
+            return Err(JxlError::LimitExceeded(
+                "Modular group map exceeds TOC entry limit",
+            ));
         }
         let num_channels = initial_channels.len() as u64;
         let max_global_nodes = 1024u64
@@ -3060,7 +3255,11 @@ impl GlobalModularState {
 
         let mut header = ModularHeader::parse(br)?;
         let mut tr_channels = ModularChannels::new(initial_channels);
+        tr_channels.validate_sample_budget()?;
         for tr in &mut header.transform {
+            if exact_integer {
+                tr.validate_exact()?;
+            }
             tr.prepare_channels(&mut tr_channels)?;
         }
         if tr_channels.info.len() > (1 << 16) {
@@ -3128,13 +3327,7 @@ impl GlobalModularState {
             )?);
         }
 
-        let num_passes = pass_shifts
-            .last_key_value()
-            .map(|(&k, _)| k as usize + 1)
-            .unwrap_or(1);
-        let lf_dim = group_dim
-            .checked_shl(3)
-            .ok_or(JxlError::InvalidBitstream("lf_dim overflow"))?;
+        let num_passes = num_passes as usize;
         let num_lf_cols = frame_width.div_ceil(lf_dim) as usize;
         let num_lf_rows = frame_height.div_ceil(lf_dim) as usize;
         let num_lf_groups = num_lf_cols
@@ -3268,6 +3461,16 @@ impl GlobalModularState {
         lf_group_idx: u32,
         num_lf_groups: u32,
     ) -> Result<(), JxlError> {
+        self.decode_lf_group_with_policy(br, lf_group_idx, num_lf_groups, false)
+    }
+
+    pub(crate) fn decode_lf_group_with_policy(
+        &mut self,
+        br: &mut BitReader<'_>,
+        lf_group_idx: u32,
+        num_lf_groups: u32,
+        exact_integer: bool,
+    ) -> Result<(), JxlError> {
         let Some(tiles) = self.lf_group_tiles.get(lf_group_idx as usize).cloned() else {
             return Ok(());
         };
@@ -3276,12 +3479,13 @@ impl GlobalModularState {
         }
         let channels: Vec<ModularChannelInfo> = tiles.iter().map(|t| t.tile_info.clone()).collect();
         let stream_index = 1 + num_lf_groups + lf_group_idx;
-        let decoded = decode_modular_subimage(
+        let decoded = decode_modular_subimage_with_policy(
             br,
             channels,
             self.bit_depth,
             self.global_ma_config.as_ref(),
             stream_index,
+            exact_integer,
         )?;
         for (tile, src_grid) in tiles.iter().zip(decoded) {
             self.tr_grids[tile.tr_channel_idx].copy_from_rect(tile.dst_x, tile.dst_y, &src_grid);
@@ -3298,6 +3502,25 @@ impl GlobalModularState {
         num_lf_groups: u32,
         num_groups: u32,
     ) -> Result<(), JxlError> {
+        self.decode_pass_group_with_policy(
+            br,
+            pass_idx,
+            group_idx,
+            num_lf_groups,
+            num_groups,
+            false,
+        )
+    }
+
+    pub(crate) fn decode_pass_group_with_policy(
+        &mut self,
+        br: &mut BitReader<'_>,
+        pass_idx: u32,
+        group_idx: u32,
+        num_lf_groups: u32,
+        num_groups: u32,
+        exact_integer: bool,
+    ) -> Result<(), JxlError> {
         let Some(tiles) = self
             .pass_group_tiles
             .get(pass_idx as usize)
@@ -3311,12 +3534,13 @@ impl GlobalModularState {
         }
         let channels: Vec<ModularChannelInfo> = tiles.iter().map(|t| t.tile_info.clone()).collect();
         let stream_index = 1 + 3 * num_lf_groups + 17 + pass_idx * num_groups + group_idx;
-        let decoded = decode_modular_subimage(
+        let decoded = decode_modular_subimage_with_policy(
             br,
             channels,
             self.bit_depth,
             self.global_ma_config.as_ref(),
             stream_index,
+            exact_integer,
         )?;
         for (tile, src_grid) in tiles.iter().zip(decoded) {
             self.tr_grids[tile.tr_channel_idx].copy_from_rect(tile.dst_x, tile.dst_y, &src_grid);
@@ -3334,11 +3558,189 @@ impl GlobalModularState {
         }
         grids
     }
+
+    pub(crate) fn finish_exact(&mut self) -> Result<Vec<ModularGrid>, JxlError> {
+        let mut grids = std::mem::take(&mut self.tr_grids);
+        if let Some(header) = &self.header {
+            for tr in header.transform.iter().rev() {
+                tr.inverse_exact(&mut grids)?;
+            }
+        }
+        Ok(grids)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_modular_rejects_invalid_group_geometry_before_parsing() {
+        let mut br = BitReader::new(&[]);
+        let shifts = BTreeMap::new();
+        for dim in [0, 1 << 29, u32::MAX] {
+            assert!(matches!(
+                GlobalModularState::parse(&mut br, Vec::new(), 0, dim, 8, 1, 1, &shifts),
+                Err(JxlError::InvalidBitstream(_))
+            ));
+        }
+        assert!(matches!(
+            GlobalModularState::parse(&mut br, Vec::new(), 0, 1, 8, u32::MAX, u32::MAX, &shifts),
+            Err(JxlError::LimitExceeded(_))
+        ));
+        let shifts = BTreeMap::from([(u32::MAX, (0, 1))]);
+        assert!(matches!(
+            GlobalModularState::parse(&mut br, Vec::new(), 0, 256, 8, 256, 256, &shifts),
+            Err(JxlError::LimitExceeded(_))
+        ));
+        assert_eq!(br.num_read_bits(), 0);
+    }
+
+    #[test]
+    fn rectangles_outside_grid_are_empty() {
+        let mut grid = ModularGrid::new(3, 2);
+        let mut source = ModularGrid::new(2, 2);
+        source.data.fill(7);
+        grid.copy_from_rect(usize::MAX, 0, &source);
+        grid.copy_from_rect(0, usize::MAX, &source);
+        assert_eq!(grid.data, vec![0; 6]);
+        grid.copy_from_rect(2, 1, &source);
+        assert_eq!(grid.data, vec![0, 0, 0, 0, 0, 7]);
+        assert!(grid.extract_rect(usize::MAX, 0, 2, 2).data.is_empty());
+        assert!(grid.extract_rect(0, usize::MAX, 2, 2).data.is_empty());
+    }
+
+    #[test]
+    fn combined_channel_budget_rejects_individually_valid_grids() {
+        let info = ModularChannelInfo::new(16384, 16384, ChannelShift::from_shift(0));
+        assert!(validate_channel_sample_budget(std::slice::from_ref(&info)).is_ok());
+        assert!(matches!(
+            validate_channel_sample_budget(&[info.clone(), info]),
+            Err(JxlError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn near_lossless_error_is_bounded_in_original_channels() {
+        let (w, h) = (33, 19);
+        let original: Vec<_> = (0..4)
+            .map(|c| {
+                let mut g = ModularGrid::new(w, h);
+                for (i, v) in g.data.iter_mut().enumerate() {
+                    *v = ((i * 137 + (i / w) * 61 + c * 101) & 0xffff) as i32;
+                }
+                g
+            })
+            .collect();
+        let channels =
+            vec![ModularChannelInfo::new(w as u32, h as u32, ChannelShift::from_shift(0)); 4];
+        for predictor in [Predictor::Gradient, Predictor::SelfCorrecting] {
+            for multiplier in [2, 3, 8, 256] {
+                let opts = ModularEncodeOptions {
+                    predictor,
+                    residual_multiplier: multiplier,
+                    use_rct_ycocg: true,
+                    enable_palette: true,
+                    enable_squeeze: true,
+                    adaptive_tree: true,
+                    entropy_mode: JxlEntropyMode::Ans,
+                    lz77: true,
+                };
+                let mut bw = BitWriter::new();
+                encode_modular_subimage_v2(&mut bw, &original, &opts).unwrap();
+                let bytes = bw.into_bytes();
+                let mut br = BitReader::new(&bytes);
+                let decoded =
+                    decode_modular_subimage(&mut br, channels.clone(), 16, None, 0).unwrap();
+                for (expected, actual) in original.iter().zip(decoded) {
+                    assert!(
+                        expected
+                            .data
+                            .iter()
+                            .zip(actual.data)
+                            .all(|(a, b)| { a.abs_diff(b) <= multiplier / 2 }),
+                        "predictor={predictor:?}, multiplier={multiplier}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_rct_checked_intermediates_and_permutations() {
+        for bits in [17, 24, 30, 31] {
+            let max = (1i64 << bits) - 1;
+            let values = [0, 1, max / 2, max / 2 + 1, max - 1, max];
+            for rct_type in 0..42 {
+                let p = [
+                    [0, 1, 2],
+                    [1, 2, 0],
+                    [2, 0, 1],
+                    [0, 2, 1],
+                    [1, 0, 2],
+                    [2, 1, 0],
+                ][(rct_type / 7) as usize];
+                let ty = rct_type % 7;
+                let rct = Rct {
+                    begin_c: 0,
+                    rct_type,
+                };
+                for &r in &values {
+                    for &g in &values {
+                        for &b in &values {
+                            let rgb = [r, g, b];
+                            let [d, e, f] = p.map(|i| rgb[i]);
+                            let coded = if ty == 6 {
+                                let co = d - f;
+                                let t = f + (co >> 1);
+                                let cg = e - t;
+                                [t + (cg >> 1), co, cg]
+                            } else {
+                                [
+                                    d,
+                                    match ty >> 1 {
+                                        1 => e - d,
+                                        2 => e - ((d + f) >> 1),
+                                        _ => e,
+                                    },
+                                    if ty & 1 != 0 { f - d } else { f },
+                                ]
+                            };
+                            let mut grids = coded.map(|v| {
+                                let mut grid = ModularGrid::new(1, 1);
+                                grid.data[0] = i32::try_from(v).unwrap();
+                                grid
+                            });
+                            let result = rct.inverse_exact(&mut grids);
+                            if matches!(ty, 4 | 5) && d + f > i64::from(i32::MAX) {
+                                assert!(matches!(result, Err(JxlError::Unsupported(_))));
+                            } else {
+                                result.unwrap();
+                                assert_eq!(
+                                    grids.map(|g| i64::from(g.data[0])),
+                                    rgb,
+                                    "bits={bits} RCT={rct_type}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut malformed = [i32::MAX, i32::MAX, i32::MAX].map(|v| {
+            let mut grid = ModularGrid::new(1, 1);
+            grid.data[0] = v;
+            grid
+        });
+        assert!(matches!(
+            Rct {
+                begin_c: 0,
+                rct_type: 6
+            }
+            .inverse_exact(&mut malformed),
+            Err(JxlError::InvalidBitstream(_))
+        ));
+    }
 
     #[test]
     fn test_rct_all_42_roundtrip() {

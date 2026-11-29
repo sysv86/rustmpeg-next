@@ -1,0 +1,2 @@
+# RFC 7932 normative byte tables must remain byte-exact on all platforms.
+crates/rustmpeg-image/src/jxl/brotli_data/*.bin binary

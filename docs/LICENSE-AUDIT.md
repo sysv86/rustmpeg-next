@@ -1,5 +1,19 @@
 # License audit — 2026-10-30
 
+## JPEG XL normative-data follow-up — 2026-11-29
+
+The current JPEG XL work adds only the RFC 7932 Section 8 / Appendix A/B
+normative Brotli data, not an external implementation. The IETF Trust's
+corrected TLP 5.0 Section 4 and Code Components 3.0 list cover the extracted
+tables under the Revised BSD license (BSD-3-Clause). Copyright, full applicable
+notice, source and SHA-256/CRC-32 provenance are recorded in `THIRD_PARTY.md`,
+`NOTICE`, and `crates/rustmpeg-image/src/jxl/brotli_data/LICENSE`.
+
+The follow-up `python3 scripts/check-licenses.py` run passed for 138 packages,
+204 Rust SPDX headers and all three normative-data SHA-256 checks. No dependency
+or package license expression changed. This is an engineering provenance review;
+the original historical audit below is retained as a dated record.
+
 Scope: the entire `rustmpeg-next` workspace (source, manifests, lockfile, tests,
 fixtures, and dependency graph).
 

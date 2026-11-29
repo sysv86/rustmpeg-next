@@ -13,6 +13,7 @@ Exit code 0 if compliant, 1 otherwise.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -44,7 +45,8 @@ ROOT_PACKAGES = {"rustmpeg-core", "rustmpeg-format", "rustmpeg-audio",
 
 # rustmpeg-video contains VTM-derived (BSD-3-Clause) and dav2d-derived
 # (BSD-2-Clause) source, and rustmpeg-image contains OpenEXRCore-derived
-# (BSD-3-Clause) source, so their expressions describe the combined package.
+# source and RFC 7932 normative data (BSD-3-Clause), so their expressions
+# describe the combined package.
 # All other workspace crates are original Apache-2.0 code.
 ROOT_LICENSE_OVERRIDES = {
     "rustmpeg-video": "Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause",
@@ -189,8 +191,29 @@ def main() -> int:
     checked, spdx_violations = scan_spdx_headers()
     violations.extend(spdx_violations)
 
+    # Normative RFC 7932 data is not Rust source; audit its recorded provenance
+    # separately. Do not accept an unrecorded replacement of the dictionary.
+    data_dir = Path("crates/rustmpeg-image/src/jxl/brotli_data")
+    expected_data = {
+        "dictionary.bin": (122784, "20e42eb1b511c21806d4d227d07e5dd06877d8ce7b3a817f378f313653f35c70"),
+        "word_bits.bin": (25, "7e1df5f73dd3a698545922aa87c08499be5f9a4328e0b179f81c3d74865cfbe7"),
+        "transforms.bin": (648, "5623ec99ac8ce9e1d3bbdc1fc4f893dcc31ec30f88d3b21d4615e87f0f063006"),
+    }
+    for name, (size, digest) in expected_data.items():
+        path = data_dir / name
+        if not path.is_file():
+            violations.append(f"{path}: missing normative data")
+            continue
+        data = path.read_bytes()
+        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+            violations.append(f"{path}: normative data provenance checksum mismatch")
+    notice = data_dir / "LICENSE"
+    if not notice.is_file() or "SPDX-License-Identifier: BSD-3-Clause" not in notice.read_text():
+        violations.append(f"{notice}: missing normative data license")
+
     print(f"cargo metadata: {len(metadata['packages'])} packages")
     print(f"rust sources: {checked} SPDX headers checked")
+    print(f"RFC 7932 data: {len(expected_data)} files checked against recorded SHA-256 hashes")
     for lic, count in sorted(seen.items(), key=lambda kv: (-kv[1], kv[0])):
         print(f"  {count:4d}  {lic}")
     if verbose:

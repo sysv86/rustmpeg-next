@@ -73,6 +73,11 @@ impl HybridUintConfig {
     ///
     /// Returns [`JxlError`] on EOF or if `msb_in_token + lsb_in_token > split_exponent`.
     pub fn parse(reader: &mut BitReader<'_>, log_alphabet_size: u32) -> Result<Self, JxlError> {
+        if log_alphabet_size > 15 {
+            return Err(JxlError::InvalidBitstream(
+                "HybridUint alphabet log exceeds 15",
+            ));
+        }
         let split_bits = add_log2_ceil(log_alphabet_size) as usize;
         let split_exponent = reader.read_bits(split_bits)?;
         if split_exponent > log_alphabet_size {
@@ -196,6 +201,9 @@ impl PrefixHistogram {
     ///
     /// Returns [`JxlError::InvalidBitstream`] if the Kraft sum does not equal `1`.
     pub fn with_code_lengths(code_lengths: Vec<u8>) -> Result<Self, JxlError> {
+        if code_lengths.len() > (1 << MAX_PREFIX_BITS) {
+            return Err(JxlError::InvalidBitstream("prefix alphabet size > 32768"));
+        }
         let mut syms_for_length: Vec<Vec<u16>> = Vec::with_capacity(MAX_PREFIX_BITS);
         for (sym, len) in code_lengths.into_iter().enumerate() {
             let sym = sym as u16;
@@ -302,6 +310,9 @@ impl PrefixHistogram {
     ///
     /// Returns [`JxlError`] on malformed prefix tree data.
     pub fn parse(reader: &mut BitReader<'_>, alphabet_size: u32) -> Result<Self, JxlError> {
+        if alphabet_size == 0 {
+            return Err(JxlError::InvalidBitstream("empty prefix alphabet"));
+        }
         if alphabet_size == 1 {
             return Ok(Self::with_single_symbol(0));
         }
@@ -581,6 +592,11 @@ impl AnsHistogram {
     ///
     /// Returns [`JxlError`] on malformed rANS distribution headers.
     pub fn parse(reader: &mut BitReader<'_>, log_alphabet_size: u32) -> Result<Self, JxlError> {
+        if !(5..=8).contains(&log_alphabet_size) {
+            return Err(JxlError::InvalidBitstream(
+                "rANS alphabet log outside 5..=8",
+            ));
+        }
         #[derive(Debug, Clone, Copy)]
         struct WorkingBucket {
             dist: u16,
@@ -917,7 +933,10 @@ impl CoderBackend {
     #[inline]
     fn read_symbol(&mut self, reader: &mut BitReader<'_>, cluster: u8) -> Result<u32, JxlError> {
         match self {
-            Self::PrefixCode(dist) => dist[cluster as usize].read_symbol(reader),
+            Self::PrefixCode(dist) => dist
+                .get(cluster as usize)
+                .ok_or(JxlError::InvalidBitstream("entropy cluster out of bounds"))?
+                .read_symbol(reader),
             Self::Ans {
                 dist,
                 state,
@@ -927,7 +946,9 @@ impl CoderBackend {
                     *state = reader.read_bits(32)?;
                     *initial = false;
                 }
-                dist[cluster as usize].read_symbol(reader, state)
+                dist.get(cluster as usize)
+                    .ok_or(JxlError::InvalidBitstream("entropy cluster out of bounds"))?
+                    .read_symbol(reader, state)
             }
         }
     }
@@ -935,8 +956,8 @@ impl CoderBackend {
     #[inline]
     fn single_symbol(&self, cluster: u8) -> Option<u32> {
         match self {
-            Self::PrefixCode(dist) => dist[cluster as usize].single_symbol(),
-            Self::Ans { dist, .. } => dist[cluster as usize].single_symbol(),
+            Self::PrefixCode(dist) => dist.get(cluster as usize)?.single_symbol(),
+            Self::Ans { dist, .. } => dist.get(cluster as usize)?.single_symbol(),
         }
     }
 
@@ -1173,6 +1194,9 @@ impl EntropyDecoder {
         cluster: u8,
         dist_multiplier: u32,
     ) -> Result<u32, JxlError> {
+        if cluster as usize >= self.configs.len() {
+            return Err(JxlError::InvalidBitstream("entropy cluster out of bounds"));
+        }
         match &mut self.lz77 {
             Lz77Mode::Disabled => {
                 let token = self.code.read_symbol(reader, cluster)?;
@@ -1252,11 +1276,20 @@ pub fn read_clusters(
     if num_dist == 0 {
         return Err(JxlError::InvalidBitstream("num_dist cannot be zero"));
     }
+    // The Modular MA tree is the largest caller (at most 2^22 nodes).
+    if num_dist > (1 << 22) {
+        return Err(JxlError::LimitExceeded(
+            "entropy context count exceeds limit",
+        ));
+    }
     if num_dist == 1 {
         return Ok((1, vec![0u8]));
     }
     let cluster = if reader.read_bool()? {
         let nbits = reader.read_bits(2)? as usize;
+        if (num_dist as usize).saturating_mul(nbits) > reader.remaining_bits() {
+            return Err(JxlError::UnexpectedEof);
+        }
         let mut out = Vec::with_capacity(num_dist as usize);
         for _ in 0..num_dist {
             out.push(reader.read_bits(nbits)? as u8);
@@ -1290,6 +1323,9 @@ pub fn read_clusters(
     };
 
     let num_clusters = u32::from(*cluster.iter().max().unwrap()) + 1;
+    if num_clusters >= 256 {
+        return Err(JxlError::InvalidBitstream("entropy cluster count >= 256"));
+    }
     let unique: HashSet<u8> = cluster.iter().copied().collect();
     if unique.len() as u32 != num_clusters {
         return Err(JxlError::InvalidBitstream("cluster map contains a hole"));
@@ -2226,6 +2262,9 @@ pub fn write_clusters(writer: &mut BitWriter, clusters: &[u8]) -> Result<(), Jxl
     }
     let max_cluster = *clusters.iter().max().unwrap();
     let num_clusters = usize::from(max_cluster) + 1;
+    if num_clusters >= 256 {
+        return Err(JxlError::InvalidConfig("entropy cluster count >= 256"));
+    }
     let mut seen = [false; 256];
     let mut unique_count = 0usize;
     for &c in clusters {
@@ -2619,6 +2658,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_histogram_parameters_and_context_count_are_rejected() {
+        let mut br = BitReader::new(&[0; 8]);
+        assert!(PrefixHistogram::parse(&mut br, 0).is_err());
+        assert!(PrefixHistogram::with_code_lengths(vec![0; 32769]).is_err());
+        assert!(AnsHistogram::parse(&mut br, 4).is_err());
+        assert!(AnsHistogram::parse(&mut br, 33).is_err());
+        assert!(HybridUintConfig::parse(&mut br, 32).is_err());
+        assert!(matches!(
+            read_clusters(&mut br, u32::MAX),
+            Err(JxlError::LimitExceeded(_))
+        ));
+        assert_eq!(br.num_read_bits(), 0);
+        let mut br = BitReader::new(&[0b0000_0111]);
+        assert!(matches!(
+            read_clusters(&mut br, 1000),
+            Err(JxlError::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn invalid_preclustered_context_is_rejected() {
+        for mode in [JxlEntropyMode::Prefix, JxlEntropyMode::Ans] {
+            for lz77 in [false, true] {
+                let mut enc = EntropyEncoder::single_cluster_with_options(
+                    1,
+                    HybridUintConfig::DEFAULT_4_2_0,
+                    mode,
+                    lz77,
+                );
+                enc.record_varint(0, 17);
+                let mut bw = BitWriter::new();
+                enc.finish(&mut bw).unwrap();
+                let bytes = bw.into_bytes();
+                let mut br = BitReader::new(&bytes);
+                let mut dec = EntropyDecoder::parse(&mut br, 1).unwrap();
+                dec.begin(&mut br).unwrap();
+                assert_eq!(dec.single_token(255), None);
+                assert!(matches!(
+                    dec.read_varint_with_multiplier_clustered(&mut br, 255, 0),
+                    Err(JxlError::InvalidBitstream(_))
+                ));
+                assert_eq!(dec.read_varint(&mut br, 0).unwrap(), 17);
+                dec.finalize().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_256_clusters() {
+        let clusters: Vec<u8> = (0..=255).collect();
+        let mut bw = BitWriter::new();
+        assert!(matches!(
+            write_clusters(&mut bw, &clusters),
+            Err(JxlError::InvalidConfig(_))
+        ));
+        // Construct the invalid map without calling the guarded writer.
+        bw.write_bool(false);
+        bw.write_bool(false);
+        let mut nested = EntropyEncoder::single_cluster(1, HybridUintConfig::DEFAULT_4_2_0);
+        for c in clusters {
+            nested.record_varint(0, u32::from(c));
+        }
+        nested.finish(&mut bw).unwrap();
+        let bytes = bw.into_bytes();
+        let mut br = BitReader::new(&bytes);
+        assert!(matches!(
+            read_clusters(&mut br, 256),
+            Err(JxlError::InvalidBitstream(_))
+        ));
+    }
+
+    #[test]
     fn hybrid_uint_round_trips() {
         let conf = HybridUintConfig::DEFAULT_4_2_0;
         let mut w = BitWriter::new();
@@ -2770,6 +2881,6 @@ mod tests {
             actual.push(dec.read_varint(&mut br, 0).unwrap());
         }
         dec.finalize().unwrap();
-        assert_eq!(&actual[..16], &expected[..16]);
+        assert_eq!(actual, expected);
     }
 }

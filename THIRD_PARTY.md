@@ -3,8 +3,9 @@
 `rustmpeg-next` is licensed under Apache-2.0. Included third-party source is
 limited to the VTM 24.0 reference software (BSD-3-Clause), dav2d conformance data
 (BSD-2-Clause), the normative LC3 tables from liblc3 (Apache-2.0), OpenEXR 3.5.2
-`OpenEXRCore` algorithms and tables (BSD-3-Clause), and one OpenAPV conformance
-test vector (BSD-3-Clause). Those portions remain under their
+`OpenEXRCore` algorithms and tables (BSD-3-Clause), one OpenAPV conformance
+test vector (BSD-3-Clause), and normative RFC 7932 Brotli dictionary data
+(BSD-3-Clause). Those portions remain under their
 original licenses; the project license does not override their terms.
 
 Standalone copies of the license texts are mirrored in [`Licenses/`](Licenses/).
@@ -124,6 +125,35 @@ notice below.
   `crates/rustmpeg-audio/src/opus/silk/tables*.rs` and `define.rs` are normative
   RFC 6716 data. The decoder algorithms are original Rust code implemented from
   the RFC; no libopus C source is copied or linked.
+
+## Brotli normative dictionary data
+
+- Source: [RFC 7932](https://www.rfc-editor.org/rfc/rfc7932.txt), July 2016,
+  Section 8 and Appendices A/B (dictionary, word-size bits, transforms).
+- Copyright (c) 2016 IETF Trust and the persons identified as authors of the code.
+- License: Revised BSD, BSD-3-Clause-compatible, under the IETF Trust Legal
+  Provisions [TLP 5.0, Section 4](https://trustee.ietf.org/documents/trust-legal-provisions/tlp-5/),
+  effective March 25, 2015. The IETF Trust's
+  [Code Components 3.0 list](https://trustee.ietf.org/documents/trust-legal-provisions/code-components-list-3/)
+  includes tables of values. The RFC's reference to Simplified BSD reflects a
+  naming error corrected by the Trust without changing the license terms.
+- Scope: only the normative data files in
+  `crates/rustmpeg-image/src/jxl/brotli_data/`; the complete applicable notice is
+  retained in [brotli_data/LICENSE](crates/rustmpeg-image/src/jxl/brotli_data/LICENSE).
+  The Brotli parser and dictionary transformation algorithms are independently
+  implemented in Rust from RFC 7932; no third-party Brotli implementation is
+  copied, compiled, or linked.
+- Source RFC SHA-256: `394abd1879e016f4eac89512c2acaf92f7b2d67feb8ab58b6b118c213be07146`.
+
+| Data | Size (bytes) | CRC-32 | SHA-256 |
+| :-- | --: | :-- | :-- |
+| `dictionary.bin` | 122784 | `5136cb04` | `20e42eb1b511c21806d4d227d07e5dd06877d8ce7b3a817f378f313653f35c70` |
+| `word_bits.bin` | 25 | `4a924b7d` | `7e1df5f73dd3a698545922aa87c08499be5f9a4328e0b179f81c3d74865cfbe7` |
+| `transforms.bin` | 648 | `3d965f81` | `5623ec99ac8ce9e1d3bbdc1fc4f893dcc31ec30f88d3b21d4615e87f0f063006` |
+
+The dictionary and transform CRC-32 values match those published by RFC 7932.
+The package's existing combined license expression is unchanged. The extracted
+data is not relicensed as Apache-2.0.
 
 ## OpenEXR — OpenEXRCore reference implementation
 

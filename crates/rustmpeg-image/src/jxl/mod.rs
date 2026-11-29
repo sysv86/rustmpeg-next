@@ -26,6 +26,7 @@
 //!   adaptive `Dct16`/`Dct8`, `EPF`, wide-gamut `DisplayP3`/`Bt2020Pq`/`Bt2020Hlg`, and `write_icc`).
 
 pub mod bits;
+mod brotli;
 pub mod container;
 pub mod decoder;
 pub mod encoder;
@@ -42,7 +43,11 @@ pub use self::container::{JxlContainerKind, ParsedContainer};
 pub use self::decoder::JxlDecoder;
 pub use self::encoder::JxlEncoder;
 pub use self::entropy::JxlEntropyMode;
-pub use self::headers::{AnimationHeader, ImageHeader, ImageMetadata};
+pub use self::headers::{
+    AnimationHeader, BitDepthHeader, ColourSpace, CustomXy, EnumColourEncoding, ExtraChannelInfo,
+    ExtraChannelType, ImageHeader, ImageMetadata, Primaries, RenderingIntent,
+    TransferFunctionHeader, WhitePoint,
+};
 pub use self::modular::Predictor;
 
 /// Errors produced during JPEG XL decoding or encoding.
@@ -114,10 +119,14 @@ impl JxlPixelLayout {
 /// Sample bit depth and storage format of a [`JxlFrame`] or [`JxlImage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JxlBitDepth {
-    /// Unsigned 8-bit container per sample with `1..=8` nominal bits.
+    /// Unsigned 8-bit container per sample with `1..=8` nominal bits, scaled to `0..=255`.
     Uint8(u8),
-    /// Unsigned little-endian 16-bit container per sample with `9..=16` nominal bits.
+    /// Unsigned little-endian 16-bit container per sample with `9..=16` nominal bits,
+    /// scaled to `0..=65535`.
     Uint16(u8),
+    /// Unsigned little-endian 32-bit container with `17..=31` nominal bits.
+    /// Values are nominal integers in `0..=(2^bits - 1)`, not scaled to u32::MAX.
+    Uint32(u8),
     /// IEEE-754 little-endian 32-bit float per sample (`0.0..=1.0`).
     Float32,
 }
@@ -128,7 +137,7 @@ impl JxlBitDepth {
     #[inline]
     pub const fn bits_per_sample(self) -> u8 {
         match self {
-            Self::Uint8(b) | Self::Uint16(b) => b,
+            Self::Uint8(b) | Self::Uint16(b) | Self::Uint32(b) => b,
             Self::Float32 => 32,
         }
     }
@@ -140,7 +149,7 @@ impl JxlBitDepth {
         match self {
             Self::Uint8(_) => 1,
             Self::Uint16(_) => 2,
-            Self::Float32 => 4,
+            Self::Uint32(_) | Self::Float32 => 4,
         }
     }
 }
@@ -163,6 +172,8 @@ pub enum JxlColorEncoding {
     Bt2020Pq,
     /// Rec. 2100 / BT.2020 HDR with ITU-R BT.2100 HLG transfer function.
     Bt2020Hlg,
+    /// Exact enumerated color encoding, including noncanonical transfer curves and white points.
+    Enumerated(EnumColourEncoding),
     /// Embedded raw ICC profile bytes.
     Icc(Vec<u8>),
 }
@@ -334,6 +345,13 @@ pub struct JxlFrame {
     pub bit_depth: JxlBitDepth,
     /// Display duration in animation ticks (`0` for still images).
     pub duration_ticks: u32,
+    /// Frame timecode when signaled by the animation header.
+    pub timecode: Option<u32>,
+    /// Full-resolution oriented extra-channel planes, in image metadata order.
+    /// Integer channels of 17..=31 bits use little-endian nominal u32 samples.
+    /// All other channels use normalized little-endian f32 samples.
+    /// Includes the first alpha, also present in interleaved data.
+    pub extra_channels: Vec<Vec<u8>>,
     /// Optional UTF-8 frame name.
     pub name: String,
     /// Interleaved pixel bytes (`width * height * layout.channels() * bit_depth.bytes_per_sample()`).
@@ -368,12 +386,15 @@ impl JxlFrame {
             layout,
             bit_depth: JxlBitDepth::Uint8(8),
             duration_ticks: 0,
+            timecode: None,
+            extra_channels: Vec::new(),
             name: String::new(),
             data,
         })
     }
 
-    /// Creates a 16-bit frame from native-endian `u16` samples.
+    /// Creates a 16-bit frame from `u16` samples scaled to the full storage range.
+    /// For nominal depths below 16, the encoder rounds to the nearest nominal sample.
     pub fn new_u16(
         width: u32,
         height: u32,
@@ -409,14 +430,56 @@ impl JxlFrame {
             layout,
             bit_depth: JxlBitDepth::Uint16(nominal_bits),
             duration_ticks: 0,
+            timecode: None,
+            extra_channels: Vec::new(),
             name: String::new(),
             data,
+        })
+    }
+
+    /// Creates a 17..=31-bit frame from exact nominal integer samples.
+    /// Samples exceeding the declared nominal range are rejected.
+    pub fn new_u32(
+        width: u32,
+        height: u32,
+        layout: JxlPixelLayout,
+        nominal_bits: u8,
+        samples: &[u32],
+    ) -> Result<Self, JxlError> {
+        if width == 0 || height == 0 || !(17..=31).contains(&nominal_bits) {
+            return Err(JxlError::InvalidConfig(
+                "invalid Uint32 frame dimensions or bit depth",
+            ));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(layout.channels()))
+            .ok_or(JxlError::InvalidConfig("JxlFrame dimensions overflow"))?;
+        let max = (1u32 << nominal_bits) - 1;
+        if samples.len() != expected || samples.iter().any(|&v| v > max) {
+            return Err(JxlError::InvalidConfig(
+                "invalid Uint32 frame sample count or range",
+            ));
+        }
+        expected
+            .checked_mul(4)
+            .ok_or(JxlError::InvalidConfig("JxlFrame buffer size overflow"))?;
+        Ok(Self {
+            width,
+            height,
+            layout,
+            bit_depth: JxlBitDepth::Uint32(nominal_bits),
+            duration_ticks: 0,
+            timecode: None,
+            extra_channels: Vec::new(),
+            name: String::new(),
+            data: samples.iter().flat_map(|v| v.to_le_bytes()).collect(),
         })
     }
 }
 
 /// Complete decoded or input JPEG XL image (still image or multi-frame animation).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JxlImage {
     /// Oriented image width in pixels.
     pub width: u32,
@@ -436,6 +499,8 @@ pub struct JxlImage {
     pub xmp: Option<Vec<u8>>,
     /// Optional animation timing header.
     pub animation: Option<AnimationHeader>,
+    /// Source extra-channel metadata in the order of each frame's extra planes.
+    pub extra_channel_info: Vec<ExtraChannelInfo>,
     /// Ordered sequence of visible frames (`>= 1`).
     pub frames: Vec<JxlFrame>,
 }
@@ -458,6 +523,7 @@ impl JxlImage {
             exif: None,
             xmp: None,
             animation: None,
+            extra_channel_info: Vec::new(),
             frames: vec![frame],
         }
     }
