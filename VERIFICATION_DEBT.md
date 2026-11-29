@@ -1,5 +1,14 @@
 # Verification Debt (`rustmpeg-next` H.266/VVC)
 
+## Stabilization wave (2026-11-29)
+
+See [the latest VVC status](docs/vvc/STATUS.md#video-stabilization-wave-2026-11-29)
+for measured improvements, normative references and the ALF error regression.
+`d_ra8` is still a failure: all luma samples match, but 659 chroma samples
+differ from VTM 24.0 and VVdeC 3.3.0-dev. The older full-matrix counts below
+are historical; this wave ran the new differential smoke matrix, not that full
+matrix. The general decoder is not stable beta.
+
 ## Current verification baseline (commit `862baa1`)
 
 Measured at this commit from release examples; numbered sections below are

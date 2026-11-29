@@ -357,6 +357,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeader> {
     seq.hbd = match br.get_vlc()? {
         1 => 0,
         0 => 1,
+        // Experimental draft extension, outside AV2 v1.0.0 Table 6.3.
         2 => 2,
         other => {
             return Err(Av2Error::BitstreamError(format!(
@@ -364,6 +365,23 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeader> {
             )));
         }
     };
+    // AV2 v1.0.0 Annex A.2, Table A.1. Validate the normative 8/10-bit
+    // profiles; the pre-existing experimental 12-bit path has no such profile.
+    if seq.hbd <= 1 {
+        let valid_profile = match seq.profile {
+            0..=2 => matches!(seq.layout, PixelLayout::I400 | PixelLayout::I420),
+            3 => seq.layout != PixelLayout::I444,
+            4 => seq.layout != PixelLayout::I422,
+            31 => true,
+            _ => false,
+        };
+        if !valid_profile {
+            return Err(Av2Error::BitstreamError(format!(
+                "invalid AV2 profile {} for {:?}",
+                seq.profile, seq.layout
+            )));
+        }
+    }
     if !seq.reduced_still_picture_header {
         seq.lcr_id = br.get_bits(3)? as u8;
         seq.still_picture = br.get_bit()? != 0;
@@ -2420,6 +2438,39 @@ mod tests {
             assert_eq!(parsed.gdf, seq.gdf);
             assert_eq!(parsed.mrls, seq.mrls);
             assert_eq!(parsed.cfl, seq.cfl);
+        }
+    }
+
+    #[test]
+    fn sequence_profiles_match_av2_v1_annex_a() {
+        for depth in [8, 10] {
+            for (layout, expected) in [
+                (PixelLayout::I400, 0),
+                (PixelLayout::I420, 0),
+                (PixelLayout::I422, 3),
+                (PixelLayout::I444, 4),
+            ] {
+                let mut seq = build_default_sequence_header(64, 48, layout, depth, false);
+                assert_eq!(seq.profile, expected);
+                for profile in 0..32 {
+                    seq.profile = profile;
+                    let obu = write_seq_hdr_obu(&seq);
+                    let obus = split_obus(&obu).unwrap();
+                    let parsed = parse_sequence_header(obus[0].payload);
+                    let allowed = match layout {
+                        PixelLayout::I400 | PixelLayout::I420 => {
+                            matches!(profile, 0..=4 | 31)
+                        }
+                        PixelLayout::I422 => matches!(profile, 3 | 31),
+                        PixelLayout::I444 => matches!(profile, 4 | 31),
+                    };
+                    assert_eq!(parsed.is_ok(), allowed, "profile {profile}, {layout:?}");
+                    if let Ok(parsed) = parsed {
+                        assert_eq!(parsed.profile, profile);
+                        assert_eq!(parsed.layout, layout);
+                    }
+                }
+            }
         }
     }
 

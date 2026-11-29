@@ -1,5 +1,29 @@
 # H.266 / VVC Implementation Status (`rustmpeg-video::vvc`)
 
+## Video stabilization wave (2026-11-29)
+
+Independent VTM 24.0 and VVdeC 3.3.0-dev outputs for `d_ra8` match each other.
+The decoder now uses sample-indexed chroma CU modes, joint-tree intra/CIIP
+boundary strength, joint residual flags and residual-free chroma TU boundaries
+(H.266 V4 §8.8.3.5), and joint chroma QP selection and averaging (§8.8.3.6.4,
+Eq. 1343). The five decoded pictures have the following differing sample counts:
+
+| POC | Before (Y/Cb/Cr) | After (Y/Cb/Cr) |
+| --- | --- | --- |
+| 0 | 0/0/0 | 0/0/0 |
+| 1 | 0/215/230 | 0/83/90 |
+| 2 | 0/123/177 | 0/2/3 |
+| 3 | 0/396/445 | 0/246/232 |
+| 4 | 0/13/11 | 0/1/2 |
+
+ALF selects the CTU's actual luma APS and returns a typed bitstream error for
+missing APS or invalid filter indices. A mutated `d_ra8` input (byte 294 XOR
+0x80) previously panicked and now returns a missing-APS error; a unit regression
+covers missing and invalid luma APS. The focused VVC suite passed 174 tests.
+The new differential smoke matrix passed all ten generated VVC cases (12-bit
+against VTM only); the independent random-access stream remains non-exact.
+Stable beta remains blocked. No third-party implementation code was added.
+
 ## Decoder expansion wave (2026-11-29, verified at commit `25824ee`)
 
 Three patches from `rustmpeg-vvc-h266-patches (1).zip` were applied on top of

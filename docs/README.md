@@ -87,6 +87,25 @@ Status at a glance:
 
 ## Verification records
 
+Run the generated AV2/VVC differential smoke matrix with external reference
+decoders (no oracle is linked into rustmpeg):
+
+```bash
+cargo build --release -p rustmpeg-video --examples
+python3 scripts/check-video-conformance.py \
+    --dav2d "$DAV2D" --avmdec "$AVMDEC" --vtm "$VTM" --vvdec "$VVDEC" \
+    --work-dir "$WORK"
+```
+
+The runner checks decoded frame sizes and counts, compares reconstruction bytes,
+and preserves commands, outputs, and a JSON report in a fresh scratch directory.
+`--av2-input` and `--vvc-input` accept independent IVF and 8/10-bit Annex-B
+streams. `--case` selects named cases; `--experimental-av2-12bit` separately
+exercises draft syntax outside AV2 v1.0.0. For normative AV2 profiles use
+`dav2d` `cef3280` or a verified compatible revision. Missing or failing oracles
+are never counted as matching output. This is a smoke matrix, not full
+standards conformance.
+
 | Document | Content |
 | :-- | :-- |
 | [`../NOTES.md`](../NOTES.md) | Design notes, measured benchmarks, and per-area implementation history |

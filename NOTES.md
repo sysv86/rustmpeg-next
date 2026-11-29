@@ -81,7 +81,8 @@ the per-unit support table, and the exact verification commands are in
 - Decoder (`Av2Decoder`): OBU/IVF parsing, sequence/frame headers, tile groups,
   partition trees, intra modes (DC/directional/smooth/Paeth/MRL/DIP/CfL), single
   reference inter with DRL/NEARMV, coefficient decoding, dequantisation, and the
-  inverse transform. 8/10/12-bit; I420/I422/I444/I400; 64/128 superblocks;
+  inverse transform. 8/10-bit plus experimental draft 12-bit (outside
+  AV2 v1.0.0 §6.4.1); I420/I422/I444/I400; 64/128 superblocks;
   multi-tile streams.
 - Shared conformance fixes made while building the decoder: the smooth predictor
   now uses the normative `AboveRow[w]`/`LeftCol[h]` references, intra edge

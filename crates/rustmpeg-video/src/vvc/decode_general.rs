@@ -495,6 +495,8 @@ struct Gen<'a> {
     tu_cbf_y: Vec<bool>,
     tu_cbf_u: Vec<bool>,
     tu_cbf_v: Vec<bool>,
+    /// Whether TuCResMode is 2 for each chroma transform-grid cell.
+    tu_joint_c: Vec<bool>,
     tu_u: Vec<u32>,
     tu_v: Vec<u32>,
     tu_y_w: usize,
@@ -1074,6 +1076,7 @@ pub(crate) fn decode_general_picture(
         tu_cbf_y: vec![false; lgrid_w * lgrid_h],
         tu_cbf_u: vec![false; cgrid_w * cgrid_h],
         tu_cbf_v: vec![false; cgrid_w * cgrid_h],
+        tu_joint_c: vec![false; cgrid_w.div_ceil(2) * cgrid_h.div_ceil(2)],
         tu_u: vec![u32::MAX; cgrid_w.div_ceil(2) * cgrid_h.div_ceil(2)],
         tu_v: vec![u32::MAX; cgrid_w.div_ceil(2) * cgrid_h.div_ceil(2)],
         tu_wy: vec![0; lgrid_w * lgrid_h],
@@ -1241,7 +1244,7 @@ pub(crate) fn decode_general_picture(
         apply_sao(&mut g);
     }
     if g.sps.alf_enabled && sh.alf_enabled && !no_alf {
-        apply_alf(&mut g);
+        apply_alf(&mut g)?;
     }
     let mut mv_grid = super::inter::MotionFieldGrid::new(pic_w, pic_h);
     for gy in 0..g.tu_y_h {
@@ -2732,20 +2735,22 @@ fn apply_prediction(g: &mut Gen<'_>, node: &Node) {
     // A residual-free inter CU still has transform blocks spanning the whole
     // CU. VTM marks them before deblocking so its TU boundaries are visible;
     // without this, the filter silently skips those edges.
-    mark_tu(
-        g,
-        &TuData {
-            x: node.x,
-            y: node.y,
-            w: node.w,
-            h: node.h,
-            component: 0,
-            levels: Vec::new(),
-            cbf: false,
-            ts: false,
-            joint: 0,
-        },
-    );
+    for component in 0..3 {
+        mark_tu(
+            g,
+            &TuData {
+                x: node.x,
+                y: node.y,
+                w: node.w,
+                h: node.h,
+                component,
+                levels: Vec::new(),
+                cbf: false,
+                ts: false,
+                joint: 0,
+            },
+        );
+    }
     let (w, h) = (node.w, node.h);
     let (cw, ch) = (w / 2, h / 2);
     for j in 0..h {
@@ -5926,7 +5931,12 @@ fn mark_tu(g: &mut Gen<'_>, t: &TuData) {
         };
         for yy in (y / 2)..((y + h).div_ceil(2)).min(g.cgrid_h) {
             for xx in (x / 2)..((x + w).div_ceil(2)).min(g.cgrid_w) {
-                cbf_map[yy * g.cgrid_w + xx] = t.cbf;
+                // H.266 §8.8.3.5 counts the joint residual flag for both
+                // chroma components, even when only one carries coefficients.
+                cbf_map[yy * g.cgrid_w + xx] = t.cbf || t.joint != 0;
+                if yy < g.tu_c_h && xx < g.tu_c_w {
+                    g.tu_joint_c[yy * g.tu_c_w + xx] = t.joint == 3;
+                }
             }
         }
         for yy in y..(y + h).min(g.cgrid_h) {
@@ -6073,18 +6083,15 @@ fn derive_bipred_deblock_bs(
 /// Chroma boundary strength (`xGetBoundaryStrengthSingle`, COMPONENT_Cb/Cr):
 /// 2 for intra, 1 for a coded chroma residual, otherwise 0.
 fn deblock_bs_chroma(g: &Gen<'_>, x: usize, y: usize, vertical: bool, comp: usize) -> u8 {
-    let (pc, qc) = if vertical {
-        (
-            g.cgrid.get((y / 2) * g.cgrid_w + x / 2 - 1),
-            g.cgrid.get((y / 2) * g.cgrid_w + x / 2),
-        )
-    } else {
-        (
-            g.cgrid.get((y / 2 - 1) * g.cgrid_w + x / 2),
-            g.cgrid.get((y / 2) * g.cgrid_w + x / 2),
-        )
+    // H.266 §8.8.3.5: chroma CU mode is taken from the coding block
+    // containing the actual sample, not from the transform-block grid.
+    // Joint-tree CUs store their mode in the co-located luma cell.
+    let intra_or_ciip = |cx, cy| {
+        g.ccell(cx, cy).is_some_and(|c| c.intra)
+            || g.lcell(cx * 2, cy * 2).is_some_and(|c| c.intra || c.ciip)
     };
-    if pc.is_some_and(|c| c.intra) || qc.is_some_and(|c| c.intra) {
+    let p = if vertical { (x - 1, y) } else { (x, y - 1) };
+    if intra_or_ciip(p.0, p.1) || intra_or_ciip(x, y) {
         return 2;
     }
     let cbf = if comp == 1 { &g.tu_cbf_u } else { &g.tu_cbf_v };
@@ -6095,6 +6102,20 @@ fn deblock_bs_chroma(g: &Gen<'_>, x: usize, y: usize, vertical: bool, comp: usiz
         (at(x / 2, y / 2 - 1), at(x / 2, y / 2))
     };
     u8::from(pcbf || qcbf)
+}
+
+/// H.266 §8.8.3.6.4, Eq. 1343: average the QPs of the two chroma TUs,
+/// selecting QpCbCr instead of the component QP for TuCResMode equal to 2.
+fn deblock_chroma_qp(g: &Gen<'_>, p: usize, q: usize, comp: usize) -> i32 {
+    let component_qp = if comp == 1 { g.qp_cb } else { g.qp_cr };
+    let qp = |cell| {
+        if g.tu_joint_c[cell] {
+            g.qp_joint
+        } else {
+            component_qp
+        }
+    };
+    (qp(p) + qp(q) + 1) >> 1
 }
 
 fn apply_deblock(g: &mut Gen<'_>) {
@@ -6208,8 +6229,6 @@ fn apply_deblock(g: &mut Gen<'_>) {
     let cvis_w = g.vis_w.div_ceil(2);
     let cvis_h = g.vis_h.div_ceil(2);
     for comp in 1..3usize {
-        let qp = if comp == 1 { g.qp_cb } else { g.qp_cr };
-        let qp = qp.clamp(0, 63) as u8;
         let (beta_c, tc_c) = if comp == 1 {
             (g.sh.cb_beta_offset_div2 as i8, g.sh.cb_tc_offset_div2 as i8)
         } else {
@@ -6242,6 +6261,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                 let rc = (y / 2) * tuw + x / 2;
                 if cmap[lc] != u32::MAX && cmap[rc] != u32::MAX && cmap[lc] != cmap[rc] {
                     let bs = deblock_bs_chroma(g, x, y, true, comp);
+                    let qp = deblock_chroma_qp(g, lc, rc, comp);
                     let plane = if comp == 1 { &mut g.u } else { &mut g.v };
                     let (lp, lq) = chroma_lens(wmap[lc], wmap[rc], false);
                     let mut lines = [[0i32; 8]; 2];
@@ -6253,16 +6273,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                             *v = i32::from(plane.get(xx, yy));
                         }
                     }
-                    filter::deblock_chroma_edge(
-                        &mut lines,
-                        i32::from(qp),
-                        bs,
-                        beta_c,
-                        tc_c,
-                        lp,
-                        lq,
-                        bd,
-                    );
+                    filter::deblock_chroma_edge(&mut lines, qp, bs, beta_c, tc_c, lp, lq, bd);
                     for (i, line) in lines.iter().enumerate() {
                         let yy = (y + i).min(ch - 1);
                         for k in 0..8 {
@@ -6288,6 +6299,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                 let bc = (y / 2) * tuw + x / 2;
                 if cmap[tc_cell] != u32::MAX && cmap[bc] != u32::MAX && cmap[tc_cell] != cmap[bc] {
                     let bs = deblock_bs_chroma(g, x, y, false, comp);
+                    let qp = deblock_chroma_qp(g, tc_cell, bc, comp);
                     let plane = if comp == 1 { &mut g.u } else { &mut g.v };
                     let (lp, lq) =
                         chroma_lens(hmap[tc_cell], hmap[bc], y.is_multiple_of(g.ctu / 2));
@@ -6300,16 +6312,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                             *v = i32::from(plane.get(xx, yy));
                         }
                     }
-                    filter::deblock_chroma_edge(
-                        &mut lines,
-                        i32::from(qp),
-                        bs,
-                        beta_c,
-                        tc_c,
-                        lp,
-                        lq,
-                        bd,
-                    );
+                    filter::deblock_chroma_edge(&mut lines, qp, bs, beta_c, tc_c, lp, lq, bd);
                     for (i, line) in lines.iter().enumerate() {
                         let xx = (x + i).min(cw - 1);
                         for k in 0..8 {
@@ -6363,7 +6366,7 @@ fn apply_sao(g: &mut Gen<'_>) {
     }
 }
 
-fn apply_alf(g: &mut Gen<'_>) {
+fn apply_alf(g: &mut Gen<'_>) -> Result<(), VvcError> {
     let src_y = g.y.clone();
     let src_u = g.u.clone();
     let src_v = g.v.clone();
@@ -6378,10 +6381,17 @@ fn apply_alf(g: &mut Gen<'_>) {
             let w = ctu.min(g.vis_w - x0);
             let h = ctu.min(g.vis_h - y0);
             if let Some(mode) = g.alf_luma[idx] {
-                let aps =
-                    g.sh.alf_aps_ids_luma
-                        .first()
-                        .and_then(|&id| g.aps.alf[usize::from(id & 7)].as_ref());
+                // The CTU selects an entry of the slice's luma APS list.
+                // Fixed filters do not refer to an APS.
+                let aps = match mode {
+                    AlfLumaMode::Fixed(_) => None,
+                    AlfLumaMode::Aps(k) => {
+                        g.sh.alf_aps_ids_luma
+                            .get(k)
+                            .and_then(|&id| g.aps.alf.get(usize::from(id)))
+                            .and_then(Option::as_ref)
+                    }
+                };
                 alf_luma_block(
                     &src_y,
                     &mut g.y,
@@ -6396,7 +6406,7 @@ fn apply_alf(g: &mut Gen<'_>) {
                     mode,
                     aps,
                     g.bit_depth,
-                );
+                )?;
             }
             for comp in 1..3usize {
                 let alt = if comp == 1 {
@@ -6481,6 +6491,7 @@ fn apply_alf(g: &mut Gen<'_>) {
             }
         }
     }
+    Ok(())
 }
 
 /// Cross-component ALF for one chroma CTU (`AdaptiveLoopFilter.cpp:1333-1448`,
@@ -6563,7 +6574,7 @@ fn alf_luma_block(
     mode: AlfLumaMode,
     aps: Option<&super::hls::VvcAlfAps>,
     bit_depth: u8,
-) {
+) -> Result<(), VvcError> {
     let bd = bit_depth.clamp(8, 12);
     let max_val = dst.max_sample();
     let clip_table = if bd >= 12 {
@@ -6602,18 +6613,19 @@ fn alf_luma_block(
                     c.copy_from_slice(&filter::ALF_FIXED_FILTER_COEFF[fi][..12]);
                     (c, [0u8; 12])
                 }
-                AlfLumaMode::Aps(k) => {
-                    let aps = aps.expect("ALF APS");
-                    let fi = usize::from(aps.filter_coeff_delta_idx[class_idx.min(24)])
-                        .min(aps.luma_filters.len().saturating_sub(1));
-                    let c = aps.luma_filters[fi];
+                AlfLumaMode::Aps(_) => {
+                    let aps =
+                        aps.ok_or_else(|| VvcError::Bitstream("missing luma ALF APS".into()))?;
+                    let fi = usize::from(aps.filter_coeff_delta_idx[class_idx.min(24)]);
+                    let c = *aps.luma_filters.get(fi).ok_or_else(|| {
+                        VvcError::Bitstream("invalid luma ALF filter index".into())
+                    })?;
                     let mut cl = [0u8; 12];
                     if aps.luma_clip {
                         if let Some(x) = aps.luma_clip_idx.get(fi) {
                             cl = *x;
                         }
                     }
-                    let _ = k;
                     (c, cl)
                 }
             };
@@ -6703,6 +6715,7 @@ fn alf_luma_block(
         }
         by += 4;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6874,6 +6887,42 @@ fn split_cabac_entry_points<'a>(cabac: &'a [u8], offsets: &[u32]) -> Vec<&'a [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn luma_alf_rejects_missing_or_invalid_aps() {
+        let src = Plane16::new(8, 8, 8);
+        let mut dst = src.clone();
+        let empty = super::super::hls::VvcAlfAps {
+            luma_clip: false,
+            luma_filters: Vec::new(),
+            luma_clip_idx: Vec::new(),
+            filter_coeff_delta_idx: [0; 25],
+            chroma_clip: false,
+            chroma_filters: Vec::new(),
+            chroma_clip_idx: Vec::new(),
+            cc_cb_filters: Vec::new(),
+            cc_cr_filters: Vec::new(),
+        };
+        for aps in [None, Some(&empty)] {
+            let result = alf_luma_block(
+                &src,
+                &mut dst,
+                0,
+                0,
+                8,
+                8,
+                8,
+                8,
+                32,
+                28,
+                AlfLumaMode::Aps(0),
+                aps,
+                8,
+            );
+            assert!(matches!(result, Err(VvcError::Bitstream(_))));
+            assert_eq!(dst.data, src.data);
+        }
+    }
 
     fn plan(mode: u8, isp: predict::IspMode, w: usize, h: usize) -> CuPlan {
         CuPlan {

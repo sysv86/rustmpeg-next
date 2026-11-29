@@ -1,5 +1,48 @@
 # AV2 release close-out (units 1–13)
 
+## Normative profile correction (2026-11-29)
+
+The final **AV2 Bitstream & Decoding Process Specification v1.0.0** (28 May
+2026), §6.4.1 Table 6.3 and Annex A.2 Table A.1, defines only 8- and 10-bit
+streams. Values of `bit_depth_idc` greater than 1 are reserved. All 12-bit
+results in the historical reports below refer to the existing experimental
+draft syntax, not AV2 v1.0.0 conformance.
+
+The encoder now signals profile 0 for I400/I420, 3 for I422, and 4 for I444
+at 8/10 bits. The decoder validates the profile against the signalled chroma
+format, including rejection of reserved profile identifiers. Profile 31 is
+the configurable profile. The existing experimental 12-bit path is unchanged.
+`cargo test -p rustmpeg-video --lib sequence_profiles_match_av2_v1_annex_a`
+passed, checking all 32 profile values, four chroma formats and both normative
+bit depths.
+
+The previous `dav2d` revisions `bff8e5c` and `d7df541` reject the corrected
+I422/I444 profile identifiers. The external `dav2d` revision
+`cef32808c0e78979e2fbec52d73033f1ef681cb9` (29 November 2026, BSD-2-Clause,
+scalar release build) accepts profile 4; the 64x64 10-bit I444 three-frame
+case is byte-exact against both that decoder and AVM v1.0.0 `avmdec` from
+`e0e3aa8`. I422 profile rejection is resolved in AVM, but the 96x64 I422
+and 100x68 I420 streams still fail independent decoding, so they are not
+conformance passes. No third-party implementation code was incorporated.
+
+The reproducible differential smoke runner is
+`scripts/check-video-conformance.py`; see `docs/README.md` for invocation.
+
+The subsequent intra fixes implement wide-angle mapping (§5.20.7.29,
+§7.13.2.7), the thin-rectangle mode set (§5.20.5.5), and corner extension
+limits (§5.20.7.24, §7.13.2.1). Independent AVM-generated 64x64 and
+256x192 key pictures are now byte-exact against dav2d `cef3280`.
+The focused AV2 suite passed 168 tests (13 ignored). The final smoke matrix
+passed 6/10 AV2 cases: five generated streams and one independent key stream.
+Two generated streams (100x68 I420 and 96x64 I422) fail external decoding;
+the independent inter stream rejects its third picture, and the warp stream
+differs from the oracle. The latter two streams have exact key pictures.
+Before the final corner fix, the ignored oracle suite passed 11/13; restoration
+and 10-bit deblocking remained failing and were not re-run in that suite.
+Stable beta is blocked; the smoke result is not full conformance.
+
+## Historical close-out
+
 Date: 2026-10-30
 Scope: final verification matrix, per-unit status, robustness probes, and the
 release checklist for the AV2 v1.0.0 subset in `rustmpeg-video::av2`.
@@ -246,7 +289,7 @@ repository.
 
 Supported and verified in this close-out:
 
-- OBU/IVF/Y4M containers; 8/10/12-bit; I420/I422/I444 (I400 is covered by
+- OBU/IVF/Y4M containers; 8/10-bit plus experimental draft 12-bit; I420/I422/I444 (I400 is covered by
   the in-tree layout round trip); 64/128 superblocks; uniform tiles (1/2/4);
   intra and single-reference inter.
 - Intra: DC/directional/smooth/Paeth/MRL/DIP/filter-intra/CfL/palette/IntraBC.

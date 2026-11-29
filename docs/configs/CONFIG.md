@@ -558,7 +558,8 @@ pub struct MuxerConfig {
 
 | Option | Values | Applies to |
 | :-- | :-- | :-- |
-| Bit depth | 8, 10, 12 | VVC (`VvcEncoderOptions`, `vvc_dump`), AV2 (`EncoderConfig`) |
+| Bit depth | 8, 10, 12 | VVC (`VvcEncoderOptions`, `vvc_dump`) |
+| Bit depth | 8, 10; experimental draft 12 | AV2 (`EncoderConfig`); AV2 v1.0.0 §6.4.1 reserves 12-bit syntax |
 | Bit depth | 10, 12 | APV |
 | Bit depth | 4..=32 | FLAC |
 | Chroma layout | 4:0:0, 4:2:0, 4:2:2, 4:4:4 | VVC and AV2 |

@@ -282,7 +282,8 @@ pub fn write_seq_hdr(hdr: &SequenceHeader, pb: &mut PutBits) {
     };
     pb.put_vlc(layout_idx);
 
-    // AV2 Spec Table 6.4: bit_depth_idc = 0 (10-bit, hbd=1), 1 (8-bit, hbd=0), 2 (12-bit, hbd=2)
+    // AV2 v1.0.0 Table 6.3: bit_depth_idc 0 = 10-bit, 1 = 8-bit.
+    // Value 2 is retained only for the existing experimental draft 12-bit path.
     let coded_hbd = if hdr.hbd < 2 { hdr.hbd ^ 1 } else { hdr.hbd };
     pb.put_vlc(coded_hbd as u32);
 
@@ -1420,9 +1421,13 @@ pub fn build_default_sequence_header(
 ) -> SequenceHeader {
     let mut seq = SequenceHeader::default();
     seq.id = 0;
+    // AV2 v1.0.0 Annex A.2, Table A.1. Single-layer streams use the
+    // smallest defined profile permitting their chroma format.
     seq.profile = match (layout, bitdepth) {
         (PixelLayout::I420 | PixelLayout::I400, 8 | 10) => 0,
-        (PixelLayout::I444, 8 | 10) => 1,
+        (PixelLayout::I422, 8 | 10) => 3,
+        (PixelLayout::I444, 8 | 10) => 4,
+        // Legacy experimental 12-bit syntax; v1.0.0 reserves bit_depth_idc > 1.
         _ => 2,
     };
     seq.reduced_still_picture_header = false;
