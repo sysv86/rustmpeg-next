@@ -65,5 +65,5 @@ conformance data from dav2d (BSD-2-Clause), and the OpenEXR module from OpenEXR
 3.5.2 `OpenEXRCore` (BSD-3-Clause); see [`THIRD_PARTY.md`](THIRD_PARTY.md) and
 [`NOTICE`](NOTICE).
 
-<p align="center"><sub><!-- STATS:START -->Rust lines: 182,115 · workspace completion: 63% · unsafe: 0 · source tokens: ~1,726,684 (chars/4)<!-- STATS:END --></sub></p>
+<p align="center"><sub><!-- STATS:START -->Rust lines: 182,217 · workspace completion: 63% · unsafe: 0 · source tokens: ~1,727,578 (chars/4)<!-- STATS:END --></sub></p>
 
