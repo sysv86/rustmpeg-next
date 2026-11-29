@@ -1027,10 +1027,8 @@ fn derive_primary_ref(seq: &SequenceHeader, fh: &FrameHeader, ref_info: &[RefFra
 /// Parses a `frame_header_info()` from the current reader position.
 /// Reads one frame-level NS Wiener filter bank (`read_wienerns_filter(...,
 /// readFrameFilters = 1)`, AV2 Spec v1.0.0 §5.20.10.6).
-///
-/// The `dav2d` parser (the acceptance oracle) does not consume
-/// `wiener_ns_uv_sym` for frame filters, so this reader follows it: chroma
-/// subsets are always fully coded.
+/// Chroma uses one class, no translated PC Wiener group and optional
+/// paired coefficients (§5.20.10.6).
 fn read_wienerns_frame_filter(
     seq: &SequenceHeader,
     n_ref_frames: u8,
@@ -1051,16 +1049,14 @@ fn read_wienerns_frame_filter(
             "invalid Wiener NS class count {n_classes}"
         )));
     }
-    let mask = seq.rst_disable_mask[usize::from(plane > 0)];
-    let n_ref_filters = if mask & 1 != 0 {
-        16usize
-    } else {
-        48usize.saturating_sub(n_classes)
-    };
+    let nopcw = seq.rst_disable_mask[0] & 1 != 0;
+    let n_filters = if nopcw { 16usize } else { 64 };
+    let min_pcw = if plane == 0 && !nopcw { 16 } else { 0 };
+    let n_ref_filters = n_filters.saturating_sub(n_classes + min_pcw);
 
     // Collect reference frame filters in `RefLrWienerNs` order: the current
     // plane first, then the other chroma plane for chroma.
-    let mut ref_filters = [[0i8; 18]; 48];
+    let mut ref_filters = [[0i8; 18]; 64];
     let mut n_refs = 0usize;
     for r in 0..(n_ref_frames as usize).min(refidx.len()) {
         let slot = refidx[r];
@@ -1091,32 +1087,56 @@ fn read_wienerns_frame_filter(
         }
     }
 
-    let n_filters = if mask & 1 != 0 { 16usize } else { 64 };
-    let mut grp_cnt = [0usize; 3];
-    grp_cnt[0] = n_classes;
-    grp_cnt[1] = n_refs;
-    grp_cnt[2] = n_filters.saturating_sub(grp_cnt[0] + grp_cnt[1]);
+    let pcw_count = if plane == 0 && !nopcw {
+        n_filters.saturating_sub(n_classes + n_refs)
+    } else {
+        0
+    };
     let mut filter_refs = [0usize; 64];
-    let mut pred_grp = 2 - usize::from(grp_cnt[1] > 2);
-    let nnz_grps = 1 + usize::from(grp_cnt[1] > 0) + usize::from(grp_cnt[2] > 0);
-    let mut grp_ref_cnt = [0usize; 3];
-    for n in 0..n_classes {
-        let group = if nnz_grps == 1 || br.get_bit()? == 0 {
-            pred_grp
-        } else if nnz_grps == 2 {
-            2 - usize::from(grp_cnt[2] == 0) - pred_grp
-        } else if br.get_bit()? != 0 {
-            2 - usize::from(pred_grp == 2)
-        } else {
-            usize::from(pred_grp == 0)
-        };
-        grp_ref_cnt[group] += 1;
-        if grp_ref_cnt[group] + usize::from(group < pred_grp) > grp_ref_cnt[pred_grp] {
-            pred_grp = group;
+    let mut group_hits = [0usize; 3];
+    let predict_group = |counts: &[usize; 3]| -> usize {
+        let mut pred = 0;
+        for i in 1..3 {
+            if counts[i] > counts[pred] {
+                pred = i;
+            }
         }
-        let base = grp_cnt[0] * usize::from(group > 0) + grp_cnt[1] * usize::from(group == 2);
-        let range = if group != 0 { grp_cnt[group] } else { n + 1 };
-        filter_refs[n] = base
+        pred
+    };
+    for (n, target) in filter_refs.iter_mut().enumerate().take(n_classes) {
+        let counts = [n + 1, n_refs, pcw_count];
+        let pred = if n == 0 {
+            if n_refs > 2 {
+                1
+            } else {
+                predict_group(&counts)
+            }
+        } else {
+            predict_group(&group_hits)
+        };
+        let mut alternatives = [0usize; 2];
+        let mut len = 0;
+        for (i, &count) in counts.iter().enumerate() {
+            if i != pred && count > 0 {
+                alternatives[len] = i;
+                len += 1;
+            }
+        }
+        let group = if len == 0 || br.get_bit()? == 0 {
+            pred
+        } else if len == 1 {
+            alternatives[0]
+        } else {
+            alternatives[br.get_bit()? as usize]
+        };
+        group_hits[group] += 1;
+        let base = match group {
+            0 => 0,
+            1 => n_classes,
+            _ => n_classes + n_refs,
+        };
+        let range = counts[group];
+        *target = base
             + if range == 1 {
                 0
             } else {
@@ -1135,7 +1155,7 @@ fn read_wienerns_frame_filter(
         if r != 0 {
             if r < n_classes {
                 ref_filter = ns.filter[r - 1];
-            } else if r < n_classes + grp_cnt[1] {
+            } else if r < n_classes + n_refs {
                 ref_filter = ref_filters[r - n_classes];
             } else {
                 return Err(Av2Error::Unsupported(
@@ -1156,6 +1176,7 @@ fn read_wienerns_frame_filter(
             }
             subset = s + 1;
         }
+        let symmetric = plane > 0 && subset > 0 && br.get_bit()? != 0;
         let present: &[bool] = if plane == 0 {
             &WIENER_NS_TAPS_PRESENT_Y[subset]
         } else {
@@ -1163,17 +1184,23 @@ fn read_wienerns_frame_filter(
         };
         let min = &WIENER_NS_TAPS_MIN[usize::from(plane > 0)];
         let k = &WIENER_NS_TAPS_K[usize::from(plane > 0)];
-        for j in 0..n_coeffs {
-            if !present[j] {
-                continue;
-            }
-            let low = min[j] as i32;
-            let mx = 1u32 << k[j];
-            let v =
+        let mut j = 0;
+        while j < n_coeffs {
+            let v = if present[j] {
+                let low = min[j] as i32;
+                let mx = 1u32 << k[j];
                 br.get_bits_subexp_u((ref_filter[j] as i32 - low) as u32, mx, k[j] as i32 - 3)?
                     as i32
-                    + low;
+                    + low
+            } else {
+                0
+            };
             ns.filter[n][j] = v as i8;
+            if symmetric && j >= 6 {
+                ns.filter[n][j + 1] = v as i8;
+                j += 1;
+            }
+            j += 1;
         }
     }
     Ok(())
@@ -1900,10 +1927,10 @@ pub fn parse_frame_header(
                             fh.restoration.planes[p].ns.num_classes = rpd.num_classes;
                             fh.restoration.planes[p].ns.filter = rpd.filter;
                         } else {
-                            let idx = br.get_bits(3)? as u8;
+                            let idx = if p == 0 { br.get_bits(3)? as u8 } else { 0 };
                             fh.restoration.planes[p].ns.num_classes_idx = idx;
                             fh.restoration.planes[p].ns.num_classes =
-                                1 + idx + idx.saturating_sub(3) + 2 * idx.saturating_sub(5);
+                                [1, 2, 3, 4, 6, 8, 12, 16][idx as usize];
                         }
                     } else {
                         fh.restoration.planes[p].ns.num_classes_idx = 0;

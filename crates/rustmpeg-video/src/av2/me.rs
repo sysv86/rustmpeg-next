@@ -395,11 +395,7 @@ pub fn mc_predict_block<BD: BitDepth>(
     mv_x_q16: i32,
     filter: usize,
 ) {
-    let mv = MvXY {
-        y: (mv_y_q16 / 2) as i16,
-        x: (mv_x_q16 / 2) as i16,
-    };
-    interpolate_subpel_block(
+    interpolate_subpel_block_q16(
         bd,
         ref_data,
         ref_stride,
@@ -409,7 +405,8 @@ pub fn mc_predict_block<BD: BitDepth>(
         by_px,
         bw,
         bh,
-        mv,
+        mv_y_q16,
+        mv_x_q16,
         filter,
         dst,
         dst_off,
@@ -436,10 +433,62 @@ pub fn interpolate_subpel_block<BD: BitDepth>(
     dst_off: usize,
     dst_stride: usize,
 ) {
-    let int_x = bx_px + ((mv.x as i32) >> 3);
-    let int_y = by_px + ((mv.y as i32) >> 3);
-    let sub_x = ((mv.x as i32) & 7) << 1; // 0..15 in 1/16-pel table index
-    let sub_y = ((mv.y as i32) & 7) << 1;
+    interpolate_subpel_block_q16(
+        bd,
+        ref_data,
+        ref_stride,
+        ref_w,
+        ref_h,
+        bx_px,
+        by_px,
+        bw,
+        bh,
+        i32::from(mv.y) * 2,
+        i32::from(mv.x) * 2,
+        filter_type,
+        dst,
+        dst_off,
+        dst_stride,
+    );
+}
+
+/// Selects the per-axis interpolation kernel, including the four-tap variants
+/// required by AV2 v1.0.0 §7.13.3.18 for prediction dimensions <= 4.
+fn subpel_filter(filter: usize, extent: usize, phase: i32) -> [i8; 8] {
+    if phase == 0 {
+        return [0, 0, 0, 64, 0, 0, 0, 0];
+    }
+    let filter = match (filter.min(5), extent <= 4) {
+        (0 | 2, true) => 4,
+        (1, true) => 5,
+        (filter, _) => filter,
+    };
+    MC_SUBPEL_FILTERS[filter][phase as usize - 1]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interpolate_subpel_block_q16<BD: BitDepth>(
+    bd: BD,
+    ref_data: &[BD::Pixel],
+    ref_stride: usize,
+    ref_w: usize,
+    ref_h: usize,
+    bx_px: i32,
+    by_px: i32,
+    bw: usize,
+    bh: usize,
+    mv_y_q16: i32,
+    mv_x_q16: i32,
+    filter_type: usize,
+    dst: &mut [BD::Pixel],
+    dst_off: usize,
+    dst_stride: usize,
+) {
+    // §7.13.3.17: chroma can have odd 1/16-sample phases after subsampling.
+    let int_x = bx_px + (mv_x_q16 >> 4);
+    let int_y = by_px + (mv_y_q16 >> 4);
+    let sub_x = mv_x_q16 & 15;
+    let sub_y = mv_y_q16 & 15;
 
     let max_x = (ref_w as i32 - 1).max(0);
     let max_y = (ref_h as i32 - 1).max(0);
@@ -474,17 +523,8 @@ pub fn interpolate_subpel_block<BD: BitDepth>(
         return;
     }
 
-    let flt = &MC_SUBPEL_FILTERS[filter_type.min(2)];
-    let fx = if sub_x > 0 {
-        flt[(sub_x - 1) as usize]
-    } else {
-        [0, 0, 0, 64, 0, 0, 0, 0]
-    };
-    let fy = if sub_y > 0 {
-        flt[(sub_y - 1) as usize]
-    } else {
-        [0, 0, 0, 64, 0, 0, 0, 0]
-    };
+    let fx = subpel_filter(filter_type, bw, sub_x);
+    let fy = subpel_filter(filter_type, bh, sub_y);
 
     // Horizontal pass with 7 extra rows (3 above, 4 below) for vertical 8-tap convolution.
     // The normative filters sum to 128 (`FILTER_BITS = 7`); `MC_SUBPEL_FILTERS`
@@ -803,14 +843,10 @@ pub fn mc_predict_block_prep<BD: BitDepth>(
     mv_x_q16: i32,
     filter_type: usize,
 ) {
-    let mv = MvXY {
-        y: (mv_y_q16 / 2) as i16,
-        x: (mv_x_q16 / 2) as i16,
-    };
-    let int_x = bx_px + (mv.x as i32) / 8;
-    let int_y = by_px + (mv.y as i32) / 8;
-    let sub_x = ((mv.x as i32) & 7) << 1;
-    let sub_y = ((mv.y as i32) & 7) << 1;
+    let int_x = bx_px + (mv_x_q16 >> 4);
+    let int_y = by_px + (mv_y_q16 >> 4);
+    let sub_x = mv_x_q16 & 15;
+    let sub_y = mv_y_q16 & 15;
 
     let max_x = (ref_w - 1).max(0);
     let max_y = (ref_h - 1).max(0);
@@ -830,17 +866,8 @@ pub fn mc_predict_block_prep<BD: BitDepth>(
         return;
     }
 
-    let flt = &MC_SUBPEL_FILTERS[filter_type.min(2)];
-    let fx = if sub_x > 0 {
-        flt[(sub_x - 1) as usize]
-    } else {
-        [0, 0, 0, 64, 0, 0, 0, 0]
-    };
-    let fy = if sub_y > 0 {
-        flt[(sub_y - 1) as usize]
-    } else {
-        [0, 0, 0, 64, 0, 0, 0, 0]
-    };
+    let fx = subpel_filter(filter_type, bw, sub_x);
+    let fy = subpel_filter(filter_type, bh, sub_y);
 
     let sh_h = 6 - intermediate_bits;
     let rnd_h = 1 << (sh_h - 1);
@@ -1081,5 +1108,99 @@ mod tests {
             4,
         );
         assert_eq!(dst[1], 1, "normative rounding expected 1, got {dst:?}");
+    }
+
+    #[test]
+    fn chroma_motion_preserves_signed_sixteenth_sample_phases() {
+        use crate::av2::pixel::BitDepth8;
+        let mut reference = [0u8; 16 * 16];
+        for row in reference.chunks_exact_mut(16) {
+            row[5] = 255;
+        }
+        let mut output = [0u8; 8 * 8];
+        let mut prepared = [0i32; 8 * 8];
+        for (x, phase, expected, expected_prep) in [(4, 1, 16, 255), (5, -1, 251, 4016)] {
+            mc_predict_block(
+                BitDepth8,
+                &mut output,
+                0,
+                8,
+                &reference,
+                16,
+                16,
+                16,
+                x,
+                4,
+                8,
+                8,
+                0,
+                phase,
+                0,
+            );
+            mc_predict_block_prep(
+                BitDepth8,
+                &mut prepared,
+                &reference,
+                16,
+                16,
+                16,
+                x,
+                4,
+                8,
+                8,
+                0,
+                phase,
+                0,
+            );
+            assert_eq!(output[0], expected);
+            assert_eq!(prepared[0], expected_prep);
+        }
+    }
+
+    #[test]
+    fn subpel_filter_uses_four_taps_only_on_short_axis() {
+        use crate::av2::pixel::BitDepth8;
+        let mut reference = [0u8; 16 * 16];
+        for row in reference.chunks_exact_mut(16) {
+            row[2] = 255;
+        }
+        let mut output = [0u8; 8 * 8];
+        let mut prepared = [0i32; 8 * 8];
+        for (width, expected, expected_prep) in [(4, 0, 0), (8, 4, 64)] {
+            mc_predict_block(
+                BitDepth8,
+                &mut output,
+                0,
+                8,
+                &reference,
+                16,
+                16,
+                16,
+                4,
+                4,
+                width,
+                8,
+                0,
+                1,
+                0,
+            );
+            mc_predict_block_prep(
+                BitDepth8,
+                &mut prepared,
+                &reference,
+                16,
+                16,
+                16,
+                4,
+                4,
+                width,
+                8,
+                0,
+                1,
+                0,
+            );
+            assert_eq!(output[0], expected);
+            assert_eq!(prepared[0], expected_prep);
+        }
     }
 }

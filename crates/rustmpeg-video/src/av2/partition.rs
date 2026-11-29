@@ -441,10 +441,10 @@ pub fn partition_subsize(bs: BlockSize, bp: BlockPartition) -> Option<BlockSize>
         // 3-way horizontal (H3): outer quarter-height sub-blocks
         // (`Partition_Subsize` column 1, AV2 Spec v1.0.0 §5.20.3.2).
         BlockPartition::H3 => Some(match bs {
-            Bs8x16 => Bs8x8,
-            Bs16x16 => Bs16x8,
+            Bs8x16 => Bs8x4,
+            Bs16x16 => Bs16x4,
             Bs16x32 => Bs16x8,
-            Bs32x16 => Bs32x8,
+            Bs32x16 => Bs32x4,
             Bs32x32 => Bs32x8,
             Bs32x64 => Bs32x16,
             Bs64x32 => Bs64x8,
@@ -456,9 +456,9 @@ pub fn partition_subsize(bs: BlockSize, bp: BlockPartition) -> Option<BlockSize>
         // 3-way vertical (V3): outer quarter-width sub-blocks
         // (`Partition_Subsize` column 1, AV2 Spec v1.0.0 §5.20.3.2).
         BlockPartition::V3 => Some(match bs {
-            Bs16x8 => Bs8x8,
-            Bs16x16 => Bs8x16,
-            Bs16x32 => Bs8x32,
+            Bs16x8 => Bs4x8,
+            Bs16x16 => Bs4x16,
+            Bs16x32 => Bs4x32,
             Bs32x16 => Bs8x16,
             Bs32x32 => Bs8x32,
             Bs32x64 => Bs8x64,
@@ -792,6 +792,13 @@ pub fn ext_selection_allowed(
 /// 4x4 block always subsamples to 4x4.
 fn plane_residual_size_valid(bs: BlockSize, ss_x: bool, ss_y: bool) -> bool {
     use BlockSize::*;
+    // Subsampled_Size has explicit invalid entries even where the
+    // geometric half-size is otherwise a defined block (§5.20.7.26).
+    if (ss_x && !ss_y && matches!(bs, Bs64x128 | Bs8x64))
+        || (!ss_x && ss_y && matches!(bs, Bs128x64 | Bs64x8))
+    {
+        return false;
+    }
     let b_dim = BLOCK_DIMENSIONS[bs as usize];
     let (mut w4, mut h4) = (b_dim[0] as usize, b_dim[1] as usize);
     if bs != Bs4x4 {
@@ -816,6 +823,7 @@ fn plane_residual_size_valid(bs: BlockSize, ss_x: bool, ss_y: bool) -> bool {
             (false, false) => {}
         }
     }
+    // The normative sizes supported by this implementation (through 128x128).
     matches!(
         (w4, h4),
         (1, 1)
@@ -838,21 +846,12 @@ fn plane_residual_size_valid(bs: BlockSize, ss_x: bool, ss_y: bool) -> bool {
             | (4, 1)
             | (2, 8)
             | (8, 2)
-            | (1, 8)
-            | (8, 1)
             | (4, 16)
             | (16, 4)
-            | (8, 32)
-            | (32, 8)
-            | (16, 64)
-            | (64, 16)
-            | (4, 32)
-            | (32, 4)
-            | (8, 64)
-            | (64, 8)
-            | (32, 64)
-            | (64, 32)
-            | (64, 64)
+            | (1, 8)
+            | (8, 1)
+            | (2, 16)
+            | (16, 2)
     )
 }
 
@@ -921,7 +920,10 @@ pub fn is_partition_allowed(
     let chroma_offset = chroma_offset
         || (cfg.has_chroma
             && is_chroma_offset_for_partition(bp, bs, cfg.subsampling_x, cfg.subsampling_y));
-    if cfg.has_chroma && !plane_residual_size_valid(sub, cfg.subsampling_x, cfg.subsampling_y) {
+    if cfg.has_chroma
+        && !chroma_offset
+        && !plane_residual_size_valid(sub, cfg.subsampling_x, cfg.subsampling_y)
+    {
         return false;
     }
     if bp == BlockPartition::None {
@@ -1121,6 +1123,18 @@ mod tests {
     #[test]
     fn partition_subsize_follows_the_specification() {
         assert_eq!(
+            partition_subsize(BlockSize::Bs16x16, BlockPartition::H3),
+            Some(BlockSize::Bs16x4)
+        );
+        assert_eq!(
+            partition_subsize(BlockSize::Bs16x16, BlockPartition::V3),
+            Some(BlockSize::Bs4x16)
+        );
+        assert_eq!(
+            partition_subsize(BlockSize::Bs16x32, BlockPartition::V3),
+            Some(BlockSize::Bs4x32)
+        );
+        assert_eq!(
             partition_subsize(BlockSize::Bs64x64, BlockPartition::H),
             Some(BlockSize::Bs64x32)
         );
@@ -1187,6 +1201,17 @@ mod tests {
             partition_subsize(BlockSize::Bs4x4, BlockPartition::H3),
             None
         );
+    }
+
+    #[test]
+    fn subsampled_size_invalid_entries_follow_the_table() {
+        use BlockSize::*;
+        assert!(!plane_residual_size_valid(Bs8x64, true, false));
+        assert!(!plane_residual_size_valid(Bs64x128, true, false));
+        assert!(!plane_residual_size_valid(Bs64x8, false, true));
+        assert!(!plane_residual_size_valid(Bs128x64, false, true));
+        assert!(plane_residual_size_valid(Bs8x64, true, true));
+        assert!(plane_residual_size_valid(Bs16x64, true, false));
     }
 
     #[test]
@@ -1372,32 +1397,32 @@ mod tests {
     }
 
     #[test]
-    fn extended_subsize_tables_match_the_reference_tables() {
+    fn extended_subsize_tables_match_quarter_and_eighth_geometry() {
         // `Partition_Subsize` quarter column (H3/V3) and eighth column
-        // (H4A/B, V4A/B), cross-checked with `dav2d` `decode.c` `subb`.
+        // (H4A/B, V4A/B).
         assert_eq!(
             partition_subsize(BlockSize::Bs32x16, BlockPartition::H3),
-            Some(BlockSize::Bs32x8)
+            Some(BlockSize::Bs32x4)
         );
         assert_eq!(
             partition_subsize(BlockSize::Bs16x16, BlockPartition::H3),
-            Some(BlockSize::Bs16x8)
+            Some(BlockSize::Bs16x4)
         );
         assert_eq!(
             partition_subsize(BlockSize::Bs8x16, BlockPartition::H3),
-            Some(BlockSize::Bs8x8)
+            Some(BlockSize::Bs8x4)
         );
         assert_eq!(
             partition_subsize(BlockSize::Bs16x32, BlockPartition::V3),
-            Some(BlockSize::Bs8x32)
+            Some(BlockSize::Bs4x32)
         );
         assert_eq!(
             partition_subsize(BlockSize::Bs16x16, BlockPartition::V3),
-            Some(BlockSize::Bs8x16)
+            Some(BlockSize::Bs4x16)
         );
         assert_eq!(
             partition_subsize(BlockSize::Bs16x8, BlockPartition::V3),
-            Some(BlockSize::Bs8x8)
+            Some(BlockSize::Bs4x8)
         );
         assert_eq!(
             partition_subsize(BlockSize::Bs64x32, BlockPartition::H4A),

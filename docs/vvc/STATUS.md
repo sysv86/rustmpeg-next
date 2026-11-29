@@ -1,6 +1,39 @@
 # H.266 / VVC Implementation Status (`rustmpeg-video::vvc`)
 
-## Video stabilization wave (2026-11-29)
+## Video stabilization wave 2 (2026-11-29)
+
+The five-picture independent `d_ra8` stream is now **byte-exact** against
+VTM 24.0 and VVdeC 3.3.0-dev (122,880 bytes, SHA-256
+`a809058b0f96d5313b39f3904a4ed2a82b2d243a7e9f517e8d6c8da9c77dcf23`).
+GPM uses one rounding of the internal-precision weighted prediction;
+SBT handles residual-free chroma transform regions; DMVR clips chroma
+interpolation taps to the original motion-vector reference region. SAO
+diagonal-neighbour bounds and ALF fixed-filter set/class indexing (Table 48)
+were corrected after reproducing two panics on a valid 10-bit 4:2:2 stream.
+
+The general coding-tree path now stores native-depth reference planes in a
+private DPB and resolves active short-term RPL entries cumulatively by POC
+(H.266 §8.3.2). No downconversion to 8-bit or public RefFrame API change.
+Five flat VTM 10-bit inter probes (RA, LD and LDP with and without AUD) are
+byte-exact against both oracles, five pictures each. A textured RA10 probe
+outputs five pictures but differs by 97,937 bytes. More complex RA10, LD10
+and LDP10 advance past missing references but fail CABAC termination.
+The example access-unit splitter now recognizes embedded picture headers in
+consecutive VCL NAL units, fixing no-AUD LD/LDP frame counts. Both previously
+truncated streams decode all five pictures and match VTM and VVdeC.
+
+Independent matrix before the typed-DPB change: 138 file runs representing
+113 unique streams; 99 unique dual-oracle exact, one VTM-only 12-bit exact,
+13 rejected. The existing 125-file subset retains its 122 dual-oracle exact,
+two VTM-only exact (one duplicated 12-bit stream), and one BDPCM rejection
+with the typed DPB. The 246 malformed-input sweep found zero panics, signals
+or timeouts; 146 rejected and 100 accepted, not evidence that accepted
+mutations are valid. The expanded smoke runner passes all 11 VVC cases,
+including `d_ra8`; its 12-bit row is VTM-only. Full VVC remains blocked by
+CABAC, partition/geometry restrictions, and non-exact textured inter.
+No stable-beta claim or new third-party implementation-source reuse.
+
+## Historical wave 1 (2026-11-29)
 
 Independent VTM 24.0 and VVdeC 3.3.0-dev outputs for `d_ra8` match each other.
 The decoder now uses sample-indexed chroma CU modes, joint-tree intra/CIIP

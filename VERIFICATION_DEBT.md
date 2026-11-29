@@ -1,13 +1,15 @@
 # Verification Debt (`rustmpeg-next` H.266/VVC)
 
-## Stabilization wave (2026-11-29)
+## Stabilization wave 2 (2026-11-29)
 
-See [the latest VVC status](docs/vvc/STATUS.md#video-stabilization-wave-2026-11-29)
-for measured improvements, normative references and the ALF error regression.
-`d_ra8` is still a failure: all luma samples match, but 659 chroma samples
-differ from VTM 24.0 and VVdeC 3.3.0-dev. The older full-matrix counts below
-are historical; this wave ran the new differential smoke matrix, not that full
-matrix. The general decoder is not stable beta.
+See [the latest VVC status](docs/vvc/STATUS.md#video-stabilization-wave-2-2026-11-29)
+for the verified matrix, native-depth DPB and robustness results. `d_ra8`
+now matches VTM and VVdeC in all five pictures. Remaining blockers include
+complex inter CABAC termination, textured 10-bit inter reconstruction,
+BDPCM and chroma/CTU geometry restrictions. The example access-unit
+splitter now handles the tested streams without AUD. The 125-file and 138-file results are scoped differential
+checks, not the historical full matrix below. The general decoder is not
+stable beta. The following sections are historical snapshots.
 
 ## Current verification baseline (commit `862baa1`)
 

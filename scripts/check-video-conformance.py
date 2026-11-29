@@ -133,8 +133,13 @@ def av2_cases(experimental):
         ("lossless", Format(64, 64), 3, 0, ()),
         ("edge", Format(100, 68), 3, 20, ()),
         ("10bit", Format(96, 64, 10), 3, 100, ()),
+        ("deblock-10bit", Format(256, 192, 10), 3, 100, (0, 0, 1, 0, 0, 0, 0, 0, 0, 0)),
         ("422", Format(96, 64, 8, "422"), 3, 100, ()),
         ("444", Format(64, 64, 10, "444"), 3, 100, ()),
+        ("odd-420", Format(65, 65), 1, 100, ()),
+        ("odd-422", Format(65, 65, 8, "422"), 1, 100, ()),
+        ("odd-444", Format(65, 65, 8, "444"), 1, 100, ()),
+        ("restoration-chroma", Format(128, 96), 3, 100, (0, 0, 0, 0, 0, 0, "chroma", 0, 0, 0)),
         ("filters-inter", Format(128, 96), 3, 100, (0, 0, 1, 1, 1, 1, "switch", 1, 1, 1)),
         ("tiles", Format(128, 128), 3, 100, (1, 1, 1, 0, 0, 0, 0, 1, 1, 0)),
     ]
@@ -161,6 +166,7 @@ def vvc_cases():
 
 def check_av2(args, directory, case=None, source=None):
     output = directory / "ours.y4m"
+    passes, failures = [], []
     if case:
         _, fmt, count, qp, tools = case
         tc, tr, deblock, cdef, ccso, gdf, rst, newmv, switch, compound = tools or (0,) * 10
@@ -172,9 +178,16 @@ def check_av2(args, directory, case=None, source=None):
         run(directory, "encode", command, args.timeout)
     else:
         fmt = count = recon = None
+    decode_attempted = False
+    decode_ok = False
     if fmt is not None:
-        run(directory, "decode", [args.examples / "av2_decode", source, output, fmt.depth], args.timeout)
-        compare_y4m(output, recon, fmt, count)
+        decode_attempted = True
+        try:
+            run(directory, "decode", [args.examples / "av2_decode", source, output, fmt.depth], args.timeout)
+            decode_ok = True
+            compare_y4m(output, recon, fmt, count)
+        except (OSError, ValueError, KeyError) as exc:
+            failures.append(f"local decode/reconstruction: {exc}")
 
     dav = directory / "dav2d.y4m"
     avm = directory / "avmdec.y4m"
@@ -182,7 +195,6 @@ def check_av2(args, directory, case=None, source=None):
                                 "--threads", 1, "--framedelay", 1, "--strict", 1, "-q"])]
     if args.avmdec and (fmt is None or fmt.depth <= 10):
         commands.append(("avmdec", avm, [args.avmdec, "--threads=1", "-o", avm, source]))
-    passes, failures = [], []
     for name, oracle, command in commands:
         try:
             run(directory, name, command, args.timeout)
@@ -195,15 +207,27 @@ def check_av2(args, directory, case=None, source=None):
             if oracle_format.depth > 10 and not args.experimental_av2_12bit:
                 raise ValueError("12-bit is outside AV2 v1.0.0 (Table 6.3)")
             if fmt is None:
-                run(directory, "decode", [args.examples / "av2_decode", source, output,
-                                          oracle_format.depth], args.timeout)
                 fmt = oracle_format
-            compare_y4m(output, oracle, fmt, count)
-            if recon is not None:
-                compare_y4m(recon, oracle, fmt, count)
-            passes.append(f"{name} exact")
         except (OSError, ValueError, KeyError) as exc:
             failures.append(f"{name} comparison failed: {exc}")
+            continue
+        if not decode_attempted:
+            decode_attempted = True
+            try:
+                run(directory, "decode", [args.examples / "av2_decode", source, output,
+                                          fmt.depth], args.timeout)
+                decode_ok = True
+            except (OSError, ValueError) as exc:
+                failures.append(f"local decode: {exc}")
+        for label, candidate in (("decoder", output if decode_ok else None),
+                                 ("encoder", recon)):
+            if candidate is None:
+                continue
+            try:
+                compare_y4m(candidate, oracle, fmt, count)
+                passes.append(f"{name} {label} exact")
+            except (OSError, ValueError, KeyError) as exc:
+                failures.append(f"{name} {label}: {exc}")
     if failures:
         raise ValueError("; ".join(passes + failures))
     if fmt.depth > 10:

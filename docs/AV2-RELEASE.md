@@ -1,6 +1,44 @@
 # AV2 release close-out (units 1–13)
 
-## Normative profile correction (2026-11-29)
+## Stabilization wave 2 (2026-11-29)
+
+The independent smoke runner now compares the encoder reconstruction and the
+local decoder separately against both dav2d `cef3280` and AVM `e0e3aa8`, even
+when one local path fails. All 12 generated AV2 cases pass, including odd
+65x65 pictures in I420/I422/I444, 10-bit I444, chroma restoration and tiles.
+Two of three independently AVM-generated streams pass (key and non-warp inter).
+The third, warped inter, remains non-exact. The combined AV2/VVC smoke matrix
+passes 25/26 cases; this is not exhaustive conformance.
+
+- Partition sizes and subsampled residual geometry follow v1.0.0 §6.11.4 and
+  §5.20.3.2. An additional 27 single-picture size/chroma combinations match
+  dav2d, including non-superblock-aligned and odd dimensions.
+- Signed chroma interpolation phases, shared chroma prediction per luma leaf,
+  and reference CDF retention and adaptation-counter decay (§7.5) repair the
+  independent three-picture non-warp inter stream: all samples match.
+- Frame-level chroma restoration syntax follows §5.18.7.11 and §5.20.10.6:
+  chroma class count, filter-group selection, and paired coefficient symmetry.
+  All 28 three-picture restoration configurations match dav2d and AVM.
+- The extended 4x4 warp kernel implements unscaled §7.13.3.20, with the
+  normative 65-phase six-tap `Ext_Warped_Filters` table from §9.5 (official
+  AOMedia AV2 v1.0.0 specification, no new implementation-source reuse).
+  Small chroma blocks are bounded to their own output rectangle. Invalid
+  shear can use the extended kernel; scaled warp and averaged reference
+  CDFs return explicit unsupported errors.
+
+The warp stream now decodes all three pictures, but the second and third
+have 15,886 and 70,152 differing samples respectively against both oracles.
+Warp parameter derivation and syntax remain open. The ignored oracle suite initially
+passed 13/14 tests, including the new external non-warp CDF regression;
+the remaining 10-bit deblocking regression (18 chroma samples in the
+second picture of 256x192 I420 QP 100) was subsequently fixed by the
+zero-threshold early return in §7.17.7.2. All 14 ignored AV2 oracle tests now pass, including experimental 12-bit
+deblocking comparisons. The 12-bit draft comparisons remain outside
+v1.0.0. `scripts/generate-av2-oracle-fixtures.py` regenerates the three
+independent input streams; their IVF SHA-256 digests were identical to the
+original probes. No stable-beta designation is made.
+
+## Historical wave 1: normative profile correction (2026-11-29)
 
 The final **AV2 Bitstream & Decoding Process Specification v1.0.0** (28 May
 2026), §6.4.1 Table 6.3 and Annex A.2 Table A.1, defines only 8- and 10-bit

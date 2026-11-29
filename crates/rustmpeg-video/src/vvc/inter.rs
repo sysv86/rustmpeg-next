@@ -530,6 +530,101 @@ impl DecodedPictureBuffer {
     }
 }
 
+/// Native-depth reconstructed picture for the general coding tree. Shared
+/// ownership keeps RPL and collocated-picture views from copying sample planes.
+/// H.266 §8.3.2–3: reference pictures contain the filtered reconstruction.
+#[derive(Debug)]
+pub(crate) struct GeneralRefFrame {
+    pub poc: i32,
+    pub is_long_term: bool,
+    pub y: Plane16,
+    pub u: Plane16,
+    pub v: Plane16,
+    pub ref_pocs: [Vec<i32>; 2],
+    pub mv_grid: MotionFieldGrid,
+}
+
+pub(crate) type GeneralRef = std::sync::Arc<GeneralRefFrame>;
+
+/// Private native-depth DPB; the public 8-bit subset API remains unchanged.
+#[derive(Debug)]
+pub(crate) struct GeneralDpb {
+    frames: Vec<GeneralRef>,
+    max_size: usize,
+}
+
+impl GeneralDpb {
+    pub(crate) fn new(max_size: usize) -> Self {
+        Self {
+            frames: Vec::new(),
+            max_size: max_size.max(1),
+        }
+    }
+
+    pub(crate) fn set_capacity(&mut self, max_size: usize) {
+        self.max_size = max_size.max(1);
+        let excess = self.frames.len().saturating_sub(self.max_size);
+        self.frames.drain(..excess);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+    }
+
+    pub(crate) fn insert(&mut self, frame: GeneralRefFrame) {
+        let frame = std::sync::Arc::new(frame);
+        if let Some(index) = self.frames.iter().position(|f| f.poc == frame.poc) {
+            self.frames[index] = frame;
+            return;
+        }
+        if self.frames.len() >= self.max_size {
+            self.frames.remove(0);
+        }
+        self.frames.push(frame);
+    }
+
+    /// H.266 §8.3.2 Eq. (209): each STRP delta is relative to the preceding
+    /// STRP POC, or the current POC for the first entry. Never silently replace
+    /// a missing active reference with another picture. LTRP marking and MSB
+    /// cycle syntax are not supported by this general-tree path yet.
+    pub(crate) fn active_list(
+        &self,
+        curr_poc: i32,
+        rpl: &VvcRefPicListStruct,
+        active: u8,
+    ) -> Result<Vec<GeneralRef>, super::VvcError> {
+        let active = usize::from(active);
+        if active > rpl.entries.len() {
+            return Err(super::VvcError::Bitstream(
+                "active reference count exceeds RPL".into(),
+            ));
+        }
+        let mut list = Vec::with_capacity(active);
+        let mut base = curr_poc;
+        for entry in rpl.entries.iter().take(active) {
+            let VvcRefPicEntry::ShortTerm { delta_poc } = *entry else {
+                return Err(super::VvcError::Unsupported(
+                    "general-tree long-term references",
+                ));
+            };
+            base = base
+                .checked_add(delta_poc)
+                .ok_or_else(|| super::VvcError::Bitstream("reference POC overflow".into()))?;
+            let frame = self
+                .frames
+                .iter()
+                .find(|frame| frame.poc == base)
+                .ok_or_else(|| {
+                    super::VvcError::Bitstream(format!(
+                        "missing active reference POC {base} (current POC {curr_poc})"
+                    ))
+                })?;
+            list.push(std::sync::Arc::clone(frame));
+        }
+        Ok(list)
+    }
+}
+
 /// History-based Motion Vector Prediction (HMVP) FIFO table (H.266 §8.5.2.6).
 #[derive(Debug, Clone, Default)]
 pub struct HmvpTable {
@@ -1070,6 +1165,52 @@ pub fn interpolate_chroma_block_420(
     luma_mv: Mv,
     bi: bool,
 ) -> Vec<i32> {
+    interpolate_chroma_block_420_dmvr(ref_plane, cx, cy, cw, ch, luma_mv, bi, None)
+}
+
+/// H.266 §8.5.6.3.1 and §8.5.6.3.4, Eq. (944)–(945): DMVR
+/// bounds chroma reference taps to the original motion-vector subblock,
+/// extended by one sample above/left and two below/right.
+fn chroma_dmvr_tap_bounds(
+    cx: isize,
+    cy: isize,
+    cw: usize,
+    ch: usize,
+    base_mv: Option<Mv>,
+    sub_width: usize,
+    sub_height: usize,
+) -> impl Fn(isize, isize) -> (isize, isize) {
+    let origin = base_mv.map(|mv| {
+        (
+            cx + ((mv.hor * 2 / sub_width as i32) >> 5) as isize,
+            cy + ((mv.ver * 2 / sub_height as i32) >> 5) as isize,
+        )
+    });
+    move |x, y| match origin {
+        Some((bx, by)) => (
+            x.clamp(bx - 1, bx + cw as isize + 1),
+            y.clamp(by - 1, by + ch as isize + 1),
+        ),
+        None => (x, y),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interpolate_chroma_block_420_dmvr(
+    ref_plane: &Plane,
+    cx: isize,
+    cy: isize,
+    cw: usize,
+    ch: usize,
+    luma_mv: Mv,
+    bi: bool,
+    base_mv: Option<Mv>,
+) -> Vec<i32> {
+    let bound = chroma_dmvr_tap_bounds(cx, cy, cw, ch, base_mv, 2, 2);
+    let get_p = |x, y| {
+        let (x, y) = bound(x, y);
+        sample_clamped(ref_plane, x, y)
+    };
     let int_x = cx + ((luma_mv.hor >> 5) as isize);
     let int_y = cy + ((luma_mv.ver >> 5) as isize);
     let frac_x = (luma_mv.hor & 31) as usize;
@@ -1081,7 +1222,7 @@ pub fn interpolate_chroma_block_420(
     if frac_x == 0 && frac_y == 0 {
         for y in 0..ch {
             for x in 0..cw {
-                let s = sample_clamped(ref_plane, int_x + x as isize, int_y + y as isize);
+                let s = get_p(int_x + x as isize, int_y + y as isize);
                 out[y * cw + x] = if bi {
                     (s << head_room) - IF_INTERNAL_OFFS
                 } else {
@@ -1110,7 +1251,7 @@ pub fn interpolate_chroma_block_420(
                 let px = int_x + x as isize;
                 let mut sum = 0i32;
                 for k in 0..4 {
-                    sum += sample_clamped(ref_plane, px - 1 + k as isize, py) * c[k];
+                    sum += get_p(px - 1 + k as isize, py) * c[k];
                 }
                 let val = (sum + offset) >> shift;
                 out[y * cw + x] = if bi { val } else { val.clamp(0, 255) };
@@ -1137,7 +1278,7 @@ pub fn interpolate_chroma_block_420(
                 let px = int_x + x as isize;
                 let mut sum = 0i32;
                 for k in 0..4 {
-                    sum += sample_clamped(ref_plane, px, py - 1 + k as isize) * c[k];
+                    sum += get_p(px, py - 1 + k as isize) * c[k];
                 }
                 let val = (sum + offset) >> shift;
                 out[y * cw + x] = if bi { val } else { val.clamp(0, 255) };
@@ -1159,7 +1300,7 @@ pub fn interpolate_chroma_block_420(
             let px = int_x + x as isize;
             let mut sum = 0i32;
             for k in 0..4 {
-                sum += sample_clamped(ref_plane, px - 1 + k as isize, py) * cx_f[k];
+                sum += get_p(px - 1 + k as isize, py) * cx_f[k];
             }
             tmp[y * cw + x] = (sum + offset1) >> shift1;
         }
@@ -1977,8 +2118,9 @@ pub fn derive_gpm_params_table() -> [GeoParam; 64] {
     table
 }
 
-/// Blend two uni-predicted blocks `pred0` and `pred1` of size `(w, h)` using
-/// Geometric Partitioning Mode (`split_dir` in `0..64`).
+/// Blend two sample-domain 8-bit prediction blocks of size `(w, h)` using
+/// Geometric Partitioning Mode (`split_dir` in `0..64`). The decoder uses
+/// `predict_gpm_internal` instead to retain interpolation precision.
 ///
 /// Normative source: ITU-T Rec. H.266 §8.5.7 (PDF pp. 383–390, Tables 36–38);
 /// VTM `Rom.cpp:647-700`, `InterpolationFilter.cpp:740-810`.
@@ -1991,6 +2133,43 @@ pub fn predict_gpm_block(
     _is_luma: bool,
     scale_x: usize,
     scale_y: usize,
+) -> Vec<i32> {
+    gpm_blend(pred0, pred1, w, h, split_dir, scale_x, scale_y, 0, 0, 8)
+}
+
+/// GPM blending of centered internal-precision interpolation samples.
+/// H.266 §8.5.7.2 Eq. (1001), (1002), (1016): round and clip only after
+/// weighting both predictions. Internal interpolation subtracts its midpoint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_gpm_internal(
+    pred0: &[i32],
+    pred1: &[i32],
+    w: usize,
+    h: usize,
+    split_dir: u8,
+    scale_x: usize,
+    scale_y: usize,
+    bit_depth: u8,
+) -> Vec<i32> {
+    let head_room = (14 - i32::from(bit_depth)).max(2);
+    let midpoint = 1 << (i32::from(bit_depth) + head_room - 1);
+    gpm_blend(
+        pred0, pred1, w, h, split_dir, scale_x, scale_y, head_room, midpoint, bit_depth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gpm_blend(
+    pred0: &[i32],
+    pred1: &[i32],
+    w: usize,
+    h: usize,
+    split_dir: u8,
+    scale_x: usize,
+    scale_y: usize,
+    head_room: i32,
+    midpoint: i32,
+    bit_depth: u8,
 ) -> Vec<i32> {
     // Reproduce VTM's GPM weights (`initGeoTemplate` builds one mask per
     // angle2mask value using the first angle 0..8 that maps to it, and
@@ -2037,8 +2216,11 @@ pub fn predict_gpm_block(
             let weight_idx = sx_i * GEO_DIS[base_dx] + lookup_y - rho;
             let w0 = ((32 + weight_idx + 4) >> 3).clamp(0, 8);
             let w1 = 8 - w0;
-            out[y * w + x] =
-                ((w0 * pred0[y * w + x] + w1 * pred1[y * w + x] + 4) >> 3).clamp(0, 255);
+            let shift = head_room + 3;
+            let rounded =
+                (w0 * pred0[y * w + x] + w1 * pred1[y * w + x] + 8 * midpoint + (1 << (shift - 1)))
+                    >> shift;
+            out[y * w + x] = rounded.clamp(0, (1 << bit_depth) - 1);
         }
     }
     out
@@ -2203,11 +2385,21 @@ pub fn predict_inter_pu(
                     let sch = cur_h / 2;
                     let scx = cx + (sx / 2) as isize;
                     let scy = cy + (sy / 2) as isize;
-                    let u0 = interpolate_chroma_block_420(&r0.u, scx, scy, scw, sch, mv0, true);
-                    let u1 = interpolate_chroma_block_420(&r1.u, scx, scy, scw, sch, mv1, true);
+                    let base0 = dmvr_applied.then_some(f0.mv);
+                    let base1 = dmvr_applied.then_some(f1.mv);
+                    let u0 = interpolate_chroma_block_420_dmvr(
+                        &r0.u, scx, scy, scw, sch, mv0, true, base0,
+                    );
+                    let u1 = interpolate_chroma_block_420_dmvr(
+                        &r1.u, scx, scy, scw, sch, mv1, true, base1,
+                    );
                     let sb_u = weighted_average_bi(&u0, &u1, cand.bcw_idx);
-                    let v0 = interpolate_chroma_block_420(&r0.v, scx, scy, scw, sch, mv0, true);
-                    let v1 = interpolate_chroma_block_420(&r1.v, scx, scy, scw, sch, mv1, true);
+                    let v0 = interpolate_chroma_block_420_dmvr(
+                        &r0.v, scx, scy, scw, sch, mv0, true, base0,
+                    );
+                    let v1 = interpolate_chroma_block_420_dmvr(
+                        &r1.v, scx, scy, scw, sch, mv1, true, base1,
+                    );
                     let sb_v = weighted_average_bi(&v0, &v1, cand.bcw_idx);
                     for r in 0..sch {
                         let dst_off = (sy / 2 + r) * cw + (sx / 2);
@@ -2995,6 +3187,31 @@ pub fn interpolate_chroma_block_format_16(
     for_bi_pred: bool,
     chroma_format: ChromaFormatIdc,
 ) -> Vec<i32> {
+    interpolate_chroma_block_format_16_dmvr(
+        ref_plane,
+        bx_chroma,
+        by_chroma,
+        cw,
+        ch,
+        luma_mv,
+        for_bi_pred,
+        chroma_format,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interpolate_chroma_block_format_16_dmvr(
+    ref_plane: &Plane16,
+    bx_chroma: isize,
+    by_chroma: isize,
+    cw: usize,
+    ch: usize,
+    luma_mv: Mv,
+    for_bi_pred: bool,
+    chroma_format: ChromaFormatIdc,
+    base_mv: Option<Mv>,
+) -> Vec<i32> {
     if cw == 0 || ch == 0 || !chroma_format.is_chroma_enabled() {
         return Vec::new();
     }
@@ -3017,7 +3234,17 @@ pub fn interpolate_chroma_block_format_16(
     let bd = i32::from(ref_plane.bit_depth.clamp(8, 12));
     let max_val = (1i32 << bd) - 1;
 
+    let bound = chroma_dmvr_tap_bounds(
+        bx_chroma,
+        by_chroma,
+        cw,
+        ch,
+        base_mv,
+        chroma_format.sub_width_c(),
+        chroma_format.sub_height_c(),
+    );
     let get_p = |x: isize, y: isize| -> i32 {
+        let (x, y) = bound(x, y);
         let cx = x.clamp(0, ref_plane.width as isize - 1) as usize;
         let cy = y.clamp(0, ref_plane.height as isize - 1) as usize;
         i32::from(ref_plane.get(cx, cy))
@@ -3643,7 +3870,7 @@ pub fn predict_inter_pu_16(
                         let scx = cx + (sx / sub_w) as isize;
                         let scy = cy + (sy / sub_h) as isize;
                         if let (Some(r0_u), Some(r1_u)) = (ref0_u, ref1_u) {
-                            let u0 = interpolate_chroma_block_format_16(
+                            let u0 = interpolate_chroma_block_format_16_dmvr(
                                 r0_u,
                                 scx,
                                 scy,
@@ -3652,8 +3879,9 @@ pub fn predict_inter_pu_16(
                                 mv0,
                                 true,
                                 chroma_format,
+                                dmvr_applied.then_some(f0.mv),
                             );
-                            let u1 = interpolate_chroma_block_format_16(
+                            let u1 = interpolate_chroma_block_format_16_dmvr(
                                 r1_u,
                                 scx,
                                 scy,
@@ -3662,6 +3890,7 @@ pub fn predict_inter_pu_16(
                                 mv1,
                                 true,
                                 chroma_format,
+                                dmvr_applied.then_some(f1.mv),
                             );
                             let sb_u = weighted_average_bi_16(&u0, &u1, cand.bcw_idx, bd);
                             for r in 0..sch {
@@ -3672,7 +3901,7 @@ pub fn predict_inter_pu_16(
                             }
                         }
                         if let (Some(r0_v), Some(r1_v)) = (ref0_v, ref1_v) {
-                            let v0 = interpolate_chroma_block_format_16(
+                            let v0 = interpolate_chroma_block_format_16_dmvr(
                                 r0_v,
                                 scx,
                                 scy,
@@ -3681,8 +3910,9 @@ pub fn predict_inter_pu_16(
                                 mv0,
                                 true,
                                 chroma_format,
+                                dmvr_applied.then_some(f0.mv),
                             );
-                            let v1 = interpolate_chroma_block_format_16(
+                            let v1 = interpolate_chroma_block_format_16_dmvr(
                                 r1_v,
                                 scx,
                                 scy,
@@ -3691,6 +3921,7 @@ pub fn predict_inter_pu_16(
                                 mv1,
                                 true,
                                 chroma_format,
+                                dmvr_applied.then_some(f1.mv),
                             );
                             let sb_v = weighted_average_bi_16(&v0, &v1, cand.bcw_idx, bd);
                             for r in 0..sch {
@@ -4185,6 +4416,95 @@ pub fn predict_inter_pu_16(
 mod tests {
     use super::*;
 
+    fn general_test_reference(poc: i32, base: u16) -> GeneralRefFrame {
+        let mut mv_grid = MotionFieldGrid::new(16, 16);
+        let mv = InterMergeCand::uni_l0(0, Mv::new(5, -7));
+        mv_grid.fill_region(0, 0, 16, 16, Some(mv));
+        GeneralRefFrame {
+            poc,
+            is_long_term: false,
+            y: Plane16::from_slice(16, 16, 10, &[base; 256]).unwrap(),
+            u: Plane16::from_slice(8, 8, 10, &[base + 1; 64]).unwrap(),
+            v: Plane16::from_slice(8, 8, 10, &[base + 2; 64]).unwrap(),
+            ref_pocs: [vec![poc - 2], vec![poc + 2]],
+            mv_grid,
+        }
+    }
+
+    #[test]
+    fn general_dpb_retains_native_samples_and_ordered_rpl_metadata() {
+        let mut dpb = GeneralDpb::new(4);
+        for (poc, base) in [(0, 401), (4, 803), (2, 603)] {
+            dpb.insert(general_test_reference(poc, base));
+        }
+        let rpl = VvcRefPicListStruct {
+            ltrp_in_header_flag: false,
+            entries: [1, -4, 2, -100]
+                .map(|delta_poc| VvcRefPicEntry::ShortTerm { delta_poc })
+                .to_vec(),
+        };
+        // For current POC 3, cumulative deltas resolve to [4, 0, 2].
+        // The absent fourth entry is inactive and must not shift the list.
+        let refs = dpb.active_list(3, &rpl, 3).unwrap();
+        assert_eq!(refs.iter().map(|r| r.poc).collect::<Vec<_>>(), [4, 0, 2]);
+        assert_eq!(refs[0].y.data, [803; 256]);
+        assert_eq!(refs[0].u.data, [804; 64]);
+        assert_eq!(refs[0].v.data, [805; 64]);
+        assert_eq!(refs[0].ref_pocs, [vec![2], vec![6]]);
+        assert_eq!(
+            refs[0].mv_grid.get_at_luma(4, 4).unwrap().mv_field[0].mv,
+            Mv::new(5, -7)
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &refs[0],
+            &dpb.active_list(3, &rpl, 1).unwrap()[0]
+        ));
+        assert!(dpb.active_list(3, &rpl, 4).is_err());
+        assert!(dpb.active_list(3, &rpl, 5).is_err());
+        assert!(dpb.active_list(i32::MAX, &rpl, 1).is_err());
+        assert!(
+            dpb.active_list(3, &VvcRefPicListStruct::default(), 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Exercise actual MC on the resolved 10-bit reference, including
+        // odd sample values that would be lost by an 8-bit conversion.
+        let r = &refs[0];
+        let (y, u, v) = predict_inter_pu_16(
+            &InterMergeCand::uni_l0(0, Mv::new(5, -7)),
+            Some(&r.y),
+            Some(&r.u),
+            Some(&r.v),
+            None,
+            None,
+            None,
+            3,
+            r.poc,
+            3,
+            4,
+            4,
+            8,
+            8,
+            10,
+            ChromaFormatIdc::Chroma420,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(y, [803; 64]);
+        assert_eq!(u, [804; 16]);
+        assert_eq!(v, [805; 16]);
+
+        dpb.insert(general_test_reference(4, 901));
+        assert_eq!(dpb.active_list(3, &rpl, 1).unwrap()[0].y.data[0], 901);
+        assert_eq!(refs[0].y.data[0], 803); // existing view remains immutable
+        dpb.set_capacity(1);
+        assert!(dpb.active_list(3, &rpl, 1).is_err());
+        dpb.clear();
+        assert!(dpb.active_list(3, &rpl, 1).is_err());
+    }
+
     #[test]
     fn luma_8tap_filter_rows_sum_to_64() {
         for (frac, row) in LUMA_FILTER_8TAP.iter().enumerate() {
@@ -4250,6 +4570,73 @@ mod tests {
             let out = predict_gpm_block(&p0, &p1, 8, 8, dir, true, 0, 0);
             assert!(out.iter().all(|&v| v == 60));
         }
+    }
+
+    #[test]
+    fn gpm_rounds_once_after_weighting_internal_predictions() {
+        // Table 36 mode 0 has angle 0, distance 1. For an 8x8 block at
+        // x=3 the normative weight is 5 (Eq. 1009, 1013–1015).
+        // Mixing 100.5 and 100 gives 100.3125, not the 101 obtained by
+        // rounding the first interpolation to 101 before blending.
+        let a = vec![100 * 64 + 32 - 8192; 64];
+        let b = vec![100 * 64 - 8192; 64];
+        let out = predict_gpm_internal(&a, &b, 8, 8, 0, 0, 0, 8);
+        assert_eq!(out[3], 100);
+        let rounded = predict_gpm_block(&[101; 64], &[100; 64], 8, 8, 0, true, 0, 0);
+        assert_eq!(rounded[3], 101);
+
+        // Ten-bit output must retain samples above the eight-bit limit.
+        let flat = [700 * 16 - 8192; 64];
+        assert_eq!(
+            predict_gpm_internal(&flat, &flat, 8, 8, 0, 0, 0, 10),
+            vec![700; 64]
+        );
+    }
+
+    #[test]
+    fn dmvr_chroma_padding_uses_the_original_motion_vector() {
+        // H.266 Eq. 944: original block starts at x=4, so x=2 is outside
+        // its permitted tap range [3, 9]. A refined half-chroma-sample
+        // displacement reads taps at x=2, 3, 4, 5; replicate x=3 for x=2.
+        let data: Vec<u8> = (0..16 * 16)
+            .map(|i| if i % 16 < 3 { 0 } else { 64 })
+            .collect();
+        let plane = Plane::from_slice(16, 16, &data).unwrap();
+        let refined = Mv::new(-16, 0);
+        let padded = interpolate_chroma_block_420_dmvr(
+            &plane,
+            4,
+            4,
+            4,
+            4,
+            refined,
+            true,
+            Some(Mv::default()),
+        );
+        let unpadded = interpolate_chroma_block_420(&plane, 4, 4, 4, 4, refined, true);
+        assert_eq!(padded, vec![64 * 64 - 8192; 16]);
+        assert_eq!(unpadded[0], 68 * 64 - 8192);
+
+        // The 16-bit path uses identical bounds and centered internal
+        // precision; scaling the reference by four preserves the result.
+        let data10: Vec<u16> = data.iter().map(|&s| u16::from(s) * 4).collect();
+        let plane10 = Plane16::from_slice(16, 16, 10, &data10).unwrap();
+        let padded10 = interpolate_chroma_block_format_16_dmvr(
+            &plane10,
+            4,
+            4,
+            4,
+            4,
+            refined,
+            true,
+            ChromaFormatIdc::Chroma420,
+            Some(Mv::default()),
+        );
+        assert_eq!(padded10, padded);
+        // A negative fractional base MV floors, rather than truncating.
+        let bound = chroma_dmvr_tap_bounds(4, 4, 4, 4, Some(Mv::new(-1, -33)), 2, 2);
+        assert_eq!(bound(0, 0), (2, 1));
+        assert_eq!(bound(15, 15), (8, 7));
     }
 
     #[test]

@@ -37,7 +37,11 @@ accept hexadecimal, `@file`, or standard input.
 
 ## H.266/VVC
 
-Status at commit `862baa1`: full-matrix **263 passed / 3 failed / 0 skipped**
+Latest stabilization: `d_ra8` is exact; native-depth reference storage,
+SAO/ALF safety fixes and broader independent testing are recorded in
+[`docs/vvc/STATUS.md`](docs/vvc/STATUS.md). Full conformance is still pending.
+
+Historical status at commit `862baa1`: full-matrix **263 passed / 3 failed / 0 skipped**
 and strict 25-case harness **50/50**, measured with a pristine VTM 24.0 and
 VVdeC 3.3. `cargo test --workspace`, `clippy -D warnings`, `cargo fmt --check`
 and the license audit pass. The three failures are `b12_420` (VVdeC has no

@@ -870,8 +870,8 @@ fn derive_bidir_pred(
     sh: &hls::VvcSliceHeader,
     ph: &hls::VvcPictureHeader,
     poc: i32,
-    ref_l0: &[&RefFrame],
-    ref_l1: &[&RefFrame],
+    ref_l0: &[inter::GeneralRef],
+    ref_l1: &[inter::GeneralRef],
 ) -> bool {
     if !sps.smvd_enabled || ph.mvd_l1_zero || sh.slice_type != VvcSliceType::B {
         return false;
@@ -1817,6 +1817,7 @@ pub struct VvcDecoder {
     aps_bank: hls::VvcActiveApsBank,
     active_film_grain: Option<hls::VvcFilmGrainSei>,
     dpb: DecodedPictureBuffer,
+    general_dpb: inter::GeneralDpb,
     slice_options: SliceCodingOptions,
     last_vvc_frame: Option<VvcFrame>,
     /// `prevTid0POC`: POC of the most recent temporal sub-layer 0 picture.
@@ -1851,6 +1852,7 @@ impl VvcDecoder {
             aps_bank: hls::VvcActiveApsBank::default(),
             active_film_grain: None,
             dpb: DecodedPictureBuffer::new(4),
+            general_dpb: inter::GeneralDpb::new(4),
             slice_options,
             last_vvc_frame: None,
             prev_tid0_poc: 0,
@@ -2019,6 +2021,14 @@ impl VvcDecoder {
                         // intra subset decoder keeps for its own reference.
                         self.dpb.max_size =
                             (full_sps.info.max_dec_pic_buffering_minus1(0) as usize).max(4);
+                        self.general_dpb.set_capacity(
+                            (full_sps
+                                .info
+                                .max_dec_pic_buffering_minus1(full_sps.info.max_sub_layers_minus1)
+                                as usize
+                                + 1)
+                            .max(4),
+                        );
                         self.full_sps_table[sps_id] = Some(full_sps);
                     }
                     self.sps_table[sps_id] = Some(info);
@@ -2236,6 +2246,7 @@ impl VvcDecoder {
                     if general_tree {
                         if nal_type.is_irap() {
                             self.dpb.clear();
+                            self.general_dpb.clear();
                         }
                         {
                             let (sh, _) = embedded_header.as_ref().ok_or_else(|| {
@@ -2270,8 +2281,16 @@ impl VvcDecoder {
                                 (Vec::new(), Vec::new())
                             } else {
                                 (
-                                    self.dpb.build_ref_list(slice_poc, &sh.rpl[0]),
-                                    self.dpb.build_ref_list(slice_poc, &sh.rpl[1]),
+                                    self.general_dpb.active_list(
+                                        slice_poc,
+                                        &sh.rpl[0],
+                                        sh.num_ref_idx_active[0],
+                                    )?,
+                                    self.general_dpb.active_list(
+                                        slice_poc,
+                                        &sh.rpl[1],
+                                        sh.num_ref_idx_active[1],
+                                    )?,
                                 )
                             };
                             let bidir_pred =
@@ -2289,45 +2308,24 @@ impl VvcDecoder {
                                 qp_joint,
                                 sh.num_ref_idx_active,
                                 bidir_pred,
-                                ref_l0.iter().map(|r| (*r).clone()).collect(),
-                                ref_l1.iter().map(|r| (*r).clone()).collect(),
+                                ref_l0.clone(),
+                                ref_l1.clone(),
                                 slice_poc,
                             )?;
                             let wy = gp.y.width as u32;
                             let hy = gp.y.height as u32;
-                            let cw = gp.u.width;
-                            let ch = gp.u.height;
-                            // The DPB stores 8-bit reference planes only: the
-                            // general coding-tree path reconstructs intra pictures,
-                            // and inter prediction at a higher bit depth is not
-                            // implemented (it is rejected before this point).
-                            if bd == 8 {
-                                let to8 =
-                                    |d: &[u16]| d.iter().map(|&v| v as u8).collect::<Vec<_>>();
-                                let y = predict::Plane::from_slice(
-                                    wy as usize,
-                                    hy as usize,
-                                    &to8(&gp.y.data),
-                                )
-                                .ok_or_else(|| {
-                                    VvcError::Bitstream("luma plane size mismatch".into())
-                                })?;
-                                let u = predict::Plane::from_slice(cw, ch, &to8(&gp.u.data))
-                                    .ok_or_else(|| {
-                                        VvcError::Bitstream("chroma plane size mismatch".into())
-                                    })?;
-                                let v = predict::Plane::from_slice(cw, ch, &to8(&gp.v.data))
-                                    .ok_or_else(|| {
-                                        VvcError::Bitstream("chroma plane size mismatch".into())
-                                    })?;
-                                let mut reference =
-                                    RefFrame::from_planes(slice_poc, false, y, u, v, gp.mv_grid);
-                                reference.ref_pocs = [
+                            self.general_dpb.insert(inter::GeneralRefFrame {
+                                poc: slice_poc,
+                                is_long_term: false,
+                                y: gp.y.clone(),
+                                u: gp.u.clone(),
+                                v: gp.v.clone(),
+                                ref_pocs: [
                                     ref_l0.iter().map(|r| r.poc).collect(),
                                     ref_l1.iter().map(|r| r.poc).collect(),
-                                ];
-                                self.dpb.insert(reference);
-                            }
+                                ],
+                                mv_grid: gp.mv_grid,
+                            });
                             let mut vf = VvcFrame::new(wy, hy, bd, ChromaFormatIdc::Chroma420);
                             vf.y.data = gp.y.data;
                             vf.u.data = gp.u.data;
@@ -2350,6 +2348,7 @@ impl VvcDecoder {
                     }
                     if nal_type.is_irap() && !inter_allowed {
                         self.dpb.clear();
+                        self.general_dpb.clear();
                         if bd != 8 || cf != ChromaFormatIdc::Chroma420 || info.ctu_log2 != CTU_LOG2
                         {
                             let coded_vvc = slice::decode_vvc_frame_picture_with_chroma_qp(

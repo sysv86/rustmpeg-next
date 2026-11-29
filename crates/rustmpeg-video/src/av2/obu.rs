@@ -681,9 +681,11 @@ fn write_wienerns_frame_filter(
     } else {
         (18, 3)
     };
-    // One class. Group 0 (zeros, no reference filter) is not the predicted
-    // group, so one group bit selects it.
-    pb.put_bit(1);
+    // With no reference filters, chroma has only group 0. Luma can also
+    // select a translated PC Wiener filter, so it signals the alternate.
+    if plane == 0 {
+        pb.put_bit(1);
+    }
     // exact_match_mask = 0.
     pb.put_bit(0);
     let mut subset = 0usize;
@@ -691,9 +693,11 @@ fn write_wienerns_frame_filter(
         pb.put_bit(1);
         subset = s + 1;
     }
-    // dav2d's frame-filter parser does not consume `wiener_ns_uv_sym`
-    // (src/obu.c, "FIXME read sym bit"); it always codes every present
-    // coefficient, so the encoder does the same.
+    // §5.20.10.6: chroma subsets above zero signal symmetry. Code all
+    // present coefficients independently (wiener_ns_uv_sym = 0).
+    if plane > 0 && subset > 0 {
+        pb.put_bit(0);
+    }
     let present: &[bool] = if plane == 0 {
         &WIENER_NS_TAPS_PRESENT_Y[subset]
     } else {
@@ -1229,10 +1233,8 @@ pub fn write_frame_hdr(
                                 };
                                 pb.put_bits(n, ns.refidx as u32);
                             }
-                        } else {
-                            // dav2d reads `num_filter_classes_idx` for chroma as
-                            // well even though AVM `max_num_classes` is 1 there;
-                            // signalling it keeps the dav2d oracle in sync.
+                        } else if p == 0 {
+                            // §5.18.7.11: only luma signals the class count.
                             pb.put_bits(3, ns.num_classes_idx as u32);
                         }
                     }
