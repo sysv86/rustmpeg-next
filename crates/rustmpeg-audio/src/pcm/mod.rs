@@ -5,7 +5,7 @@
 //! Integer formats decode to [`PcmFrame`] with native-width signed samples, so a
 //! 24-bit stream produces values in `-8388608..=8388607` rather than values
 //! shifted into the high bits of an [`i32`].  Floating-point formats decode to
-//! [`FloatFrame`] with [`f64`] planes; `f32` samples widen exactly.
+//! [`FloatFrame`] with [`f64`] planes; finite `f32` samples widen exactly.
 //!
 //! The module also provides loss-preserving conversion helpers between the two
 //! representations ([`PcmFrame::to_float`] and [`FloatFrame::to_integer`]).
@@ -144,13 +144,15 @@ impl FloatFrame {
 
     /// Converts to native integer PCM at `bits_per_sample`.
     ///
-    /// Values are scaled by `2^(bits-1)`, rounded to the nearest integer, and
-    /// clamped to the symmetric integer range.  `bits_per_sample` must be in
-    /// `4..=32`.
+    /// Finite values are scaled by `2^(bits-1)`, rounded to the nearest integer
+    /// (ties away from zero), and clamped to the signed integer range.
+    /// Non-finite samples, invalid frame layouts and bit depths outside
+    /// `4..=32` return an error.
     pub fn to_integer(&self, bits_per_sample: u8) -> Result<PcmFrame, PcmError> {
         if !(4..=32).contains(&bits_per_sample) {
             return Err(PcmError::Conversion("bit depth outside 4..=32"));
         }
+        validate_planes(self.sample_rate, self.channels, &self.planes)?;
         let scale = f64::from(1u32 << (bits_per_sample - 1));
         let min = -(1i64 << (bits_per_sample - 1));
         let max = (1i64 << (bits_per_sample - 1)) - 1;
@@ -158,6 +160,9 @@ impl FloatFrame {
         for plane in &self.planes {
             let mut out = Vec::with_capacity(plane.len());
             for &sample in plane {
+                if !sample.is_finite() {
+                    return Err(PcmError::Conversion("non-finite floating-point sample"));
+                }
                 let scaled = (sample * scale).round();
                 out.push(scaled.clamp(min as f64, max as f64) as i32);
             }
@@ -178,11 +183,12 @@ impl PcmFrame {
     /// Converts native integer samples to normalized floating point.
     ///
     /// Samples are divided by `2^(bits-1)`, so the minimum value is `-1.0` and
-    /// the maximum is `1 - 2^(1-bits)`.
-    #[must_use]
-    pub fn to_float(&self) -> FloatFrame {
+    /// the maximum is `1 - 2^(1-bits)`. Invalid layouts, bit depths and samples
+    /// outside the declared signed range return an error.
+    pub fn to_float(&self) -> Result<FloatFrame, PcmError> {
+        validate_integer_frame(self)?;
         let scale = 1.0 / f64::from(1u32 << (self.bits_per_sample - 1));
-        FloatFrame {
+        Ok(FloatFrame {
             sample_rate: self.sample_rate,
             channels: self.channels,
             sample_number: self.sample_number,
@@ -196,8 +202,42 @@ impl PcmFrame {
                         .collect()
                 })
                 .collect(),
-        }
+        })
     }
+}
+
+fn validate_planes<T>(sample_rate: u32, channels: u8, planes: &[Vec<T>]) -> Result<(), PcmError> {
+    PcmParams {
+        format: PcmFormat::S16Le,
+        sample_rate,
+        channels,
+    }
+    .validate()?;
+    if planes.len() != usize::from(channels) {
+        return Err(PcmError::Conversion("channel count mismatch"));
+    }
+    let samples = planes.first().map_or(0, Vec::len);
+    if planes.iter().any(|plane| plane.len() != samples) {
+        return Err(PcmError::Conversion("plane lengths differ"));
+    }
+    Ok(())
+}
+
+fn validate_integer_frame(frame: &PcmFrame) -> Result<(), PcmError> {
+    validate_planes(frame.sample_rate, frame.channels, &frame.planes)?;
+    if !(4..=32).contains(&frame.bits_per_sample) {
+        return Err(PcmError::Conversion("bit depth outside 4..=32"));
+    }
+    let scale = 1i64 << (frame.bits_per_sample - 1);
+    if frame.planes.iter().flatten().any(|&sample| {
+        let sample = i64::from(sample);
+        sample < -scale || sample >= scale
+    }) {
+        return Err(PcmError::Conversion(
+            "integer sample outside declared bit depth",
+        ));
+    }
+    Ok(())
 }
 
 /// Decoded raw PCM: integer or floating point.
@@ -205,7 +245,7 @@ impl PcmFrame {
 pub enum PcmData {
     /// Native integer samples.
     Integer(PcmFrame),
-    /// Normalized floating-point samples.
+    /// Floating-point samples; raw decoding preserves values outside `[-1, 1]`.
     Float(FloatFrame),
 }
 
@@ -326,14 +366,9 @@ pub fn encode_pcm(data: &PcmData, format: PcmFormat) -> Result<Vec<u8>, PcmError
                     "integer PCM bit depth does not match the output format",
                 ));
             }
+            validate_integer_frame(frame)?;
             let channels = usize::from(frame.channels);
-            if frame.planes.len() != channels {
-                return Err(PcmError::Conversion("channel count mismatch"));
-            }
             let samples = frame.block_size();
-            if frame.planes.iter().any(|plane| plane.len() != samples) {
-                return Err(PcmError::Conversion("plane lengths differ"));
-            }
             let bytes_per_sample = format.bytes_per_sample();
             if samples
                 .saturating_mul(channels)
@@ -359,14 +394,9 @@ pub fn encode_pcm(data: &PcmData, format: PcmFormat) -> Result<Vec<u8>, PcmError
                     "floating-point PCM requires a floating-point format",
                 ));
             }
+            validate_planes(frame.sample_rate, frame.channels, &frame.planes)?;
             let channels = usize::from(frame.channels);
-            if frame.planes.len() != channels {
-                return Err(PcmError::Conversion("channel count mismatch"));
-            }
             let samples = frame.block_size();
-            if frame.planes.iter().any(|plane| plane.len() != samples) {
-                return Err(PcmError::Conversion("plane lengths differ"));
-            }
             if samples
                 .saturating_mul(channels)
                 .saturating_mul(format.bytes_per_sample())
@@ -482,7 +512,7 @@ mod tests {
                 sample_number: 0,
                 planes: vec![vec![min as i32, -1, 0, 1, max as i32]],
             };
-            let float = frame.to_float();
+            let float = frame.to_float().unwrap();
             let back = float.to_integer(bits).unwrap();
             assert_eq!(back.planes, frame.planes, "bits {bits}");
         }
@@ -532,6 +562,65 @@ mod tests {
             encode_pcm(&PcmData::Integer(frame), PcmFormat::F32Le),
             Err(PcmError::Conversion(_))
         ));
+    }
+
+    #[test]
+    fn rejects_out_of_range_integer_samples_and_invalid_metadata() {
+        let mut frame = PcmFrame {
+            sample_rate: 48_000,
+            channels: 1,
+            bits_per_sample: 16,
+            frame_number: 0,
+            sample_number: 0,
+            planes: vec![vec![32768]],
+        };
+        // An out-of-range sample previously wrapped to -32768 on encoding.
+        assert!(encode_pcm(&PcmData::Integer(frame.clone()), PcmFormat::S16Le).is_err());
+        assert!(frame.to_float().is_err());
+        frame.planes[0][0] = 0;
+        frame.bits_per_sample = 0;
+        assert!(frame.to_float().is_err());
+        frame.bits_per_sample = 33;
+        assert!(frame.to_float().is_err());
+        frame.bits_per_sample = 16;
+        frame.channels = 0;
+        frame.planes.clear();
+        assert!(encode_pcm(&PcmData::Integer(frame.clone()), PcmFormat::S16Le).is_err());
+        assert!(frame.to_float().is_err());
+    }
+
+    #[test]
+    fn float_conversion_clips_finite_values_and_rejects_nonfinite_values() {
+        let mut frame = FloatFrame {
+            sample_rate: 48_000,
+            channels: 1,
+            sample_number: 0,
+            planes: vec![vec![-2.0, -1.0, -0.5 / 32768.0, 0.5 / 32768.0, 1.0, 2.0]],
+        };
+        assert_eq!(
+            frame.to_integer(16).unwrap().planes[0],
+            [-32768, -32768, -1, 1, 32767, 32767]
+        );
+        for sample in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            frame.planes[0][0] = sample;
+            assert!(frame.to_integer(16).is_err());
+        }
+        frame.planes[0][0] = 0.0;
+        frame.sample_rate = 0;
+        assert!(frame.to_integer(16).is_err());
+        assert!(encode_pcm(&PcmData::Float(frame), PcmFormat::F64Le).is_err());
+    }
+
+    #[test]
+    fn rejects_ragged_float_planes() {
+        let frame = FloatFrame {
+            sample_rate: 48_000,
+            channels: 2,
+            sample_number: 0,
+            planes: vec![vec![0.0], vec![]],
+        };
+        assert!(frame.to_integer(16).is_err());
+        assert!(encode_pcm(&PcmData::Float(frame), PcmFormat::F32Le).is_err());
     }
 
     #[test]
