@@ -1,6 +1,6 @@
 # Opus SILK/CELT decoder plan
 
-Status: **waves 0–2 complete** (packet layer, SILK parameters, SILK synthesis).
+Status: **pure-SILK decoder verified against RFC 8251 vectors 02/03/04**; CELT and hybrid remain incomplete.
 The decoder is implemented from RFC 6716 and RFC 8251. No libopus source is
 transcribed. Normative constant tables are taken from RFC 6716 Appendix A and
 recorded as such; algorithms are implemented from the prose and the conformance
@@ -98,17 +98,15 @@ Deliverables (all implemented):
   output sample counts for every frame size.
 - Signed 16-bit interleaved output at a caller-selected rate and channel count.
 
-Acceptance: test vectors 02, 03, and 04 decode with the correct sample and
-channel counts and the stored final range state for every packet.  PCM spectra
-are within 0.26 dB (median) and 1.2–5.2 dB (90th percentile) of the reference
-`.dec` files for NB, MB, and WB, including stereo.  The waveform is not
-bit-identical because RFC 6716, Section 4.2.7.9 explicitly permits a
-non-bit-exact synthesis stage; the residual difference comes from fixed-point
-rounding in the LTP/LPC feedback loop.
+Acceptance: RFC 8251 vectors 02, 03 and 04 pass the external `opus_compare`
+waveform comparison at 8/12/16/24/48 kHz, mono and stereo (30/30); all 34,480
+packet final ranges match. See [audio status](AUDIO-STATUS.md) for the
+reproducible gate and measured quality limits. The full Opus decoder does not
+yet meet the standard's complete conformance requirements.
 
-## Wave 3 — CELT (next)
+## Wave 3 — CELT (foundations implemented)
 
-Goal: decode CELT-only packets.
+Goal: decode CELT-only packets. PVQ, partial allocation and energy arithmetic, and reference IMDCT/overlap-add are implemented; packet-level decoding is not yet available.
 
 Deliverables:
 
@@ -125,7 +123,7 @@ range state matches.
 ## Wave 4 — Hybrid, PLC, FEC
 
 - Combine SILK and CELT frames with the correct transition window.
-- Packet loss concealment and fade.
+- Pure-SILK packet loss concealment and fade implemented; CELT PLC pending.
 - In-band FEC after the baseline path is stable.
 - Multistream only if the IAMF/Ogg layer requires it.
 

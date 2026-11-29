@@ -8,9 +8,9 @@ verified implementation scopes separately from remaining standards coverage.
 | FLAC | Stable beta, bounded native and single-stream Ogg FLAC scope | [FLAC encoder and decoder verification](FLAC-ENCODER.md) |
 | LPCM | Stable beta for supported interleaved formats | 128 byte-exact external comparisons |
 | Bluetooth LC3 | Stable beta for the measured interoperability scope | 1,920 bidirectional comparison cases; official encoder qualification pending |
-| Opus | In development | Packet framing, entropy encoder/decoder, SILK synthesis, experimental CELT primitives; full conformance not established |
+| Opus | In development | Pure SILK decoder: 30/30 RFC 8251 waveform comparisons; experimental NB encoder and CELT primitives; full Opus pending |
 | LC3plus | Planned | Separate ETSI codec extensions are not implemented |
-| IAMF/OAR | Partial | LPCM configuration and payload adapter; no complete immersive presentation decoder or renderer |
+| IAMF/OAR | Partial | Bounded OBU framing, linked LPCM descriptors and native substream decoding; no complete immersive presentation renderer |
 
 Stable beta here refers to the specified implementation scope and measured
 interoperability, not formal certification or full coverage of each standard.
@@ -89,7 +89,40 @@ updates leave the range state unchanged. Packed inverse CDFs terminate at
 the first zero entry and reject invalid nonmonotone prefixes.
 
 See [the Opus decoder plan](OPUS-DECODER-PLAN.md) for remaining decoder stages.
-Passing entropy/framing fixtures is not proof of waveform conformance.
+The pure-SILK decoder passes the RFC 8251 vectors 02, 03 and 04 at all five
+output rates (8/12/16/24/48 kHz), mono and stereo: 30/30 waveform comparisons
+with external opus_compare 1.6.1 and 34,480 exact final-range checks. The
+reported quality metric ranges from 12.2% to 81.6%; all pass the mandatory
+threshold, but the 48 kHz results remain below the recommended 90% quality.
+The runner checks the published RFC 8251 corpus hashes and PCM lengths:
+
+```sh
+cargo build -p rustmpeg-audio --release --example opus_silk_vectors
+python3 scripts/check-opus-silk.py /path/to/opus_newvectors --compare opus_compare
+```
+
+`SilkPacketDecoder` decodes complete pure-SILK packets with bounded,
+transactional output and explicit erasure concealment. Six independently
+generated NB/MB/WB mono/stereo streams verified received-packet final ranges,
+zero erased ranges, loss bursts and recovery; PLC uses non-normative waveform
+extrapolation/fading, not reference-identical PLC. Full CELT redundancy,
+mode transitions and in-band FEC are still unsupported.
+
+The experimental `SilkNbEncoder` accepts signed mono 8 kHz PCM in 20 ms
+frames. Independent libopus 1.6.1 decoding verified 900 packets across 18
+generated streams with matching final ranges. At 60 bytes per packet (24
+kb/s), measured native-rate SNR was 35.10 dB for a generated tone and 11.82 dB
+for noise; at 100 bytes, 46.07 and 21.80 dB. These are generated-signal
+measurements, not an encoder quality qualification. Narrowband unvoiced
+prediction only; no voiced LTP, stereo, MB/WB encoding, CELT or hybrid modes.
+Small budgets may reject inputs instead of silently degrading the stream.
+
+```sh
+cargo run --release -p rustmpeg-audio --example opus_silk_encode -- input.s16le output.bit 60
+opus_demo -d 8000 1 output.bit output.raw
+```
+
+Passing entropy/framing fixtures alone is not proof of waveform conformance.
 Full Opus stable beta requires the RFC 6716 section 6 quality and final-range
 tests, CELT and hybrid mode, and a verified encoder scope.
 
@@ -111,9 +144,20 @@ The `iamf::IamfLpcmConfig` adapter implements the six-byte `ipcm` codec-specific
 configuration and mono/stereo frame payload format from the IAMF specification
 section 3.13.4. It validates 16/24/32-bit PCM, both byte orders, and
 16/32/44.1/48/96 kHz, and rejects mismatched frame sizes. Tests cover endian
-conversion, signed extremes and invalid descriptors. IAMF OBU framing, audio
-elements, mix presentations, rendering and complete IAMF interoperability are
-not implemented or verified.
+conversion, signed extremes and invalid descriptors. The bounded `iamf::obu` parser handles IAMF v2.0 OBU framing, sequence headers,
+LPCM codec descriptors, substream IDs, extension headers and sample trimming.
+Single-layer channel elements with the ten base layouts are parsed and linked
+to LPCM codec descriptors. The native substream decoder derives channel counts
+from the declared layout and maintains independent frame/sample counters.
+FFmpeg n9.1 generated 60 mono/stereo IAMF configurations (five rates, three
+integer depths, both byte orders and two channel counts); all 180 decoded
+frames match the source PCM exactly, including descriptor-linked decoding.
+Scalable/expanded, scene/object elements, presentation rendering and full
+sequence/profile conformance remain unimplemented.
+
+```sh
+cargo test -p rustmpeg-audio --test iamf_obu -- --ignored --nocapture
+```
 
 ## Primary references
 
