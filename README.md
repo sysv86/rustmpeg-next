@@ -67,5 +67,5 @@ normative RFC 7932 Brotli dictionary data (BSD-3-Clause), not external Brotli
 implementation code; see [`THIRD_PARTY.md`](THIRD_PARTY.md) and
 [`NOTICE`](NOTICE).
 
-<p align="center"><sub><!-- STATS:START -->Rust lines: 186,609 · workspace completion: 63% · unsafe: 0 · source tokens: ~1,768,366 (chars/4)<!-- STATS:END --></sub></p>
+<p align="center"><sub><!-- STATS:START -->Rust lines: 186,703 · workspace completion: 63% · unsafe: 0 · source tokens: ~1,769,330 (chars/4)<!-- STATS:END --></sub></p>
 
