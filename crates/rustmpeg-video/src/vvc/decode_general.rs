@@ -161,6 +161,14 @@ impl AffineParams {
     }
 }
 
+/// Motion state used only by deblock boundary-strength derivation.
+#[derive(Clone, Copy, Default)]
+struct DeblockState {
+    inter_dir: u8,
+    ref_idx: [i8; 2],
+    mv: [super::inter::Mv; 2],
+}
+
 #[derive(Clone, Copy, Default)]
 struct LumaCell {
     valid: bool,
@@ -191,6 +199,8 @@ struct LumaCell {
     affine_params: Option<AffineParams>,
     /// CU-level BCW weight index for bi-prediction.
     bcw: u8,
+    /// Per-4x4 deblock-only state for GPM partitions.
+    deblock: Option<DeblockState>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3296,6 +3306,70 @@ fn derive_gpm_candidates(
     out
 }
 
+/// `PU::spanGeoMotionInfo`'s blend-region state (`UnitTools.cpp:4511-4549`).
+fn gpm_bi_candidate(
+    c0: &super::inter::InterMergeCand,
+    c1: &super::inter::InterMergeCand,
+) -> super::inter::InterMergeCand {
+    let mut out = super::inter::InterMergeCand {
+        inter_dir: 0,
+        mv_field: [super::inter::MvField::default(); 2],
+        bcw_idx: super::inter::BCW_DEFAULT,
+        use_alt_hpel_if: false,
+    };
+    match (c0.inter_dir, c1.inter_dir) {
+        (1, 2) => {
+            out.inter_dir = 3;
+            out.mv_field[0] = c0.mv_field[0];
+            out.mv_field[1] = c1.mv_field[1];
+        }
+        (2, 1) => {
+            out.inter_dir = 3;
+            out.mv_field[0] = c1.mv_field[0];
+            out.mv_field[1] = c0.mv_field[1];
+        }
+        (1, 1) => {
+            out.inter_dir = 1;
+            out.mv_field[0] = c1.mv_field[0];
+        }
+        (2, 2) => {
+            out.inter_dir = 2;
+            out.mv_field[1] = c1.mv_field[1];
+        }
+        _ => return *c0,
+    }
+    out
+}
+
+/// GPM partition mask for one 4x4 cell (`PU::spanGeoMotionInfo`).
+fn gpm_partition_mask(split_dir: u8, cx: usize, cy: usize, w: usize, h: usize) -> u8 {
+    let params = super::inter::derive_gpm_params_table()[usize::from(split_dir) & 63];
+    let angle = i32::from(params.angle_idx);
+    let distance = i32::from(params.distance_idx);
+    let is_flip = (13..=27).contains(&angle);
+    let (mut ox, mut oy) = (-(w as i32 >> 1), -(h as i32 >> 1));
+    if distance > 0 {
+        let am = angle % 16;
+        if am == 8 || (am != 0 && h >= w) {
+            let d = (distance * h as i32) >> 3;
+            oy += if angle < 16 { d } else { -d };
+        } else {
+            let d = (distance * w as i32) >> 3;
+            ox += if angle < 16 { d } else { -d };
+        }
+    }
+    let dist_y = (angle + 8) % 32;
+    let ly = (((cy as i32 * 4 + oy) << 1) + 5) * super::inter::GEO_DIS[dist_y as usize];
+    let idx = (((cx as i32 * 4 + ox) << 1) + 5) * super::inter::GEO_DIS[angle as usize] + ly;
+    if idx.abs() < 32 {
+        2
+    } else if idx <= 0 {
+        u8::from(!is_flip)
+    } else {
+        u8::from(is_flip)
+    }
+}
+
 /// Resolve the motion vector(s) of an inter coding unit, run motion
 /// compensation into `pred_{y,u,v}` and reconstruct the residual on top.
 fn reconstruct_inter_cu(
@@ -3392,6 +3466,7 @@ fn reconstruct_inter_cu(
                 cell.intra = false;
                 cell.skip = cu.skip;
                 cell.affine = true;
+                cell.deblock = None;
                 cell.inter_dir = params.inter_dir;
                 cell.ref_idx = params.ref_idx;
                 cell.bcw = params.bcw;
@@ -3456,6 +3531,27 @@ fn reconstruct_inter_cu(
             [cand.mv_field[0].mv, cand.mv_field[1].mv],
             cand.bcw_idx,
         );
+        let blend = gpm_bi_candidate(&c0, &c1);
+        for gy in (node.y / 4)..((node.y + node.h).div_ceil(4)).min(g.tu_y_h) {
+            for gx in (node.x / 4)..((node.x + node.w).div_ceil(4)).min(g.lgrid_w) {
+                let state = match gpm_partition_mask(
+                    cu.geo_split_dir,
+                    gx - node.x / 4,
+                    gy - node.y / 4,
+                    node.w,
+                    node.h,
+                ) {
+                    0 => &c0,
+                    1 => &c1,
+                    _ => &blend,
+                };
+                g.lgrid[gy * g.lgrid_w + gx].deblock = Some(DeblockState {
+                    inter_dir: state.inter_dir,
+                    ref_idx: [state.mv_field[0].ref_idx, state.mv_field[1].ref_idx],
+                    mv: [state.mv_field[0].mv, state.mv_field[1].mv],
+                });
+            }
+        }
         return finish_inter(g, node, plan, tus);
     }
     let cand = if cu.merge {
@@ -5654,16 +5750,25 @@ fn deblock_bs(g: &Gen<'_>, x: usize, y: usize, vertical: bool, is_tu_edge: bool)
     if p_intra || q_intra {
         return 2;
     }
-    let field = |c: LumaCell| -> (super::inter::Mv, i32) {
+    let state = |c: LumaCell| -> (u8, [i8; 2], [super::inter::Mv; 2]) {
+        c.deblock.map_or((c.inter_dir, c.ref_idx, c.mv), |d| {
+            (d.inter_dir, d.ref_idx, d.mv)
+        })
+    };
+    let field = |s: (u8, [i8; 2], [super::inter::Mv; 2])| -> (super::inter::Mv, i32) {
         for l in 0..2 {
-            if c.ref_idx[l] >= 0 {
-                return (c.mv[l], g.ref_poc(l, c.ref_idx[l]).unwrap_or(0));
+            if s.1[l] >= 0 {
+                return (s.2[l], g.ref_poc(l, s.1[l]).unwrap_or(0));
             }
         }
         (super::inter::Mv::default(), 0)
     };
-    let (pmv, pref) = p.map_or((super::inter::Mv::default(), 0), field);
-    let (qmv, qref) = q.map_or((super::inter::Mv::default(), 0), field);
+    let (pstate, qstate) = (
+        p.map_or((0, [-1, -1], [super::inter::Mv::default(); 2]), state),
+        q.map_or((0, [-1, -1], [super::inter::Mv::default(); 2]), state),
+    );
+    let (pmv, pref) = field(pstate);
+    let (qmv, qref) = field(qstate);
     let cbf = |cx: usize, cy: usize| {
         if cx / 4 < g.lgrid_w && cy / 4 < g.tu_y_h {
             g.tu_cbf_y[(cy / 4) * g.lgrid_w + cx / 4]
@@ -5676,11 +5781,8 @@ fn deblock_bs(g: &Gen<'_>, x: usize, y: usize, vertical: bool, is_tu_edge: bool)
     } else {
         (cbf(x, y - 1), cbf(x, y))
     };
-    let (pdir, qdir) = (p.map_or(0, |c| c.inter_dir), q.map_or(0, |c| c.inter_dir));
-    let (pidx, qidx) = (
-        p.map_or([-1, -1], |c| c.ref_idx),
-        q.map_or([-1, -1], |c| c.ref_idx),
-    );
+    let (pdir, qdir) = (pstate.0, qstate.0);
+    let (pidx, qidx) = (pstate.1, qstate.1);
     filter::derive_boundary_strength_with_dir(
         p_intra, q_intra, pcbf, qcbf, is_tu_edge, pdir, qdir, pidx, qidx, pmv, qmv, pref, qref,
     )
