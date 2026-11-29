@@ -24,6 +24,7 @@ mod enc_tables;
 mod enc_tns;
 mod ltpf;
 mod mdct;
+pub mod plus;
 mod sns;
 mod spec;
 mod tables;
