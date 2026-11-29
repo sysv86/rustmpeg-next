@@ -120,6 +120,10 @@ struct AffineParams {
     w: usize,
     h: usize,
     mv0: super::inter::Mv,
+    /// Control-point MVs stored by `PU::setAllAffineMv` (`pu.mvAffi[]`). They
+    /// keep the untruncated corner values used by `xInheritedAffineMv`.
+    mv_rt: super::inter::Mv,
+    mv_lb: super::inter::Mv,
     dvx: super::inter::Mv,
     dvy: super::inter::Mv,
     dvxy: super::inter::Mv,
@@ -1844,6 +1848,41 @@ fn round_to_amvr(mv: super::inter::Mv, imv: u8) -> super::inter::Mv {
     super::inter::Mv::new((mv.hor >> s) << s, (mv.ver >> s) << s)
 }
 
+/// `MvPrecision::m_amvrPrecAffine = { QUARTER, SIXTEENTH, ONE }`
+/// (VTM `Mv.cpp:43-45`); unlike translational AMVR, mode 1 is 1/16-pel.
+fn affine_amvr_shift(imv: u8) -> u32 {
+    match imv {
+        0 => 2,
+        1 => 0,
+        2 => 4,
+        _ => 2,
+    }
+}
+
+/// `Mv::changeAffinePrecAmvr2Internal`: coded affine MVD to internal units.
+fn affine_mvd_to_internal(mv: super::inter::Mv, imv: u8) -> super::inter::Mv {
+    let s = affine_amvr_shift(imv);
+    super::inter::Mv::new(mv.hor << s, mv.ver << s)
+}
+
+/// `Mv::roundAffinePrecInternal2Amvr`: round an internal MV onto the affine grid.
+fn round_to_affine_amvr(mv: super::inter::Mv, imv: u8) -> super::inter::Mv {
+    let s = affine_amvr_shift(imv);
+    super::inter::Mv::new((mv.hor >> s) << s, (mv.ver >> s) << s)
+}
+
+/// Widened component-wise MV arithmetic for the fixed-point affine fields.
+fn mv_i64(a: super::inter::Mv) -> (i64, i64) {
+    (i64::from(a.hor), i64::from(a.ver))
+}
+
+fn mv_from_i64(h: i64, v: i64) -> super::inter::Mv {
+    super::inter::Mv::new(
+        h.clamp(-131072, 131071) as i32,
+        v.clamp(-131072, 131071) as i32,
+    )
+}
+
 /// `xGetDistScaleFactor` (`UnitTools.cpp:1703-1717`, H.266 §8.5.2.3).
 fn dist_scale_factor(curr_poc: i32, curr_ref: i32, col_poc: i32, col_ref: i32) -> i32 {
     let td = col_poc - col_ref;
@@ -1920,10 +1959,12 @@ fn tmvp_candidate(
             }
             continue;
         };
+        // `getColocatedMVP`: when `checkLDC` is false the collocated list is
+        // `RefPicList(ph_collocated_from_l0_flag)` (false selects L1).
         let mut col_list = if g.check_ldc {
             list_idx
         } else {
-            usize::from(g.ph.collocated_from_l0)
+            1 - usize::from(g.ph.collocated_from_l0)
         };
         let mut col_ref = field.mv_field[col_list].ref_idx;
         if col_ref < 0 {
@@ -2050,17 +2091,13 @@ fn derive_merge_list(
     } else {
         None
     }
-    .filter(|m| {
-        !m.affine && is_diff_mer(g, x, y, x + w - 1, y - 1) && !g.same_cu(node, x + w - 1, y - 1)
-    });
+    .filter(|_m| is_diff_mer(g, x, y, x + w - 1, y - 1) && !g.same_cu(node, x + w - 1, y - 1));
     let a1 = if x > 0 {
         g.motion(x - 1, y + h - 1)
     } else {
         None
     }
-    .filter(|m| {
-        !m.affine && is_diff_mer(g, x, y, x - 1, y + h - 1) && !g.same_cu(node, x - 1, y + h - 1)
-    });
+    .filter(|_m| is_diff_mer(g, x, y, x - 1, y + h - 1) && !g.same_cu(node, x - 1, y + h - 1));
     if let Some(m) = b1 {
         push(m, &mut list);
     }
@@ -2761,6 +2798,8 @@ fn affine_from_corners(
         w: node.w,
         h: node.h,
         mv0: lt,
+        mv_rt: rt,
+        mv_lb: lb,
         dvx,
         dvy,
         dvxy,
@@ -2768,6 +2807,62 @@ fn affine_from_corners(
         inter_dir,
         bcw,
     }
+}
+
+/// `PU::getInterMergeSubPuMvpCand` (`UnitTools.cpp:3990-...`) as used by the
+/// affine merge list: the collocated MV at the A1-seeded centre is copied to
+/// all three affine control points.
+fn affine_sbtmvp_candidate(g: &Gen<'_>, node: &Node) -> Option<super::inter::Mv> {
+    let col = g.collocated.as_ref()?;
+    if !g.sps.sbtmvp_enabled || !g.ph.temporal_mvp_enabled || node.w + node.h <= 12 {
+        return None;
+    }
+    let (x, y, w, h) = (node.x, node.y, node.w, node.h);
+    let mut seed = super::inter::Mv::default();
+    if let Some(m) = g.motion(x.saturating_sub(1), y + h - 1) {
+        if m.has(0) && g.ref_poc(0, m.ref_idx[0]) == Some(col.poc) {
+            seed = m.mv[0];
+        } else if m.has(1) && g.ref_poc(1, m.ref_idx[1]) == Some(col.poc) {
+            seed = m.mv[1];
+        }
+    }
+    // `changePrecision(SIXTEENTH, ONE)` on the temporal seed.
+    let tx = seed.hor >> 4;
+    let ty = seed.ver >> 4;
+    let (cx, cy) = (x + w / 2, y + h / 2);
+    let ctu_x = (cx / g.ctu) * g.ctu;
+    let ctu_y = (cy / g.ctu) * g.ctu;
+    let cx = (cx as i64 + i64::from(tx)).clamp(ctu_x as i64, (ctu_x + g.ctu + 3) as i64) as usize;
+    let cy = (cy as i64 + i64::from(ty)).clamp(ctu_y as i64, (ctu_y + g.ctu - 1) as i64) as usize;
+    // `scale = 4 * AMVP_DECIMATION_FACTOR` == 8 in VTM (UnitTools.cpp:3991).
+    let cx = cx.min(g.pic_w - 1) & !7;
+    let cy = cy.min(g.pic_h - 1) & !7;
+    let field = col.mv_grid.get_at_luma(cx, cy)?;
+    // `getColocatedMVP(..., sbFlag=true)` overrides the collocated list with
+    // the current list whenever `checkLDC` is false (`UnitTools.cpp:1991`).
+    let mut col_list = 0usize;
+    let mut col_ref = field.mv_field[col_list].ref_idx;
+    if col_ref < 0 {
+        col_list = 1 - col_list;
+        col_ref = field.mv_field[col_list].ref_idx;
+    }
+    if col_ref < 0 {
+        return None;
+    }
+    let (Some(col_ref_poc), Some(curr_ref_poc)) = (
+        col.ref_pocs[col_list].get(col_ref as usize).copied(),
+        g.ref_poc(0, 0),
+    ) else {
+        return None;
+    };
+    let scale = dist_scale_factor(g.poc, curr_ref_poc, col.poc, col_ref_poc);
+    Some(scale_mv_fixed(
+        super::inter::Mv::new(
+            round_mv_comp(field.mv_field[col_list].mv.hor),
+            round_mv_comp(field.mv_field[col_list].mv.ver),
+        ),
+        scale,
+    ))
 }
 
 /// `PU::getAffineMergeCand` (`UnitTools.cpp:3377-...`): SbTMVP, inheritted
@@ -2779,34 +2874,19 @@ fn derive_affine_merge_list(g: &Gen<'_>, node: &Node, is_b: bool) -> Vec<AffineP
     let target = g.ref_poc(0, 0);
     let is_b = is_b && g.sh.slice_type == super::hls::VvcSliceType::B;
 
-    // SbTMVP: the collocated subblock MV grid supplies the control point MVs.
-    if g.ph.temporal_mvp_enabled && w + h > 12 {
-        if let Some(col) = &g.collocated {
-            let corners = [
-                (x, y),
-                (x + w - 1, y),
-                (x, y + h - 1),
-                (x + w - 1, y + h - 1),
-            ];
-            let mvs: Vec<_> = corners
-                .iter()
-                .filter_map(|&(px, py)| col.mv_grid.get_at_luma(px, py))
-                .map(|c| c.mv_field[0].mv)
-                .collect();
-            if mvs.len() >= 3 {
-                let params = affine_from_corners(
-                    node,
-                    mvs[0],
-                    mvs[1],
-                    mvs[2],
-                    mvs.get(3).copied(),
-                    [0, -1],
-                    1,
-                    super::inter::BCW_DEFAULT,
-                );
-                list.push(params);
-            }
-        }
+    // SbTMVP: VTM copies the collocated centre MV to all three control points.
+    if let Some(mv) = affine_sbtmvp_candidate(g, node) {
+        let params = affine_from_corners(
+            node,
+            mv,
+            mv,
+            mv,
+            None,
+            [0, -1],
+            1,
+            super::inter::BCW_DEFAULT,
+        );
+        list.push(params);
     }
 
     // Inherited affine candidates: the neighbour's affine field is evaluated
@@ -2942,6 +3022,206 @@ fn derive_affine_merge_list(g: &Gen<'_>, node: &Node, is_b: bool) -> Vec<AffineP
     list
 }
 
+/// Affine AMVP control-point predictors `(LT, RT, LB)` in internal units.
+type AffineMvp = (super::inter::Mv, super::inter::Mv, super::inter::Mv);
+
+/// `PU::xInheritedAffineMv` (`UnitTools.cpp:2608-2668`): evaluate an affine
+/// neighbour's field at this CU's control points with the 6-bit fixed-point
+/// slope VTM uses, including the top-CTU-boundary LB/RB fallback.
+fn inherited_affine_mvp(
+    p: &AffineParams,
+    cur: (usize, usize),
+    cur_w: usize,
+    cur_h: usize,
+    ctu: usize,
+    six: bool,
+) -> AffineMvp {
+    let (nx, ny, nw, nh) = (p.x, p.y, p.w, p.h);
+    let boundary = (ny + nh) % ctu == 0 && ny + nh == cur.1;
+    let (lt, rt, lb) = if boundary {
+        (
+            p.mv_at(nx, ny + nh - 1),
+            p.mv_at(nx + nw - 1, ny + nh - 1),
+            p.mv_lb,
+        )
+    } else {
+        (p.mv0, p.mv_rt, p.mv_lb)
+    };
+    let nei_y = ny + if boundary { nh } else { 0 };
+    let (lh, lv) = mv_i64(lt);
+    let (rh, rv) = mv_i64(rt);
+    let (bh, bv) = mv_i64(lb);
+    let shift = 6i32;
+    let sx = shift - nw.max(1).trailing_zeros() as i32;
+    let dhx = (rh - lh) << sx;
+    let dhy = (rv - lv) << sx;
+    let (dvx, dvy) = if p.six && !boundary {
+        let sy = shift - nh.max(1).trailing_zeros() as i32;
+        ((bh - lh) << sy, (bv - lv) << sy)
+    } else {
+        (-dhy, dhx)
+    };
+    let scale = 1i64 << shift;
+    let at = |dx: i64, dy: i64| {
+        mv_from_i64(
+            (lh * scale + dhx * dx + dvx * dy) >> shift,
+            (lv * scale + dhy * dx + dvy * dy) >> shift,
+        )
+    };
+    let dy = cur.1 as i64 - nei_y as i64;
+    let dy_h = cur.1 as i64 + cur_h as i64 - nei_y as i64;
+    (
+        at(cur.0 as i64 - nx as i64, dy),
+        at(cur.0 as i64 + cur_w as i64 - nx as i64, dy),
+        if six {
+            at(cur.0 as i64 - nx as i64, dy_h)
+        } else {
+            super::inter::Mv::default()
+        },
+    )
+}
+
+/// `PU::fillAffineMvpCand` (`UnitTools.cpp:2684-2985`): up to two inherited
+/// affine candidates, then constructed corner candidates, TMVP and zero
+/// padding. All predictors are rounded onto the affine AMVR grid.
+fn derive_affine_amvp_list(
+    g: &Gen<'_>,
+    node: &Node,
+    list_idx: usize,
+    ref_idx: usize,
+    imv: u8,
+    six: bool,
+) -> [AffineMvp; 2] {
+    let (x, y, w, h) = (node.x, node.y, node.w, node.h);
+    let target = g.ref_poc(list_idx, ref_idx as i8);
+    let mut out: Vec<AffineMvp> = Vec::with_capacity(2);
+
+    // Inherited candidates: LB first (BL, then L), then RT (AR, A, AL).
+    let add_inherited = |pos: (usize, usize), out: &mut Vec<AffineMvp>| -> bool {
+        if out.len() >= 2 {
+            return false;
+        }
+        let Some(m) = g.motion(pos.0, pos.1) else {
+            return false;
+        };
+        let Some(p) = m.affine_params else {
+            return false;
+        };
+        if m.inter_dir & (1 << list_idx) == 0 || g.ref_poc(list_idx, p.ref_idx[list_idx]) != target
+        {
+            return false;
+        }
+        let (lt, rt, lb) = inherited_affine_mvp(&p, (x, y), w, h, g.ctu, six);
+        let round = |v| round_to_affine_amvr(v, imv);
+        out.push((round(lt), round(rt), round(lb)));
+        true
+    };
+    if !add_inherited((x.saturating_sub(1), y + h), &mut out) {
+        add_inherited((x.saturating_sub(1), y + h - 1), &mut out);
+    }
+    if !add_inherited((x + w, y.saturating_sub(1)), &mut out) {
+        if !add_inherited((x + w - 1, y.saturating_sub(1)), &mut out) {
+            add_inherited((x.saturating_sub(1), y.saturating_sub(1)), &mut out);
+        }
+    }
+
+    // Constructed candidates from translational corner MVs. `addMVPCandUnscaled`
+    // accepts only a neighbour whose reference POC equals the target one.
+    let round = |v| round_to_affine_amvr(v, imv);
+    let corner = |positions: &[(usize, usize)]| -> Option<super::inter::Mv> {
+        for &(px, py) in positions {
+            let Some(m) = g.motion(px, py) else { continue };
+            if m.has(list_idx) && g.ref_poc(list_idx, m.ref_idx[list_idx]) == target {
+                return Some(round(m.mv[list_idx]));
+            }
+        }
+        None
+    };
+    let lt = corner(&[
+        (x.saturating_sub(1), y.saturating_sub(1)),
+        (x, y.saturating_sub(1)),
+        (x.saturating_sub(1), y),
+    ]);
+    let rt = corner(&[
+        (x + w - 1, y.saturating_sub(1)),
+        (x + w, y.saturating_sub(1)),
+    ]);
+    let lb = corner(&[(x - 1, y + h - 1), (x - 1, y + h)]);
+    let pattern = usize::from(lt.is_some())
+        | (usize::from(rt.is_some()) << 1)
+        | (usize::from(lb.is_some()) << 2);
+    if out.len() < 2 && (pattern == 7 || (pattern == 3 && !six)) {
+        out.push((
+            lt.unwrap_or_default(),
+            rt.unwrap_or_default(),
+            lb.unwrap_or_default(),
+        ));
+    }
+    if out.len() < 2 {
+        for i in (0..3).rev() {
+            if out.len() >= 2 {
+                break;
+            }
+            if pattern & (1 << i) != 0 {
+                let mv = [lt, rt, lb][i].unwrap_or_default();
+                out.push((mv, mv, mv));
+            }
+        }
+    }
+    if out.len() < 2 && g.ph.temporal_mvp_enabled {
+        if let Some(t) = tmvp_candidate(g, node, list_idx, ref_idx as i8) {
+            let mv = round(t.mv_field[list_idx].mv);
+            out.push((mv, mv, mv));
+        }
+    }
+    while out.len() < 2 {
+        out.push((
+            super::inter::Mv::default(),
+            super::inter::Mv::default(),
+            super::inter::Mv::default(),
+        ));
+    }
+    [out[0], out[1]]
+}
+
+/// Build affine parameters from AMVP control-point MVs. VTM's
+/// `PU::setAllAffineMv` derives the vertical slope by rotating the horizontal
+/// one for 4-parameter affine, ignoring the LB candidate.
+fn affine_params_from_amvp(
+    node: &Node,
+    lt: super::inter::Mv,
+    rt: super::inter::Mv,
+    lb: super::inter::Mv,
+    six: bool,
+    ref_idx: [i8; 2],
+    inter_dir: u8,
+    bcw: u8,
+) -> AffineParams {
+    let dvx = mv_div(mv_diff(rt, lt), node.w.max(1) as i32);
+    let dvy = if six {
+        mv_div(mv_diff(lb, lt), node.h.max(1) as i32)
+    } else {
+        super::inter::Mv::new(-dvx.ver, dvx.hor)
+    };
+    AffineParams {
+        valid: true,
+        six,
+        x: node.x,
+        y: node.y,
+        w: node.w,
+        h: node.h,
+        mv0: lt,
+        mv_rt: rt,
+        mv_lb: lb,
+        dvx,
+        dvy,
+        dvxy: super::inter::Mv::default(),
+        ref_idx,
+        inter_dir,
+        bcw,
+    }
+}
+
 /// Resolve the motion vector(s) of an inter coding unit, run motion
 /// compensation into `pred_{y,u,v}` and reconstruct the residual on top.
 fn reconstruct_inter_cu(
@@ -2961,10 +3241,28 @@ fn reconstruct_inter_cu(
                 .unwrap_or_else(|| list[0])
         } else {
             let r0 = cu.ref_idx[0].max(0) as usize;
-            let mvp = derive_amvp_list(g, node, 0, r0, &g.hmvp, cu.imv)[0];
-            let d = mvd_to_internal(cu.mvd_affi[0][0], cu.imv);
-            let mv0 = super::inter::Mv::new(mvp.hor + d.hor, mvp.ver + d.ver);
-            affine_from_corners(node, mv0, mv0, mv0, None, cu.ref_idx, cu.inter_dir, cu.bcw)
+            let (mvp_lt, mvp_rt, mvp_lb) =
+                derive_affine_amvp_list(g, node, 0, r0, cu.imv, cu.affine_6param)
+                    [usize::from(cu.mvp_idx[0])];
+            let d0 = affine_mvd_to_internal(cu.mvd_affi[0][0], cu.imv);
+            let d1 = affine_mvd_to_internal(cu.mvd_affi[0][1], cu.imv);
+            let d2 = affine_mvd_to_internal(cu.mvd_affi[0][2], cu.imv);
+            let add = |a: super::inter::Mv, b: super::inter::Mv| {
+                super::inter::Mv::new(a.hor + b.hor, a.ver + b.ver)
+            };
+            let lt = add(mvp_lt, d0);
+            let rt = add(add(mvp_rt, d0), d1);
+            let lb = add(add(mvp_lb, d0), d2);
+            affine_params_from_amvp(
+                node,
+                lt,
+                rt,
+                lb,
+                cu.affine_6param,
+                cu.ref_idx,
+                cu.inter_dir,
+                cu.bcw,
+            )
         };
         let cand = super::inter::InterMergeCand {
             inter_dir: if is_b_slice { 3 } else { 1 },
