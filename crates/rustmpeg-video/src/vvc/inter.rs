@@ -1515,68 +1515,136 @@ fn dmvr_subpel_1d(s0: i64, s1: i64, s2: i64) -> i32 {
     }
 }
 
-/// Refine a symmetric bi-predicted Merge motion vector pair `(mv0, mv1)` on a
-/// subblock of size `(dx, dy)` using Decoder-Side Motion Vector Refinement (DMVR).
-///
-/// Normative source: ITU-T Rec. H.266 §8.5.3 (PDF pp. 316–324);
-/// VTM `InterPrediction.cpp:1737-2005` (`xProcessDMVR`, `xDmvrSubpelRefine`).
+#[inline]
+fn sample_clamped_16(plane: &Plane16, x: isize, y: isize) -> i32 {
+    let cx = x.clamp(0, plane.width as isize - 1) as usize;
+    let cy = y.clamp(0, plane.height as isize - 1) as usize;
+    i32::from(plane.get(cx, cy))
+}
+
+/// Core normative DMVR subblock refinement with 10-bit bilinear internal precision
+/// (ITU-T Rec. H.266 §8.5.3.2.2 Eq. 615–632, §8.5.3.3–§8.5.3.5).
 #[allow(clippy::too_many_arguments)]
-pub fn refine_dmvr_subblock(
-    ref0: &Plane,
-    ref1: &Plane,
+fn refine_dmvr_core<F0, F1>(
+    get0: F0,
+    get1: F1,
     bx: isize,
     by: isize,
     dx: usize,
     dy: usize,
     mv0: Mv,
     mv1: Mv,
-) -> (Mv, Mv) {
-    let bilinear_pred = |plane: &Plane, mv: Mv, off_x: isize, off_y: isize| -> Vec<i32> {
-        let int_x = bx + ((mv.hor >> 4) as isize) + off_x;
-        let int_y = by + ((mv.ver >> 4) as isize) + off_y;
+    bit_depth: u8,
+) -> (Mv, Mv, i64)
+where
+    F0: Fn(isize, isize) -> i32,
+    F1: Fn(isize, isize) -> i32,
+{
+    if dx == 0 || dy == 0 {
+        return (mv0, mv1, 0);
+    }
+
+    let bd = i32::from(bit_depth.clamp(8, 16));
+    // H.266 §8.5.3.2.2 Eq. 615–621:
+    let shift1 = bd - 6;
+    let offset1 = 1i32 << (shift1 - 1);
+    let shift2 = 4i32;
+    let offset2 = 1i32 << (shift2 - 1); // 8
+    let shift3 = 10 - bd;
+    let shift4 = bd - 10;
+    let offset4 = if shift4 > 0 { 1i32 << (shift4 - 1) } else { 0 };
+
+    let pred_w = dx + 4;
+    let pred_h = dy + 4;
+
+    let build_bilinear = |get_p: &dyn Fn(isize, isize) -> i32, mv: Mv| -> Vec<i32> {
+        let base_x = bx + ((mv.hor >> 4) as isize) - 2;
+        let base_y = by + ((mv.ver >> 4) as isize) - 2;
         let fx = (mv.hor & 15) as usize;
         let fy = (mv.ver & 15) as usize;
         let wx = &BILINEAR_FILTER_PREC4[fx];
         let wy = &BILINEAR_FILTER_PREC4[fy];
-        let mut out = vec![0i32; dx * dy];
-        for y in 0..dy {
-            let py = int_y + y as isize;
-            for x in 0..dx {
-                let px = int_x + x as isize;
-                let h0 = (sample_clamped(plane, px, py) * wx[0]
-                    + sample_clamped(plane, px + 1, py) * wx[1]
-                    + 8)
-                    >> 4;
-                let h1 = (sample_clamped(plane, px, py + 1) * wx[0]
-                    + sample_clamped(plane, px + 1, py + 1) * wx[1]
-                    + 8)
-                    >> 4;
-                out[y * dx + x] = (h0 * wy[0] + h1 * wy[1] + 8) >> 4;
+        let mut out = vec![0i32; pred_w * pred_h];
+
+        if fx == 0 && fy == 0 {
+            // H.266 Eq. 626
+            for y in 0..pred_h {
+                let py = base_y + y as isize;
+                for x in 0..pred_w {
+                    let s = get_p(base_x + x as isize, py);
+                    out[y * pred_w + x] = if bd <= 10 {
+                        s << shift3
+                    } else {
+                        (s + offset4) >> shift4
+                    };
+                }
+            }
+        } else if fy == 0 {
+            // H.266 Eq. 627
+            for y in 0..pred_h {
+                let py = base_y + y as isize;
+                for x in 0..pred_w {
+                    let px = base_x + x as isize;
+                    out[y * pred_w + x] =
+                        ((wx[0] * get_p(px, py) + wx[1] * get_p(px + 1, py)) + offset1) >> shift1;
+                }
+            }
+        } else if fx == 0 {
+            // H.266 Eq. 628
+            for y in 0..pred_h {
+                let py = base_y + y as isize;
+                for x in 0..pred_w {
+                    let px = base_x + x as isize;
+                    out[y * pred_w + x] =
+                        ((wy[0] * get_p(px, py) + wy[1] * get_p(px, py + 1)) + offset1) >> shift1;
+                }
+            }
+        } else {
+            // H.266 Eq. 629–630
+            for y in 0..pred_h {
+                let py = base_y + y as isize;
+                for x in 0..pred_w {
+                    let px = base_x + x as isize;
+                    let t0 =
+                        ((wx[0] * get_p(px, py) + wx[1] * get_p(px + 1, py)) + offset1) >> shift1;
+                    let t1 = ((wx[0] * get_p(px, py + 1) + wx[1] * get_p(px + 1, py + 1))
+                        + offset1)
+                        >> shift1;
+                    out[y * pred_w + x] = ((wy[0] * t0 + wy[1] * t1) + offset2) >> shift2;
+                }
             }
         }
         out
     };
 
-    // 5x5 integer grid (`-2..=2`) bilateral SAD with 2-row subsampling (`InterPrediction.cpp:1666-1710`).
+    let p0 = build_bilinear(&get0, mv0);
+    let p1 = build_bilinear(&get1, mv1);
+
+    // 5x5 integer grid (`-2..=2`) bilateral SAD with 2-row subsampling (H.266 §8.5.3.3 Eq. 631).
     let mut sads = [[i64::MAX / 4; 5]; 5];
     let eval_cost = |ox: isize, oy: isize| -> i64 {
-        let p0 = bilinear_pred(ref0, mv0, ox, oy);
-        let p1 = bilinear_pred(ref1, mv1, -ox, -oy);
         let mut cost = 0i64;
         for y in (0..dy).step_by(2) {
+            let y0 = (y as isize + 2 + oy) as usize;
+            let y1 = (y as isize + 2 - oy) as usize;
+            let row0 = y0 * pred_w;
+            let row1 = y1 * pred_w;
             for x in 0..dx {
-                cost += i64::from((p0[y * dx + x] - p1[y * dx + x]).abs());
+                let x0 = (x as isize + 2 + ox) as usize;
+                let x1 = (x as isize + 2 - ox) as usize;
+                cost += i64::from((p0[row0 + x0] - p1[row1 + x1]).abs());
             }
         }
         cost
     };
 
     let mut min_cost = eval_cost(0, 0);
+    // H.266 Eq. 632: 25% bias favoring (0, 0).
     min_cost -= min_cost >> 2;
     sads[2][2] = min_cost;
 
     if min_cost < (dx * dy) as i64 {
-        return (mv0, mv1);
+        return (mv0, mv1, min_cost);
     }
 
     let mut best_ix = 0isize;
@@ -1609,7 +1677,98 @@ pub fn refine_dmvr_subblock(
     (
         mv0.add(delta_mv).clip_to_storage(),
         mv1.sub(delta_mv).clip_to_storage(),
+        min_cost,
     )
+}
+
+/// Refine a symmetric bi-predicted Merge motion vector pair `(mv0, mv1)` on a
+/// 16-bit [`Plane16`] subblock of size `(dx, dy)` at `bit_depth` (`8..=12`),
+/// returning `(refined_mv0, refined_mv1, dmvr_sad)` with normative 10-bit bilinear
+/// internal precision.
+///
+/// Callers gate BDOF on `dmvr_sad >= 2 * (dx * dy) as i64` per ITU-T Rec. H.266 §8.5.6.5.
+///
+/// Normative source: ITU-T Rec. H.266 §8.5.3.2.2 Eq. 615–632, §8.5.3.3–§8.5.3.5.
+#[allow(clippy::too_many_arguments)]
+pub fn refine_dmvr_subblock_bd(
+    ref0: &Plane16,
+    ref1: &Plane16,
+    bx: isize,
+    by: isize,
+    dx: usize,
+    dy: usize,
+    mv0: Mv,
+    mv1: Mv,
+    bit_depth: u8,
+) -> (Mv, Mv, i64) {
+    if ref0.width == 0 || ref0.height == 0 || ref1.width == 0 || ref1.height == 0 {
+        return (mv0, mv1, 0);
+    }
+    refine_dmvr_core(
+        |px, py| sample_clamped_16(ref0, px, py),
+        |px, py| sample_clamped_16(ref1, px, py),
+        bx,
+        by,
+        dx,
+        dy,
+        mv0,
+        mv1,
+        bit_depth,
+    )
+}
+
+/// Refine a symmetric bi-predicted Merge motion vector pair `(mv0, mv1)` on an
+/// 8-bit [`Plane`] subblock of size `(dx, dy)` using normative 10-bit bilinear
+/// internal precision (`shift1 = 2, offset1 = 2, shift3 = 2`), returning
+/// `(refined_mv0, refined_mv1, dmvr_sad)`.
+///
+/// Normative source: ITU-T Rec. H.266 §8.5.3.2.2 Eq. 615–632, §8.5.3.3–§8.5.3.5.
+#[allow(clippy::too_many_arguments)]
+pub fn refine_dmvr_subblock_with_sad(
+    ref0: &Plane,
+    ref1: &Plane,
+    bx: isize,
+    by: isize,
+    dx: usize,
+    dy: usize,
+    mv0: Mv,
+    mv1: Mv,
+) -> (Mv, Mv, i64) {
+    if ref0.width == 0 || ref0.height == 0 || ref1.width == 0 || ref1.height == 0 {
+        return (mv0, mv1, 0);
+    }
+    refine_dmvr_core(
+        |px, py| sample_clamped(ref0, px, py),
+        |px, py| sample_clamped(ref1, px, py),
+        bx,
+        by,
+        dx,
+        dy,
+        mv0,
+        mv1,
+        8,
+    )
+}
+
+/// Refine a symmetric bi-predicted Merge motion vector pair `(mv0, mv1)` on a
+/// subblock of size `(dx, dy)` using Decoder-Side Motion Vector Refinement (DMVR)
+/// with normative 10-bit bilinear internal precision.
+///
+/// Normative source: ITU-T Rec. H.266 §8.5.3 (PDF pp. 253–256);
+/// VTM `InterPrediction.cpp:1737-2005` (`xProcessDMVR`, `xDmvrSubpelRefine`).
+#[allow(clippy::too_many_arguments)]
+pub fn refine_dmvr_subblock(
+    ref0: &Plane,
+    ref1: &Plane,
+    bx: isize,
+    by: isize,
+    dx: usize,
+    dy: usize,
+    mv0: Mv,
+    mv1: Mv,
+) -> (Mv, Mv) {
+    let (r0, r1, _) = refine_dmvr_subblock_with_sad(ref0, ref1, bx, by, dx, dy, mv0, mv1);
+    (r0, r1)
 }
 
 /// Affine motion model degree (`4-parameter` or `6-parameter`, H.266 §8.5.5).
@@ -1932,17 +2091,136 @@ pub fn predict_inter_pu(
             let v0 = interpolate_chroma_block_420(&r0.v, cx, cy, cw, ch, f0.mv, false);
             return (py, u0, v0);
         }
-        let (mv0, mv1) = if enable_dmvr
+        let dmvr_applied = enable_dmvr
             && sym_poc
             && cand.bcw_idx == BCW_DEFAULT
+            && !r0.is_long_term
+            && !r1.is_long_term
             && w >= 8
             && h >= 8
-            && w * h >= 128
-        {
-            refine_dmvr_subblock(&r0.y, &r1.y, bx as isize, by as isize, w, h, f0.mv, f1.mv)
-        } else {
-            (f0.mv, f1.mv)
-        };
+            && w * h >= 128;
+
+        let use_bdof = enable_bdof
+            && sym_poc
+            && cand.bcw_idx == BCW_DEFAULT
+            && !r0.is_long_term
+            && !r1.is_long_term
+            && w >= 8
+            && h >= 8
+            && w * h >= 128;
+
+        if dmvr_applied || use_bdof {
+            let sb_w = w.min(16);
+            let sb_h = h.min(16);
+            let mut pred_y = vec![0i32; w * h];
+            let mut pred_u = vec![0i32; cw * ch];
+            let mut pred_v = vec![0i32; cw * ch];
+
+            let border_sb =
+                |plane: &Plane, sbx: isize, sby: isize, sw: usize, sh: usize, mv: Mv| -> Vec<i32> {
+                    let ew = sw + 2;
+                    let eh = sh + 2;
+                    let mut ext = vec![0i32; ew * eh];
+                    let fx = (mv.hor >> 4) as isize;
+                    let fy = (mv.ver >> 4) as isize;
+                    let xo = isize::from((mv.hor & 15) < 8);
+                    let yo = isize::from((mv.ver & 15) < 8);
+                    let raw = |px: isize, py: isize| {
+                        (sample_clamped(plane, px, py) << 6) - IF_INTERNAL_OFFS
+                    };
+                    for i in 0..ew {
+                        ext[i] = raw(sbx + fx - xo + i as isize, sby + fy - yo);
+                        ext[(eh - 1) * ew + i] = raw(
+                            sbx + fx - xo + i as isize,
+                            sby + fy + (sh + 1) as isize - yo,
+                        );
+                    }
+                    for r in 0..sh {
+                        let row = (r + 1) * ew;
+                        let py = sby + fy + 1 - yo + r as isize;
+                        ext[row] = raw(sbx + fx - xo, py);
+                        ext[row + ew - 1] = raw(sbx + fx - xo + (ew - 1) as isize, py);
+                    }
+                    ext
+                };
+
+            for sy in (0..h).step_by(sb_h) {
+                let cur_h = sb_h.min(h - sy);
+                for sx in (0..w).step_by(sb_w) {
+                    let cur_w = sb_w.min(w - sx);
+                    let sbx = (bx + sx) as isize;
+                    let sby = (by + sy) as isize;
+
+                    let (mv0, mv1, dmvr_sad) = if dmvr_applied {
+                        refine_dmvr_subblock_with_sad(
+                            &r0.y, &r1.y, sbx, sby, cur_w, cur_h, f0.mv, f1.mv,
+                        )
+                    } else {
+                        (f0.mv, f1.mv, 0)
+                    };
+
+                    let y0 = interpolate_luma_block(
+                        &r0.y,
+                        sbx,
+                        sby,
+                        cur_w,
+                        cur_h,
+                        mv0,
+                        true,
+                        cand.use_alt_hpel_if,
+                        false,
+                    );
+                    let y1 = interpolate_luma_block(
+                        &r1.y,
+                        sbx,
+                        sby,
+                        cur_w,
+                        cur_h,
+                        mv1,
+                        true,
+                        cand.use_alt_hpel_if,
+                        false,
+                    );
+
+                    // Normative H.266 §8.5.6.5 subblock BDOF gating on dmvrSad >= 2 * sbW * sbH.
+                    let apply_sb_bdof =
+                        use_bdof && (!dmvr_applied || dmvr_sad >= 2 * (cur_w * cur_h) as i64);
+                    let sb_y = if apply_sb_bdof {
+                        let e0 = border_sb(&r0.y, sbx, sby, cur_w, cur_h, mv0);
+                        let e1 = border_sb(&r1.y, sbx, sby, cur_w, cur_h, mv1);
+                        apply_bdof_luma_ext_neigh(&y0, &y1, &e0, &e1, cur_w, cur_h)
+                    } else {
+                        weighted_average_bi(&y0, &y1, cand.bcw_idx)
+                    };
+                    for r in 0..cur_h {
+                        let dst_off = (sy + r) * w + sx;
+                        let src_off = r * cur_w;
+                        pred_y[dst_off..dst_off + cur_w]
+                            .copy_from_slice(&sb_y[src_off..src_off + cur_w]);
+                    }
+
+                    let scw = cur_w / 2;
+                    let sch = cur_h / 2;
+                    let scx = cx + (sx / 2) as isize;
+                    let scy = cy + (sy / 2) as isize;
+                    let u0 = interpolate_chroma_block_420(&r0.u, scx, scy, scw, sch, mv0, true);
+                    let u1 = interpolate_chroma_block_420(&r1.u, scx, scy, scw, sch, mv1, true);
+                    let sb_u = weighted_average_bi(&u0, &u1, cand.bcw_idx);
+                    let v0 = interpolate_chroma_block_420(&r0.v, scx, scy, scw, sch, mv0, true);
+                    let v1 = interpolate_chroma_block_420(&r1.v, scx, scy, scw, sch, mv1, true);
+                    let sb_v = weighted_average_bi(&v0, &v1, cand.bcw_idx);
+                    for r in 0..sch {
+                        let dst_off = (sy / 2 + r) * cw + (sx / 2);
+                        let src_off = r * scw;
+                        pred_u[dst_off..dst_off + scw]
+                            .copy_from_slice(&sb_u[src_off..src_off + scw]);
+                        pred_v[dst_off..dst_off + scw]
+                            .copy_from_slice(&sb_v[src_off..src_off + scw]);
+                    }
+                }
+            }
+            return (pred_y, pred_u, pred_v);
+        }
 
         let y0 = interpolate_luma_block(
             &r0.y,
@@ -1950,7 +2228,7 @@ pub fn predict_inter_pu(
             by as isize,
             w,
             h,
-            mv0,
+            f0.mv,
             true,
             cand.use_alt_hpel_if,
             false,
@@ -1961,67 +2239,19 @@ pub fn predict_inter_pu(
             by as isize,
             w,
             h,
-            mv1,
+            f1.mv,
             true,
             cand.use_alt_hpel_if,
             false,
         );
+        let pred_y = weighted_average_bi(&y0, &y1, cand.bcw_idx);
 
-        // VTM `motionCompensation`: BDOF is only applied directly to CUs no
-        // larger than MAX_BDOF_APPLICATION_REGION (16). Larger CUs go through
-        // the sub-PU path, which does not use the CU-wide BIO kernel.
-        let pred_y = if enable_bdof
-            && sym_poc
-            && cand.bcw_idx == BCW_DEFAULT
-            && !r0.is_long_term
-            && !r1.is_long_term
-            && w >= 8
-            && h >= 8
-            && w <= 16
-            && h <= 16
-            && w * h >= 128
-        {
-            {
-                let border = |plane: &Plane, mv: Mv| -> Vec<i32> {
-                    let ew = w + 2;
-                    let eh = h + 2;
-                    let mut ext = vec![0i32; ew * eh];
-                    let fx = (mv.hor >> 4) as isize;
-                    let fy = (mv.ver >> 4) as isize;
-                    let xo = isize::from((mv.hor & 15) < 8);
-                    let yo = isize::from((mv.ver & 15) < 8);
-                    let raw = |px: isize, py: isize| {
-                        (sample_clamped(plane, px, py) << 6) - IF_INTERNAL_OFFS
-                    };
-                    for i in 0..ew {
-                        ext[i] = raw(bx as isize + fx - xo + i as isize, by as isize + fy - yo);
-                        ext[(eh - 1) * ew + i] = raw(
-                            bx as isize + fx - xo + i as isize,
-                            by as isize + fy + (h + 1) as isize - yo,
-                        );
-                    }
-                    for r in 0..h {
-                        let row = (r + 1) * ew;
-                        let py = by as isize + fy + 1 - yo + r as isize;
-                        ext[row] = raw(bx as isize + fx - xo, py);
-                        ext[row + ew - 1] = raw(bx as isize + fx - xo + (ew - 1) as isize, py);
-                    }
-                    ext
-                };
-                let e0 = border(&r0.y, mv0);
-                let e1 = border(&r1.y, mv1);
-                apply_bdof_luma_ext_neigh(&y0, &y1, &e0, &e1, w, h)
-            }
-        } else {
-            weighted_average_bi(&y0, &y1, cand.bcw_idx)
-        };
-
-        let u0 = interpolate_chroma_block_420(&r0.u, cx, cy, cw, ch, mv0, true);
-        let u1 = interpolate_chroma_block_420(&r1.u, cx, cy, cw, ch, mv1, true);
+        let u0 = interpolate_chroma_block_420(&r0.u, cx, cy, cw, ch, f0.mv, true);
+        let u1 = interpolate_chroma_block_420(&r1.u, cx, cy, cw, ch, f1.mv, true);
         let pred_u = weighted_average_bi(&u0, &u1, cand.bcw_idx);
 
-        let v0 = interpolate_chroma_block_420(&r0.v, cx, cy, cw, ch, mv0, true);
-        let v1 = interpolate_chroma_block_420(&r1.v, cx, cy, cw, ch, mv1, true);
+        let v0 = interpolate_chroma_block_420(&r0.v, cx, cy, cw, ch, f0.mv, true);
+        let v1 = interpolate_chroma_block_420(&r1.v, cx, cy, cw, ch, f1.mv, true);
         let pred_v = weighted_average_bi(&v0, &v1, cand.bcw_idx);
 
         (pred_y, pred_u, pred_v)
@@ -2258,7 +2488,7 @@ pub fn interpolate_luma_block_16(
 
     let head_room = (14 - bd).max(2);
     let shift1 = 6 - head_room;
-    let shift2 = if for_bi_pred { 6 } else { 12 - bd };
+    let shift2 = if for_bi_pred { 6 } else { 6 + head_room };
     let add2 = if for_bi_pred { 0 } else { 1i32 << (shift2 - 1) };
 
     let mut out = vec![0i32; w * h];
@@ -2795,7 +3025,7 @@ pub fn interpolate_chroma_block_format_16(
 
     let head_room = (14 - bd).max(2);
     let shift1 = 6 - head_room;
-    let shift2 = if for_bi_pred { 6 } else { 12 - bd };
+    let shift2 = if for_bi_pred { 6 } else { 6 + head_room };
     let add2 = if for_bi_pred { 0 } else { 1i32 << (shift2 - 1) };
 
     let mut out = vec![0i32; cw * ch];
@@ -3049,6 +3279,908 @@ pub fn interpolate_chroma_rpr_block_16(
     out
 }
 
+/// BDOF kernel at `bit_depth` (`8..=12`) with VTM raw-reference one-pixel border samples
+/// (ITU-T Rec. H.266 §8.5.6.5 Eq. 951–968).
+#[allow(clippy::too_many_arguments)]
+fn apply_bdof_luma_ext_neigh_16(
+    pred0: &[i32],
+    pred1: &[i32],
+    ext0: &[i32],
+    ext1: &[i32],
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+) -> Vec<u16> {
+    let bd = i32::from(bit_depth.clamp(8, 12));
+    let max_val = (1i32 << bd) - 1;
+    let head_room = (14 - bd).max(2);
+    let internal_offs = 1i32 << (bd + head_room - 1);
+    let shift_num = head_room + 1; // H.266 §8.5.6.5 shift4 = Max(3, 15 - BitDepth)
+    let offset = (1i32 << (shift_num - 1)) + 2 * internal_offs;
+    let limit = 15i32;
+
+    let ext_w = w + 2;
+    let ext_h = h + 2;
+    let pad_buf = |src: &[i32], ext: Option<&[i32]>| -> Vec<i32> {
+        let mut p = vec![0i32; ext_w * ext_h];
+        for y in 0..h {
+            let sy = y + 1;
+            p[sy * ext_w] = ext.map_or(src[y * w], |e| e[sy * ext_w]);
+            for x in 0..w {
+                p[sy * ext_w + x + 1] = src[y * w + x];
+            }
+            p[sy * ext_w + w + 1] = ext.map_or(src[y * w + w - 1], |e| e[sy * ext_w + w + 1]);
+        }
+        for x in 0..ext_w {
+            let rep_top = if x == 0 {
+                src[0]
+            } else if x <= w {
+                src[x - 1]
+            } else {
+                src[w - 1]
+            };
+            p[x] = ext.map_or(rep_top, |e| e[x]);
+            let rep_bot = if x == 0 {
+                src[(h - 1) * w]
+            } else if x <= w {
+                src[(h - 1) * w + x - 1]
+            } else {
+                src[(h - 1) * w + w - 1]
+            };
+            p[(h + 1) * ext_w + x] = ext.map_or(rep_bot, |e| e[(h + 1) * ext_w + x]);
+        }
+        p
+    };
+    let p0 = pad_buf(pred0, None);
+    let p1 = pad_buf(pred1, None);
+    let g0 = pad_buf(pred0, Some(ext0));
+    let g1 = pad_buf(pred1, Some(ext1));
+
+    let compute_grads = |p: &[i32]| -> (Vec<i32>, Vec<i32>) {
+        let mut gx = vec![0i32; ext_w * ext_h];
+        let mut gy = vec![0i32; ext_w * ext_h];
+        for y in 1..=h {
+            for x in 1..=w {
+                let idx = y * ext_w + x;
+                gx[idx] = (p[idx + 1] >> 6) - (p[idx - 1] >> 6);
+                gy[idx] = (p[idx + ext_w] >> 6) - (p[idx - ext_w] >> 6);
+            }
+            gx[y * ext_w] = gx[y * ext_w + 1];
+            gx[y * ext_w + w + 1] = gx[y * ext_w + w];
+            gy[y * ext_w] = gy[y * ext_w + 1];
+            gy[y * ext_w + w + 1] = gy[y * ext_w + w];
+        }
+        for x in 0..ext_w {
+            gx[x] = gx[ext_w + x];
+            gx[(h + 1) * ext_w + x] = gx[h * ext_w + x];
+            gy[x] = gy[ext_w + x];
+            gy[(h + 1) * ext_w + x] = gy[h * ext_w + x];
+        }
+        (gx, gy)
+    };
+
+    let (gx0, gy0) = compute_grads(&g0);
+    let (gx1, gy1) = compute_grads(&g1);
+
+    let mut dst = vec![0u16; w * h];
+    for yu in 0..(h >> 2) {
+        for xu in 0..(w >> 2) {
+            let mut sum_abs_gx = 0i32;
+            let mut sum_abs_gy = 0i32;
+            let mut sum_dix = 0i32;
+            let mut sum_diy = 0i32;
+            let mut sum_sign_gy_gx = 0i32;
+
+            for dy in 0..6 {
+                let py = yu * 4 + dy;
+                for dx in 0..6 {
+                    let px = xu * 4 + dx;
+                    let idx = py * ext_w + px;
+                    let tmp_gx = (gx0[idx] + gx1[idx]) >> 1;
+                    let tmp_gy = (gy0[idx] + gy1[idx]) >> 1;
+                    let tmp_di = (p1[idx] >> 4) - (p0[idx] >> 4);
+                    sum_abs_gx += tmp_gx.abs();
+                    sum_abs_gy += tmp_gy.abs();
+                    sum_dix += if tmp_gx < 0 {
+                        -tmp_di
+                    } else if tmp_gx == 0 {
+                        0
+                    } else {
+                        tmp_di
+                    };
+                    sum_diy += if tmp_gy < 0 {
+                        -tmp_di
+                    } else if tmp_gy == 0 {
+                        0
+                    } else {
+                        tmp_di
+                    };
+                    sum_sign_gy_gx += if tmp_gy < 0 {
+                        -tmp_gx
+                    } else if tmp_gy == 0 {
+                        0
+                    } else {
+                        tmp_gx
+                    };
+                }
+            }
+
+            let tmpx = if sum_abs_gx == 0 {
+                0
+            } else {
+                right_shift_msb(4 * sum_dix, sum_abs_gx).clamp(-limit, limit)
+            };
+            let tmp_data = (sum_sign_gy_gx * tmpx) >> 1;
+            let tmpy = if sum_abs_gy == 0 {
+                0
+            } else {
+                right_shift_msb(4 * sum_diy - tmp_data, sum_abs_gy).clamp(-limit, limit)
+            };
+
+            for dy in 0..4 {
+                let y = yu * 4 + dy;
+                for dx in 0..4 {
+                    let x = xu * 4 + dx;
+                    let idx = (y + 1) * ext_w + (x + 1);
+                    let b = tmpx * (gx0[idx] - gx1[idx]) + tmpy * (gy0[idx] - gy1[idx]);
+                    dst[y * w + x] =
+                        ((p0[idx] + p1[idx] + b + offset) >> shift_num).clamp(0, max_val) as u16;
+                }
+            }
+        }
+    }
+    dst
+}
+
+#[inline]
+fn wp_luma_entry_active(entry: &super::wp_vb::RefWeightEntry, luma_log2_denom: u8) -> bool {
+    entry.luma_weight_flag
+        || entry.luma_weight != (1i32 << luma_log2_denom)
+        || entry.luma_offset != 0
+}
+
+#[inline]
+fn wp_chroma_entry_active(entry: &super::wp_vb::RefWeightEntry, chroma_log2_denom: u8) -> bool {
+    let id = 1i32 << chroma_log2_denom;
+    entry.chroma_weight_flag
+        || entry.chroma_weight[0] != id
+        || entry.chroma_weight[1] != id
+        || entry.chroma_offset[0] != 0
+        || entry.chroma_offset[1] != 0
+}
+
+/// Produce 8/10/12-bit luma and multi-chroma-format (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`)
+/// inter prediction blocks `(pred_y, pred_u, pred_v)` for a PU at luma position `(bx, by)`
+/// of luma size `(w, h)` from [`Plane16`] reference planes.
+///
+/// Supports uni-prediction, bi-prediction with BCW (`BCW_WEIGHTS`), explicit weighted
+/// prediction (`wp: Option<&PredWeightTable>`, H.266 §8.5.6.6.3), per-16x16 subblock
+/// DMVR (`refine_dmvr_subblock_bd`, H.266 §8.5.3), and normative subblock BDOF gating
+/// (`dmvr_sad >= 2 * sb_w * sb_h`, H.266 §8.5.6.5).
+#[allow(clippy::too_many_arguments)]
+pub fn predict_inter_pu_16(
+    cand: &InterMergeCand,
+    ref0_y: Option<&Plane16>,
+    ref0_u: Option<&Plane16>,
+    ref0_v: Option<&Plane16>,
+    ref1_y: Option<&Plane16>,
+    ref1_u: Option<&Plane16>,
+    ref1_v: Option<&Plane16>,
+    curr_poc: i32,
+    ref0_poc: i32,
+    ref1_poc: i32,
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+    chroma_format: ChromaFormatIdc,
+    wp: Option<&super::wp_vb::PredWeightTable>,
+    enable_bdof: bool,
+    enable_dmvr: bool,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    let bd = bit_depth.clamp(8, 12);
+    let bd_i32 = i32::from(bd);
+    let max_val = (1i32 << bd_i32) - 1;
+    let mid_val = 1u16 << (bd - 1);
+    let head_room = (14 - bd_i32).max(2);
+    let internal_offs = 1i32 << (bd_i32 + head_room - 1);
+
+    let has_chroma = chroma_format.is_chroma_enabled();
+    let sub_w = chroma_format.sub_width_c();
+    let sub_h = chroma_format.sub_height_c();
+    let cw = if has_chroma { w / sub_w } else { 0 };
+    let ch = if has_chroma { h / sub_h } else { 0 };
+    let cx = (bx / sub_w) as isize;
+    let cy = (by / sub_h) as isize;
+
+    let f0 = cand.mv_field[0];
+    let f1 = cand.mv_field[1];
+    let has_l0 = (cand.inter_dir & 1) != 0 && f0.is_valid() && ref0_y.is_some();
+    let has_l1 = (cand.inter_dir & 2) != 0 && f1.is_valid() && ref1_y.is_some();
+
+    let to_unsigned_internal =
+        |buf: &[i32]| -> Vec<i32> { buf.iter().map(|&v| v + internal_offs).collect() };
+
+    if has_l0 && has_l1 {
+        let r0_y = ref0_y.expect("checked is_some");
+        let r1_y = ref1_y.expect("checked is_some");
+        let ref_idx0 = f0.ref_idx.max(0) as usize;
+        let ref_idx1 = f1.ref_idx.max(0) as usize;
+
+        let wp_l0 = wp.and_then(|t| t.l0_weights.get(ref_idx0));
+        let wp_l1 = wp.and_then(|t| t.l1_weights.get(ref_idx1));
+        let use_wp_luma = wp.is_some_and(|t| {
+            cand.bcw_idx == BCW_DEFAULT
+                && (wp_l0.is_some_and(|e| wp_luma_entry_active(e, t.luma_log2_weight_denom))
+                    || wp_l1.is_some_and(|e| wp_luma_entry_active(e, t.luma_log2_weight_denom)))
+        });
+        let use_wp_chroma = has_chroma
+            && wp.is_some_and(|t| {
+                cand.bcw_idx == BCW_DEFAULT
+                    && (wp_l0
+                        .is_some_and(|e| wp_chroma_entry_active(e, t.chroma_log2_weight_denom))
+                        || wp_l1
+                            .is_some_and(|e| wp_chroma_entry_active(e, t.chroma_log2_weight_denom)))
+            });
+
+        let sym_poc = (curr_poc - ref0_poc) == -(curr_poc - ref1_poc);
+
+        let dmvr_applied = enable_dmvr
+            && !use_wp_luma
+            && !use_wp_chroma
+            && sym_poc
+            && cand.bcw_idx == BCW_DEFAULT
+            && w >= 8
+            && h >= 8
+            && w * h >= 128;
+
+        let use_bdof = enable_bdof
+            && !use_wp_luma
+            && sym_poc
+            && cand.bcw_idx == BCW_DEFAULT
+            && w >= 8
+            && h >= 8
+            && w * h >= 128;
+
+        if dmvr_applied || use_bdof {
+            let sb_w = w.min(16);
+            let sb_h = h.min(16);
+            let mut pred_y = vec![0u16; w * h];
+            let mut pred_u = vec![mid_val; cw * ch];
+            let mut pred_v = vec![mid_val; cw * ch];
+
+            let border_sb_16 = |plane: &Plane16,
+                                sbx: isize,
+                                sby: isize,
+                                sw: usize,
+                                sh: usize,
+                                mv: Mv|
+             -> Vec<i32> {
+                let ew = sw + 2;
+                let eh = sh + 2;
+                let mut ext = vec![0i32; ew * eh];
+                let fx = (mv.hor >> 4) as isize;
+                let fy = (mv.ver >> 4) as isize;
+                let xo = isize::from((mv.hor & 15) < 8);
+                let yo = isize::from((mv.ver & 15) < 8);
+                let raw = |px: isize, py: isize| {
+                    (sample_clamped_16(plane, px, py) << head_room) - internal_offs
+                };
+                for i in 0..ew {
+                    ext[i] = raw(sbx + fx - xo + i as isize, sby + fy - yo);
+                    ext[(eh - 1) * ew + i] = raw(
+                        sbx + fx - xo + i as isize,
+                        sby + fy + (sh + 1) as isize - yo,
+                    );
+                }
+                for r in 0..sh {
+                    let row = (r + 1) * ew;
+                    let py = sby + fy + 1 - yo + r as isize;
+                    ext[row] = raw(sbx + fx - xo, py);
+                    ext[row + ew - 1] = raw(sbx + fx - xo + (ew - 1) as isize, py);
+                }
+                ext
+            };
+
+            for sy in (0..h).step_by(sb_h) {
+                let cur_h = sb_h.min(h - sy);
+                for sx in (0..w).step_by(sb_w) {
+                    let cur_w = sb_w.min(w - sx);
+                    let sbx = (bx + sx) as isize;
+                    let sby = (by + sy) as isize;
+
+                    let (mv0, mv1, dmvr_sad) = if dmvr_applied {
+                        refine_dmvr_subblock_bd(
+                            r0_y, r1_y, sbx, sby, cur_w, cur_h, f0.mv, f1.mv, bd,
+                        )
+                    } else {
+                        (f0.mv, f1.mv, 0)
+                    };
+
+                    let y0 = interpolate_luma_block_16(
+                        r0_y,
+                        sbx,
+                        sby,
+                        cur_w,
+                        cur_h,
+                        mv0,
+                        true,
+                        false,
+                        cand.use_alt_hpel_if,
+                    );
+                    let y1 = interpolate_luma_block_16(
+                        r1_y,
+                        sbx,
+                        sby,
+                        cur_w,
+                        cur_h,
+                        mv1,
+                        true,
+                        false,
+                        cand.use_alt_hpel_if,
+                    );
+
+                    let apply_sb_bdof =
+                        use_bdof && (!dmvr_applied || dmvr_sad >= 2 * (cur_w * cur_h) as i64);
+                    let sb_y = if apply_sb_bdof {
+                        let e0 = border_sb_16(r0_y, sbx, sby, cur_w, cur_h, mv0);
+                        let e1 = border_sb_16(r1_y, sbx, sby, cur_w, cur_h, mv1);
+                        apply_bdof_luma_ext_neigh_16(&y0, &y1, &e0, &e1, cur_w, cur_h, bd)
+                    } else {
+                        weighted_average_bi_16(&y0, &y1, cand.bcw_idx, bd)
+                    };
+                    for r in 0..cur_h {
+                        let dst_off = (sy + r) * w + sx;
+                        let src_off = r * cur_w;
+                        pred_y[dst_off..dst_off + cur_w]
+                            .copy_from_slice(&sb_y[src_off..src_off + cur_w]);
+                    }
+
+                    if has_chroma && cw > 0 && ch > 0 {
+                        let scw = cur_w / sub_w;
+                        let sch = cur_h / sub_h;
+                        let scx = cx + (sx / sub_w) as isize;
+                        let scy = cy + (sy / sub_h) as isize;
+                        if let (Some(r0_u), Some(r1_u)) = (ref0_u, ref1_u) {
+                            let u0 = interpolate_chroma_block_format_16(
+                                r0_u,
+                                scx,
+                                scy,
+                                scw,
+                                sch,
+                                mv0,
+                                true,
+                                chroma_format,
+                            );
+                            let u1 = interpolate_chroma_block_format_16(
+                                r1_u,
+                                scx,
+                                scy,
+                                scw,
+                                sch,
+                                mv1,
+                                true,
+                                chroma_format,
+                            );
+                            let sb_u = weighted_average_bi_16(&u0, &u1, cand.bcw_idx, bd);
+                            for r in 0..sch {
+                                let dst_off = (sy / sub_h + r) * cw + (sx / sub_w);
+                                let src_off = r * scw;
+                                pred_u[dst_off..dst_off + scw]
+                                    .copy_from_slice(&sb_u[src_off..src_off + scw]);
+                            }
+                        }
+                        if let (Some(r0_v), Some(r1_v)) = (ref0_v, ref1_v) {
+                            let v0 = interpolate_chroma_block_format_16(
+                                r0_v,
+                                scx,
+                                scy,
+                                scw,
+                                sch,
+                                mv0,
+                                true,
+                                chroma_format,
+                            );
+                            let v1 = interpolate_chroma_block_format_16(
+                                r1_v,
+                                scx,
+                                scy,
+                                scw,
+                                sch,
+                                mv1,
+                                true,
+                                chroma_format,
+                            );
+                            let sb_v = weighted_average_bi_16(&v0, &v1, cand.bcw_idx, bd);
+                            for r in 0..sch {
+                                let dst_off = (sy / sub_h + r) * cw + (sx / sub_w);
+                                let src_off = r * scw;
+                                pred_v[dst_off..dst_off + scw]
+                                    .copy_from_slice(&sb_v[src_off..src_off + scw]);
+                            }
+                        }
+                    }
+                }
+            }
+            return (pred_y, pred_u, pred_v);
+        }
+
+        let y0 = interpolate_luma_block_16(
+            r0_y,
+            bx as isize,
+            by as isize,
+            w,
+            h,
+            f0.mv,
+            true,
+            false,
+            cand.use_alt_hpel_if,
+        );
+        let y1 = interpolate_luma_block_16(
+            r1_y,
+            bx as isize,
+            by as isize,
+            w,
+            h,
+            f1.mv,
+            true,
+            false,
+            cand.use_alt_hpel_if,
+        );
+        let pred_y = if use_wp_luma {
+            let t = wp.expect("use_wp_luma implies wp is Some");
+            let denom = t.luma_log2_weight_denom;
+            let id_w = 1i32 << denom;
+            let (w0, o0) = wp_l0.map_or((id_w, 0), |e| (e.luma_weight, e.luma_offset));
+            let (w1, o1) = wp_l1.map_or((id_w, 0), |e| (e.luma_weight, e.luma_offset));
+            let u0 = to_unsigned_internal(&y0);
+            let u1 = to_unsigned_internal(&y1);
+            super::wp_vb::apply_weighted_pred_bi(&u0, &u1, w0, o0, w1, o1, denom, bd)
+        } else {
+            weighted_average_bi_16(&y0, &y1, cand.bcw_idx, bd)
+        };
+
+        let pred_u = if !has_chroma || cw == 0 || ch == 0 {
+            Vec::new()
+        } else if let (Some(r0_u), Some(r1_u)) = (ref0_u, ref1_u) {
+            let u0 = interpolate_chroma_block_format_16(
+                r0_u,
+                cx,
+                cy,
+                cw,
+                ch,
+                f0.mv,
+                true,
+                chroma_format,
+            );
+            let u1 = interpolate_chroma_block_format_16(
+                r1_u,
+                cx,
+                cy,
+                cw,
+                ch,
+                f1.mv,
+                true,
+                chroma_format,
+            );
+            if use_wp_chroma {
+                let t = wp.expect("use_wp_chroma implies wp is Some");
+                let denom = t.chroma_log2_weight_denom;
+                let id_w = 1i32 << denom;
+                let (w0, o0) =
+                    wp_l0.map_or((id_w, 0), |e| (e.chroma_weight[0], e.chroma_offset[0]));
+                let (w1, o1) =
+                    wp_l1.map_or((id_w, 0), |e| (e.chroma_weight[0], e.chroma_offset[0]));
+                let p0 = to_unsigned_internal(&u0);
+                let p1 = to_unsigned_internal(&u1);
+                super::wp_vb::apply_weighted_pred_bi(&p0, &p1, w0, o0, w1, o1, denom, bd)
+            } else {
+                weighted_average_bi_16(&u0, &u1, cand.bcw_idx, bd)
+            }
+        } else {
+            vec![mid_val; cw * ch]
+        };
+
+        let pred_v = if !has_chroma || cw == 0 || ch == 0 {
+            Vec::new()
+        } else if let (Some(r0_v), Some(r1_v)) = (ref0_v, ref1_v) {
+            let v0 = interpolate_chroma_block_format_16(
+                r0_v,
+                cx,
+                cy,
+                cw,
+                ch,
+                f0.mv,
+                true,
+                chroma_format,
+            );
+            let v1 = interpolate_chroma_block_format_16(
+                r1_v,
+                cx,
+                cy,
+                cw,
+                ch,
+                f1.mv,
+                true,
+                chroma_format,
+            );
+            if use_wp_chroma {
+                let t = wp.expect("use_wp_chroma implies wp is Some");
+                let denom = t.chroma_log2_weight_denom;
+                let id_w = 1i32 << denom;
+                let (w0, o0) =
+                    wp_l0.map_or((id_w, 0), |e| (e.chroma_weight[1], e.chroma_offset[1]));
+                let (w1, o1) =
+                    wp_l1.map_or((id_w, 0), |e| (e.chroma_weight[1], e.chroma_offset[1]));
+                let p0 = to_unsigned_internal(&v0);
+                let p1 = to_unsigned_internal(&v1);
+                super::wp_vb::apply_weighted_pred_bi(&p0, &p1, w0, o0, w1, o1, denom, bd)
+            } else {
+                weighted_average_bi_16(&v0, &v1, cand.bcw_idx, bd)
+            }
+        } else {
+            vec![mid_val; cw * ch]
+        };
+
+        (pred_y, pred_u, pred_v)
+    } else if has_l0 {
+        let r0_y = ref0_y.expect("checked is_some");
+        let ref_idx0 = f0.ref_idx.max(0) as usize;
+        let wp_l0 = wp.and_then(|t| t.l0_weights.get(ref_idx0));
+
+        let pred_y = if let (Some(t), Some(e)) = (wp, wp_l0) {
+            if wp_luma_entry_active(e, t.luma_log2_weight_denom) {
+                let y0 = interpolate_luma_block_16(
+                    r0_y,
+                    bx as isize,
+                    by as isize,
+                    w,
+                    h,
+                    f0.mv,
+                    true,
+                    false,
+                    cand.use_alt_hpel_if,
+                );
+                let u0 = to_unsigned_internal(&y0);
+                super::wp_vb::apply_weighted_pred_uni(
+                    &u0,
+                    e.luma_weight,
+                    e.luma_offset,
+                    t.luma_log2_weight_denom,
+                    bd,
+                )
+            } else {
+                interpolate_luma_block_16(
+                    r0_y,
+                    bx as isize,
+                    by as isize,
+                    w,
+                    h,
+                    f0.mv,
+                    false,
+                    false,
+                    cand.use_alt_hpel_if,
+                )
+                .into_iter()
+                .map(|v| v.clamp(0, max_val) as u16)
+                .collect()
+            }
+        } else {
+            interpolate_luma_block_16(
+                r0_y,
+                bx as isize,
+                by as isize,
+                w,
+                h,
+                f0.mv,
+                false,
+                false,
+                cand.use_alt_hpel_if,
+            )
+            .into_iter()
+            .map(|v| v.clamp(0, max_val) as u16)
+            .collect()
+        };
+
+        let pred_u = if !has_chroma || cw == 0 || ch == 0 {
+            Vec::new()
+        } else if let Some(r0_u) = ref0_u {
+            if let (Some(t), Some(e)) = (wp, wp_l0) {
+                if wp_chroma_entry_active(e, t.chroma_log2_weight_denom) {
+                    let u0 = interpolate_chroma_block_format_16(
+                        r0_u,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                        f0.mv,
+                        true,
+                        chroma_format,
+                    );
+                    let p0 = to_unsigned_internal(&u0);
+                    super::wp_vb::apply_weighted_pred_uni(
+                        &p0,
+                        e.chroma_weight[0],
+                        e.chroma_offset[0],
+                        t.chroma_log2_weight_denom,
+                        bd,
+                    )
+                } else {
+                    interpolate_chroma_block_format_16(
+                        r0_u,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                        f0.mv,
+                        false,
+                        chroma_format,
+                    )
+                    .into_iter()
+                    .map(|v| v.clamp(0, max_val) as u16)
+                    .collect()
+                }
+            } else {
+                interpolate_chroma_block_format_16(
+                    r0_u,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    f0.mv,
+                    false,
+                    chroma_format,
+                )
+                .into_iter()
+                .map(|v| v.clamp(0, max_val) as u16)
+                .collect()
+            }
+        } else {
+            vec![mid_val; cw * ch]
+        };
+
+        let pred_v = if !has_chroma || cw == 0 || ch == 0 {
+            Vec::new()
+        } else if let Some(r0_v) = ref0_v {
+            if let (Some(t), Some(e)) = (wp, wp_l0) {
+                if wp_chroma_entry_active(e, t.chroma_log2_weight_denom) {
+                    let v0 = interpolate_chroma_block_format_16(
+                        r0_v,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                        f0.mv,
+                        true,
+                        chroma_format,
+                    );
+                    let p0 = to_unsigned_internal(&v0);
+                    super::wp_vb::apply_weighted_pred_uni(
+                        &p0,
+                        e.chroma_weight[1],
+                        e.chroma_offset[1],
+                        t.chroma_log2_weight_denom,
+                        bd,
+                    )
+                } else {
+                    interpolate_chroma_block_format_16(
+                        r0_v,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                        f0.mv,
+                        false,
+                        chroma_format,
+                    )
+                    .into_iter()
+                    .map(|v| v.clamp(0, max_val) as u16)
+                    .collect()
+                }
+            } else {
+                interpolate_chroma_block_format_16(
+                    r0_v,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    f0.mv,
+                    false,
+                    chroma_format,
+                )
+                .into_iter()
+                .map(|v| v.clamp(0, max_val) as u16)
+                .collect()
+            }
+        } else {
+            vec![mid_val; cw * ch]
+        };
+
+        (pred_y, pred_u, pred_v)
+    } else if has_l1 {
+        let r1_y = ref1_y.expect("checked is_some");
+        let ref_idx1 = f1.ref_idx.max(0) as usize;
+        let wp_l1 = wp.and_then(|t| t.l1_weights.get(ref_idx1));
+
+        let pred_y = if let (Some(t), Some(e)) = (wp, wp_l1) {
+            if wp_luma_entry_active(e, t.luma_log2_weight_denom) {
+                let y1 = interpolate_luma_block_16(
+                    r1_y,
+                    bx as isize,
+                    by as isize,
+                    w,
+                    h,
+                    f1.mv,
+                    true,
+                    false,
+                    cand.use_alt_hpel_if,
+                );
+                let u1 = to_unsigned_internal(&y1);
+                super::wp_vb::apply_weighted_pred_uni(
+                    &u1,
+                    e.luma_weight,
+                    e.luma_offset,
+                    t.luma_log2_weight_denom,
+                    bd,
+                )
+            } else {
+                interpolate_luma_block_16(
+                    r1_y,
+                    bx as isize,
+                    by as isize,
+                    w,
+                    h,
+                    f1.mv,
+                    false,
+                    false,
+                    cand.use_alt_hpel_if,
+                )
+                .into_iter()
+                .map(|v| v.clamp(0, max_val) as u16)
+                .collect()
+            }
+        } else {
+            interpolate_luma_block_16(
+                r1_y,
+                bx as isize,
+                by as isize,
+                w,
+                h,
+                f1.mv,
+                false,
+                false,
+                cand.use_alt_hpel_if,
+            )
+            .into_iter()
+            .map(|v| v.clamp(0, max_val) as u16)
+            .collect()
+        };
+
+        let pred_u = if !has_chroma || cw == 0 || ch == 0 {
+            Vec::new()
+        } else if let Some(r1_u) = ref1_u {
+            if let (Some(t), Some(e)) = (wp, wp_l1) {
+                if wp_chroma_entry_active(e, t.chroma_log2_weight_denom) {
+                    let u1 = interpolate_chroma_block_format_16(
+                        r1_u,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                        f1.mv,
+                        true,
+                        chroma_format,
+                    );
+                    let p1 = to_unsigned_internal(&u1);
+                    super::wp_vb::apply_weighted_pred_uni(
+                        &p1,
+                        e.chroma_weight[0],
+                        e.chroma_offset[0],
+                        t.chroma_log2_weight_denom,
+                        bd,
+                    )
+                } else {
+                    interpolate_chroma_block_format_16(
+                        r1_u,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                        f1.mv,
+                        false,
+                        chroma_format,
+                    )
+                    .into_iter()
+                    .map(|v| v.clamp(0, max_val) as u16)
+                    .collect()
+                }
+            } else {
+                interpolate_chroma_block_format_16(
+                    r1_u,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    f1.mv,
+                    false,
+                    chroma_format,
+                )
+                .into_iter()
+                .map(|v| v.clamp(0, max_val) as u16)
+                .collect()
+            }
+        } else {
+            vec![mid_val; cw * ch]
+        };
+
+        let pred_v = if !has_chroma || cw == 0 || ch == 0 {
+            Vec::new()
+        } else if let Some(r1_v) = ref1_v {
+            if let (Some(t), Some(e)) = (wp, wp_l1) {
+                if wp_chroma_entry_active(e, t.chroma_log2_weight_denom) {
+                    let v1 = interpolate_chroma_block_format_16(
+                        r1_v,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                        f1.mv,
+                        true,
+                        chroma_format,
+                    );
+                    let p1 = to_unsigned_internal(&v1);
+                    super::wp_vb::apply_weighted_pred_uni(
+                        &p1,
+                        e.chroma_weight[1],
+                        e.chroma_offset[1],
+                        t.chroma_log2_weight_denom,
+                        bd,
+                    )
+                } else {
+                    interpolate_chroma_block_format_16(
+                        r1_v,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                        f1.mv,
+                        false,
+                        chroma_format,
+                    )
+                    .into_iter()
+                    .map(|v| v.clamp(0, max_val) as u16)
+                    .collect()
+                }
+            } else {
+                interpolate_chroma_block_format_16(
+                    r1_v,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    f1.mv,
+                    false,
+                    chroma_format,
+                )
+                .into_iter()
+                .map(|v| v.clamp(0, max_val) as u16)
+                .collect()
+            }
+        } else {
+            vec![mid_val; cw * ch]
+        };
+
+        (pred_y, pred_u, pred_v)
+    } else {
+        (
+            vec![mid_val; w * h],
+            vec![mid_val; cw * ch],
+            vec![mid_val; cw * ch],
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3137,5 +4269,392 @@ mod tests {
 
         let mmvd = derive_mmvd_candidate(&cands, 0, 0, 0, false, 1, Some(0), None);
         assert_eq!(mmvd.mv_field[0].mv, Mv::new((3 << 4) + 4, -2 << 4));
+    }
+
+    #[test]
+    fn dmvr_10bit_internal_precision_sad_scaling_eq_615_632() {
+        // Constant diff of 2 at 8-bit -> 10-bit diff of 8 (4x scale per Eq. 615-632).
+        // Over a 16x16 subblock with 2-row subsampling (8 * 16 = 128 samples):
+        // raw SAD = 128 * 8 = 1024; after Eq. 632 (sad -= sad >> 2): 1024 - 256 = 768.
+        let r0_8 = Plane16::from_slice(32, 32, 8, &[100u16; 32 * 32]).expect("r0_8");
+        let r1_8 = Plane16::from_slice(32, 32, 8, &[102u16; 32 * 32]).expect("r1_8");
+        for mv in [Mv::ZERO, Mv::new(8, 0), Mv::new(0, 8), Mv::new(4, 12)] {
+            let (_, _, sad) = refine_dmvr_subblock_bd(&r0_8, &r1_8, 8, 8, 16, 16, mv, mv, 8);
+            assert_eq!(
+                sad, 768,
+                "8-bit DMVR 10-bit-scaled SAD mismatch for mv={mv:?}"
+            );
+        }
+
+        // Verify 8-bit Plane wrapper `refine_dmvr_subblock_with_sad` matches exact 10-bit scale.
+        let p0 = Plane::from_slice(32, 32, &[100u8; 32 * 32]).expect("p0");
+        let p1 = Plane::from_slice(32, 32, &[102u8; 32 * 32]).expect("p1");
+        let (_, _, sad_u8) =
+            refine_dmvr_subblock_with_sad(&p0, &p1, 8, 8, 16, 16, Mv::ZERO, Mv::ZERO);
+        assert_eq!(sad_u8, 768);
+
+        // 10-bit: constant diff of 8 -> raw SAD = 128 * 8 = 1024 -> 768.
+        let r0_10 = Plane16::from_slice(32, 32, 10, &[400u16; 32 * 32]).expect("r0_10");
+        let r1_10 = Plane16::from_slice(32, 32, 10, &[408u16; 32 * 32]).expect("r1_10");
+        let (_, _, sad_10) = refine_dmvr_subblock_bd(
+            &r0_10,
+            &r1_10,
+            8,
+            8,
+            16,
+            16,
+            Mv::new(6, 10),
+            Mv::new(6, 10),
+            10,
+        );
+        assert_eq!(sad_10, 768);
+
+        // 12-bit: constant diff of 32 -> shifted right by 2 (10-bit diff of 8) -> 768.
+        let r0_12 = Plane16::from_slice(32, 32, 12, &[1600u16; 32 * 32]).expect("r0_12");
+        let r1_12 = Plane16::from_slice(32, 32, 12, &[1632u16; 32 * 32]).expect("r1_12");
+        let (_, _, sad_12) = refine_dmvr_subblock_bd(
+            &r0_12,
+            &r1_12,
+            8,
+            8,
+            16,
+            16,
+            Mv::new(5, 9),
+            Mv::new(5, 9),
+            12,
+        );
+        assert_eq!(sad_12, 768);
+    }
+
+    #[test]
+    fn dmvr_early_termination_and_bdof_gating() {
+        // 10-bit ramp with small diff of 1: raw SAD(0,0) = 128 * 1 = 128, biased = 96 < 256 (dx*dy).
+        // Even if shifting by (+1, 0) gave SAD = 0, early termination MUST stop at (0, 0).
+        let mut d0 = vec![500u16; 32 * 32];
+        let mut d1 = vec![500u16; 32 * 32];
+        for y in 0..32 {
+            for x in 0..32 {
+                d0[y * 32 + x] = 400 + (x as u16);
+                // Shift by 1 pel -> diff of 1 at offset (0,0), diff of 0 at offset (+1, 0) if symmetric.
+                d1[y * 32 + x] = 400 + (x as u16) + 1;
+            }
+        }
+        let r0 = Plane16::from_slice(32, 32, 10, &d0).expect("r0");
+        let r1 = Plane16::from_slice(32, 32, 10, &d1).expect("r1");
+        let (m0, m1, sad) = refine_dmvr_subblock_bd(&r0, &r1, 8, 8, 16, 16, Mv::ZERO, Mv::ZERO, 10);
+        assert_eq!(m0, Mv::ZERO, "early termination should keep mv0 unchanged");
+        assert_eq!(m1, Mv::ZERO, "early termination should keep mv1 unchanged");
+        assert_eq!(sad, 96);
+        assert!(sad < 256, "early termination threshold is dx * dy = 256");
+        assert!(
+            sad < 2 * 256,
+            "BDOF must be gated off when dmvr_sad < 2 * dx * dy"
+        );
+
+        // Now verify BDOF gating in `predict_inter_pu_16`:
+        // With diff = 1 on a 10-bit gradient, dmvr_sad = 96 < 512, so enabling BDOF with DMVR
+        // must produce the exact same luma output as disabling BDOF (BDOF gated off).
+        let cand = InterMergeCand {
+            inter_dir: 3,
+            mv_field: [MvField::new(Mv::ZERO, 0), MvField::new(Mv::ZERO, 0)],
+            bcw_idx: BCW_DEFAULT,
+            use_alt_hpel_if: false,
+        };
+        let (y_dmvr_bdof_low, _, _) = predict_inter_pu_16(
+            &cand,
+            Some(&r0),
+            None,
+            None,
+            Some(&r1),
+            None,
+            None,
+            1,
+            0,
+            2,
+            8,
+            8,
+            16,
+            16,
+            10,
+            ChromaFormatIdc::Mono400,
+            None,
+            true,
+            true,
+        );
+        let (y_dmvr_nobdof_low, _, _) = predict_inter_pu_16(
+            &cand,
+            Some(&r0),
+            None,
+            None,
+            Some(&r1),
+            None,
+            None,
+            1,
+            0,
+            2,
+            8,
+            8,
+            16,
+            16,
+            10,
+            ChromaFormatIdc::Mono400,
+            None,
+            false,
+            true,
+        );
+        assert_eq!(
+            y_dmvr_bdof_low, y_dmvr_nobdof_low,
+            "BDOF should be gated off when dmvr_sad < 2 * sb_w * sb_h"
+        );
+
+        // With distinct spatial gradients (gx0 != gx1) and dmvr_sad >= 2 * 16 * 16 = 512,
+        // BDOF MUST run and produce a non-zero optical-flow adjustment.
+        let mut g0 = vec![0u16; 32 * 32];
+        let mut g1 = vec![0u16; 32 * 32];
+        for y in 0..32 {
+            for x in 0..32 {
+                let wave0 = if (x / 4) % 2 == 0 { 200u16 } else { 700u16 };
+                let wave1 = if ((x + 1) / 4) % 2 == 0 {
+                    260u16
+                } else {
+                    760u16
+                };
+                g0[y * 32 + x] = wave0 + (y as u16) * 4;
+                g1[y * 32 + x] = wave1 + (y as u16) * 2;
+            }
+        }
+        let rg0 = Plane16::from_slice(32, 32, 10, &g0).expect("rg0");
+        let rg1 = Plane16::from_slice(32, 32, 10, &g1).expect("rg1");
+        let (_, _, sad_high) =
+            refine_dmvr_subblock_bd(&rg0, &rg1, 8, 8, 16, 16, Mv::ZERO, Mv::ZERO, 10);
+        assert!(
+            sad_high >= 2 * 256,
+            "expected dmvr_sad >= 512 for BDOF enable test, got {sad_high}"
+        );
+        let (y_dmvr_bdof_high, _, _) = predict_inter_pu_16(
+            &cand,
+            Some(&rg0),
+            None,
+            None,
+            Some(&rg1),
+            None,
+            None,
+            1,
+            0,
+            2,
+            8,
+            8,
+            16,
+            16,
+            10,
+            ChromaFormatIdc::Mono400,
+            None,
+            true,
+            true,
+        );
+        let (y_dmvr_nobdof_high, _, _) = predict_inter_pu_16(
+            &cand,
+            Some(&rg0),
+            None,
+            None,
+            Some(&rg1),
+            None,
+            None,
+            1,
+            0,
+            2,
+            8,
+            8,
+            16,
+            16,
+            10,
+            ChromaFormatIdc::Mono400,
+            None,
+            false,
+            true,
+        );
+        assert_ne!(
+            y_dmvr_bdof_high, y_dmvr_nobdof_high,
+            "BDOF should be active when dmvr_sad >= 2 * sb_w * sb_h"
+        );
+    }
+
+    #[test]
+    fn predict_inter_pu_16_bit_depths_chroma_formats_and_weighted_pred() {
+        use super::super::wp_vb::{PredWeightTable, RefWeightEntry};
+
+        // 1. Test 8-bit, 10-bit, 12-bit across 4:0:0, 4:2:0, 4:2:2, 4:4:4 with fractional MVs.
+        let formats = [
+            (ChromaFormatIdc::Mono400, 0usize, 0usize),
+            (ChromaFormatIdc::Chroma420, 8, 8),
+            (ChromaFormatIdc::Chroma422, 8, 16),
+            (ChromaFormatIdc::Chroma444, 16, 16),
+        ];
+        for bd in [8u8, 10u8, 12u8] {
+            let y_val = 100u16 << (bd - 8);
+            let u_val = 80u16 << (bd - 8);
+            let v_val = 160u16 << (bd - 8);
+            let ref_y = Plane16::from_slice(32, 32, bd, &vec![y_val; 32 * 32]).expect("y");
+            let ref_u = Plane16::from_slice(32, 32, bd, &vec![u_val; 32 * 32]).expect("u");
+            let ref_v = Plane16::from_slice(32, 32, bd, &vec![v_val; 32 * 32]).expect("v");
+
+            let cand_uni = InterMergeCand::uni_l0(0, Mv::new(4, 12));
+            for (fmt, exp_cw, exp_ch) in formats {
+                let (py, pu, pv) = predict_inter_pu_16(
+                    &cand_uni,
+                    Some(&ref_y),
+                    Some(&ref_u),
+                    Some(&ref_v),
+                    None,
+                    None,
+                    None,
+                    1,
+                    0,
+                    2,
+                    8,
+                    8,
+                    16,
+                    16,
+                    bd,
+                    fmt,
+                    None,
+                    false,
+                    false,
+                );
+                assert_eq!(py.len(), 16 * 16);
+                assert_eq!(pu.len(), exp_cw * exp_ch);
+                assert_eq!(pv.len(), exp_cw * exp_ch);
+                assert!(
+                    py.iter().all(|&s| s == y_val),
+                    "uni luma mismatch at bd={bd}, fmt={fmt:?}"
+                );
+                assert!(
+                    pu.iter().all(|&s| s == u_val),
+                    "uni Cb mismatch at bd={bd}, fmt={fmt:?}"
+                );
+                assert!(
+                    pv.iter().all(|&s| s == v_val),
+                    "uni Cr mismatch at bd={bd}, fmt={fmt:?}"
+                );
+            }
+        }
+
+        // 2. Test explicit weighted prediction (uni-pred and bi-pred) at 10-bit 4:2:2.
+        let r0_y = Plane16::from_slice(32, 32, 10, &[400u16; 32 * 32]).expect("r0_y");
+        let r0_u = Plane16::from_slice(32, 32, 10, &[200u16; 32 * 32]).expect("r0_u");
+        let r0_v = Plane16::from_slice(32, 32, 10, &[600u16; 32 * 32]).expect("r0_v");
+        let r1_y = Plane16::from_slice(32, 32, 10, &[600u16; 32 * 32]).expect("r1_y");
+        let r1_u = Plane16::from_slice(32, 32, 10, &[400u16; 32 * 32]).expect("r1_u");
+        let r1_v = Plane16::from_slice(32, 32, 10, &[200u16; 32 * 32]).expect("r1_v");
+
+        // log2_denom = 3 (unit weight = 8).
+        // L0: luma weight = 12 (1.5x), offset = 5 (at 10-bit -> +20) -> 400 * 1.5 + 20 = 620.
+        // L0: chroma weight = [4, 4] (0.5x), offset = [10, -5] (at 10-bit -> +40, -20)
+        //     -> Cb = 200*0.5 + 40 = 140, Cr = 600*0.5 - 20 = 280.
+        // L1: luma weight = 4 (0.5x), offset = -5 (at 10-bit -> -20).
+        // Bi-pred luma: ((400*12 + 600*4) / 8 + (20 - 20)) / 2 = (600 + 300) / 2 = 450.
+        let wp = PredWeightTable {
+            luma_log2_weight_denom: 3,
+            chroma_log2_weight_denom: 3,
+            l0_weights: vec![RefWeightEntry {
+                luma_weight_flag: true,
+                luma_weight: 12,
+                luma_offset: 5,
+                chroma_weight_flag: true,
+                chroma_weight: [4, 4],
+                chroma_offset: [10, -5],
+            }],
+            l1_weights: vec![RefWeightEntry {
+                luma_weight_flag: true,
+                luma_weight: 4,
+                luma_offset: -5,
+                chroma_weight_flag: true,
+                chroma_weight: [12, 12],
+                chroma_offset: [0, 5],
+            }],
+        };
+
+        let cand_uni = InterMergeCand::uni_l0(0, Mv::new(4, 8));
+        let (py_u, pu_u, pv_u) = predict_inter_pu_16(
+            &cand_uni,
+            Some(&r0_y),
+            Some(&r0_u),
+            Some(&r0_v),
+            None,
+            None,
+            None,
+            1,
+            0,
+            2,
+            8,
+            8,
+            16,
+            16,
+            10,
+            ChromaFormatIdc::Chroma422,
+            Some(&wp),
+            false,
+            false,
+        );
+        assert!(
+            py_u.iter().all(|&s| s == 620),
+            "uni WP luma expected 620, got {}",
+            py_u[0]
+        );
+        assert!(
+            pu_u.iter().all(|&s| s == 140),
+            "uni WP Cb expected 140, got {}",
+            pu_u[0]
+        );
+        assert!(
+            pv_u.iter().all(|&s| s == 280),
+            "uni WP Cr expected 280, got {}",
+            pv_u[0]
+        );
+
+        let cand_bi = InterMergeCand {
+            inter_dir: 3,
+            mv_field: [MvField::new(Mv::ZERO, 0), MvField::new(Mv::ZERO, 0)],
+            bcw_idx: BCW_DEFAULT,
+            use_alt_hpel_if: false,
+        };
+        let (py_b, pu_b, pv_b) = predict_inter_pu_16(
+            &cand_bi,
+            Some(&r0_y),
+            Some(&r0_u),
+            Some(&r0_v),
+            Some(&r1_y),
+            Some(&r1_u),
+            Some(&r1_v),
+            1,
+            0,
+            2,
+            8,
+            8,
+            16,
+            16,
+            10,
+            ChromaFormatIdc::Chroma422,
+            Some(&wp),
+            true,
+            true,
+        );
+        assert!(
+            py_b.iter().all(|&s| s == 450),
+            "bi WP luma expected 450, got {}",
+            py_b[0]
+        );
+        // Bi-pred Cb: ((200*4 + 400*12) / 8 + (40 + 0)) / 2 = (100 + 600 + 40) / 2 = 370.
+        assert!(
+            pu_b.iter().all(|&s| s == 370),
+            "bi WP Cb expected 370, got {}",
+            pu_b[0]
+        );
+        // Bi-pred Cr: ((600*4 + 200*12) / 8 + (-20 + 20)) / 2 = (300 + 300 + 0) / 2 = 300.
+        assert!(
+            pv_b.iter().all(|&s| s == 300),
+            "bi WP Cr expected 300, got {}",
+            pv_b[0]
+        );
     }
 }

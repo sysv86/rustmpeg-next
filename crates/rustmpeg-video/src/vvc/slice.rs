@@ -35,16 +35,49 @@ use super::transform::{self, CoeffScan};
 use super::{dct, lfnst, residual};
 use crate::I420Frame;
 
-/// Coded planes at full coded resolution (before conformance-window cropping).
-struct Planes {
-    y: Plane,
-    u: Plane,
-    v: Plane,
+/// Borrowed YUV 4:2:0 source planes for slice encoding.
+#[derive(Debug, Clone, Copy)]
+pub struct YuvPlanes<'a> {
+    /// Luma (Y) plane.
+    pub y: &'a Plane,
+    /// Chroma Cb (U) plane.
+    pub u: &'a Plane,
+    /// Chroma Cr (V) plane.
+    pub v: &'a Plane,
 }
 
-impl Planes {
+/// Owned reconstructed YUV 4:2:0 planes at full coded resolution (before conformance-window cropping).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconstructedPlanes {
+    /// Reconstructed luma (Y) plane.
+    pub y: Plane,
+    /// Reconstructed chroma Cb (U) plane.
+    pub u: Plane,
+    /// Reconstructed chroma Cr (V) plane.
+    pub v: Plane,
+}
+
+impl ReconstructedPlanes {
+    /// Allocate zero-filled YUV 4:2:0 planes for a luma picture of `width x height`.
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            y: Plane::new(width, height),
+            u: Plane::new(width.div_ceil(2), height.div_ceil(2)),
+            v: Plane::new(width.div_ceil(2), height.div_ceil(2)),
+        }
+    }
+
+    /// Borrow these reconstructed planes as a [`YuvPlanes`] view.
+    pub fn as_yuv(&self) -> YuvPlanes<'_> {
+        YuvPlanes {
+            y: &self.y,
+            u: &self.u,
+            v: &self.v,
+        }
+    }
+
     /// Copy an I420 frame into full-resolution planes.
-    fn from_frame(frame: &I420Frame) -> Result<Self, VvcError> {
+    pub fn from_frame(frame: &I420Frame) -> Result<Self, VvcError> {
         let luma_width = frame.width as usize;
         let luma_height = frame.height as usize;
         let chroma_width = luma_width.div_ceil(2);
@@ -73,7 +106,8 @@ impl Planes {
         Ok(Self { y, u, v })
     }
 
-    fn into_frame(self) -> I420Frame {
+    /// Convert reconstructed planes into an [`I420Frame`].
+    pub fn into_frame(self) -> I420Frame {
         I420Frame {
             width: self.y.width as u32,
             height: self.y.height as u32,
@@ -83,6 +117,9 @@ impl Planes {
         }
     }
 }
+
+/// Internal alias for coded planes at full coded resolution.
+type Planes = ReconstructedPlanes;
 
 /// Test-only counters used to prove that the SSE selection actually reaches
 /// the MTS and LFNST syntax paths.
@@ -2284,12 +2321,366 @@ fn apply_loop_filters_with_ctu_params(
     }
 }
 
+/// Derive normative Boundary Strength `bS` (`0`, `1`, or `2`) across a block boundary
+/// between adjacent blocks `P` and `Q` in an inter (P or B) slice (ITU-T Rec. H.266 §8.8.3.5).
+///
+/// - `cand_p` / `cand_q`: motion candidate (`None` denotes an intra-coded block).
+/// - `cbf_p` / `cbf_q`: whether the transform block on each side has non-zero coded residual.
+/// - `is_tu_edge`: `true` when the boundary coincides with a transform block edge.
+/// - `is_luma`: `true` for `cIdx == 0` (luma); `false` for chroma (`cIdx > 0`), where motion
+///   differences do not trigger `bS = 1` per H.266 §8.8.3.5.
+/// - `ref_pocs_l0` / `ref_pocs_l1`: active reference picture POCs for RPL 0 and RPL 1.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_inter_boundary_strength(
+    cand_p: Option<super::inter::InterMergeCand>,
+    cand_q: Option<super::inter::InterMergeCand>,
+    cbf_p: bool,
+    cbf_q: bool,
+    is_tu_edge: bool,
+    is_luma: bool,
+    ref_pocs_l0: &[i32],
+    ref_pocs_l1: &[i32],
+) -> u8 {
+    let (Some(cp), Some(cq)) = (cand_p, cand_q) else {
+        return 2;
+    };
+    if is_tu_edge && (cbf_p || cbf_q) {
+        return 1;
+    }
+    if !is_luma {
+        return 0;
+    }
+
+    let resolve_list = |cand: &super::inter::InterMergeCand,
+                        list: usize,
+                        ref_pocs: &[i32]|
+     -> Option<(i32, super::inter::Mv)> {
+        let dir_bit = 1u8 << list;
+        let field = cand.mv_field[list];
+        if (cand.inter_dir & dir_bit) != 0 && field.is_valid() {
+            let idx = field.ref_idx as usize;
+            let poc = ref_pocs
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| i32::from(field.ref_idx));
+            Some((poc, field.mv))
+        } else {
+            None
+        }
+    };
+    let mv_diff_ge8 = |a: super::inter::Mv, b: super::inter::Mv| -> bool {
+        (a.hor - b.hor).abs() >= 8 || (a.ver - b.ver).abs() >= 8
+    };
+
+    let p0 = resolve_list(&cp, 0, ref_pocs_l0);
+    let p1 = resolve_list(&cp, 1, ref_pocs_l1);
+    let q0 = resolve_list(&cq, 0, ref_pocs_l0);
+    let q1 = resolve_list(&cq, 1, ref_pocs_l1);
+
+    let num_p = usize::from(p0.is_some()) + usize::from(p1.is_some());
+    let num_q = usize::from(q0.is_some()) + usize::from(q1.is_some());
+    if num_p != num_q {
+        return 1;
+    }
+
+    match (num_p, p0, p1, q0, q1) {
+        (0, _, _, _, _) => 0,
+        (1, _, _, _, _) => {
+            let (poc_p, mv_p) = p0.or(p1).unwrap_or((0, super::inter::Mv::ZERO));
+            let (poc_q, mv_q) = q0.or(q1).unwrap_or((0, super::inter::Mv::ZERO));
+            u8::from(poc_p != poc_q || mv_diff_ge8(mv_p, mv_q))
+        }
+        (
+            2,
+            Some((p0_poc, p0_mv)),
+            Some((p1_poc, p1_mv)),
+            Some((q0_poc, q0_mv)),
+            Some((q1_poc, q1_mv)),
+        ) => {
+            let same_direct = p0_poc == q0_poc && p1_poc == q1_poc;
+            let same_swapped = p0_poc == q1_poc && p1_poc == q0_poc;
+            if same_direct && same_swapped {
+                // Both P and Q use two motion vectors referencing the exact same picture.
+                let direct_diff = mv_diff_ge8(p0_mv, q0_mv) || mv_diff_ge8(p1_mv, q1_mv);
+                let swapped_diff = mv_diff_ge8(p0_mv, q1_mv) || mv_diff_ge8(p1_mv, q0_mv);
+                u8::from(direct_diff && swapped_diff)
+            } else if same_direct {
+                u8::from(mv_diff_ge8(p0_mv, q0_mv) || mv_diff_ge8(p1_mv, q1_mv))
+            } else if same_swapped {
+                u8::from(mv_diff_ge8(p0_mv, q1_mv) || mv_diff_ge8(p1_mv, q0_mv))
+            } else {
+                1
+            }
+        }
+        _ => 1,
+    }
+}
+
+/// Apply normative inter deblocking across all vertical then horizontal CTU boundaries
+/// using per-edge Boundary Strength `bS` (`0`, `1`, or `2`, ITU-T Rec. H.266 §8.8.3.5).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_inter_deblock(
+    planes: &mut ReconstructedPlanes,
+    qp: u8,
+    ctu_size: usize,
+    mv_grid: &super::inter::MotionFieldGrid,
+    cbf_y: &[bool],
+    cbf_u: &[bool],
+    cbf_v: &[bool],
+    ref_pocs_l0: &[i32],
+    ref_pocs_l1: &[i32],
+    beta_offset_div2: i8,
+    tc_offset_div2: i8,
+) {
+    if ctu_size == 0 || planes.y.width < ctu_size || planes.y.height < ctu_size {
+        return;
+    }
+    let grid_w = planes.y.width / ctu_size;
+    let grid_h = planes.y.height / ctu_size;
+    let cw = ctu_size / 2;
+    let chroma_qp = super::hls::derived_chroma_qp(i32::from(qp)).clamp(0, 63) as u8;
+    let luma_max_len = super::filter::luma_filter_length(ctu_size.min(32));
+    let chroma_len = super::filter::chroma_filter_length(cw);
+
+    // 1. Vertical CTU boundaries (x = gx * ctu_size) with normative per-edge bS (§8.8.3.5).
+    for gx in 1..grid_w {
+        let x = gx * ctu_size;
+        let cx = gx * cw;
+        for gy in 0..grid_h {
+            let p_idx = gy * grid_w + (gx - 1);
+            let q_idx = gy * grid_w + gx;
+            let p_cbf_y = cbf_y.get(p_idx).copied().unwrap_or(false);
+            let q_cbf_y = cbf_y.get(q_idx).copied().unwrap_or(false);
+
+            if x >= 8 && x + 8 <= planes.y.width {
+                let mut y = gy * ctu_size;
+                let y_end = ((gy + 1) * ctu_size).min(planes.y.height);
+                while y + 4 <= y_end {
+                    let cand_p = mv_grid.get_at_luma(x - 1, y);
+                    let cand_q = mv_grid.get_at_luma(x, y);
+                    let bs_y = derive_inter_boundary_strength(
+                        cand_p,
+                        cand_q,
+                        p_cbf_y,
+                        q_cbf_y,
+                        true,
+                        true,
+                        ref_pocs_l0,
+                        ref_pocs_l1,
+                    );
+                    if bs_y > 0 {
+                        let mut lines = [[0i32; 16]; 4];
+                        for (dy, line) in lines.iter_mut().enumerate() {
+                            for (k, sample) in line.iter_mut().enumerate() {
+                                *sample = i32::from(planes.y.get(x - 8 + k, y + dy));
+                            }
+                        }
+                        super::filter::deblock_luma_edge_normative(
+                            &mut lines,
+                            qp,
+                            qp,
+                            bs_y,
+                            beta_offset_div2,
+                            tc_offset_div2,
+                            luma_max_len,
+                            luma_max_len,
+                            false,
+                        );
+                        for (dy, line) in lines.iter().enumerate() {
+                            for (k, &sample) in line.iter().enumerate() {
+                                planes.y.set(x - 8 + k, y + dy, sample.clamp(0, 255) as u8);
+                            }
+                        }
+                    }
+                    y += 4;
+                }
+            }
+
+            let cand_p = mv_grid.get_at_luma(x - 1, gy * ctu_size);
+            let cand_q = mv_grid.get_at_luma(x, gy * ctu_size);
+            let bs_u = derive_inter_boundary_strength(
+                cand_p,
+                cand_q,
+                cbf_u.get(p_idx).copied().unwrap_or(false),
+                cbf_u.get(q_idx).copied().unwrap_or(false),
+                true,
+                false,
+                ref_pocs_l0,
+                ref_pocs_l1,
+            );
+            if bs_u > 0 {
+                let cy_start = gy * cw;
+                let cy_end = ((gy + 1) * cw).min(planes.u.height);
+                super::filter::deblock_chroma_edge_region(
+                    &mut planes.u,
+                    true,
+                    cx,
+                    cy_start,
+                    cy_end,
+                    i32::from(chroma_qp),
+                    bs_u,
+                    beta_offset_div2,
+                    tc_offset_div2,
+                    chroma_len,
+                    chroma_len,
+                    2,
+                );
+            }
+
+            let bs_v = derive_inter_boundary_strength(
+                cand_p,
+                cand_q,
+                cbf_v.get(p_idx).copied().unwrap_or(false),
+                cbf_v.get(q_idx).copied().unwrap_or(false),
+                true,
+                false,
+                ref_pocs_l0,
+                ref_pocs_l1,
+            );
+            if bs_v > 0 {
+                let cy_start = gy * cw;
+                let cy_end = ((gy + 1) * cw).min(planes.v.height);
+                super::filter::deblock_chroma_edge_region(
+                    &mut planes.v,
+                    true,
+                    cx,
+                    cy_start,
+                    cy_end,
+                    i32::from(chroma_qp),
+                    bs_v,
+                    beta_offset_div2,
+                    tc_offset_div2,
+                    chroma_len,
+                    chroma_len,
+                    2,
+                );
+            }
+        }
+    }
+
+    // 2. Horizontal CTU boundaries (y = gy * ctu_size) with normative per-edge bS (§8.8.3.5).
+    for gy in 1..grid_h {
+        let y = gy * ctu_size;
+        let cy = gy * cw;
+        for gx in 0..grid_w {
+            let p_idx = (gy - 1) * grid_w + gx;
+            let q_idx = gy * grid_w + gx;
+            let p_cbf_y = cbf_y.get(p_idx).copied().unwrap_or(false);
+            let q_cbf_y = cbf_y.get(q_idx).copied().unwrap_or(false);
+
+            if y >= 8 && y + 8 <= planes.y.height {
+                let mut bx = gx * ctu_size;
+                let x_end = ((gx + 1) * ctu_size).min(planes.y.width);
+                while bx + 4 <= x_end {
+                    let cand_p = mv_grid.get_at_luma(bx, y - 1);
+                    let cand_q = mv_grid.get_at_luma(bx, y);
+                    let bs_y = derive_inter_boundary_strength(
+                        cand_p,
+                        cand_q,
+                        p_cbf_y,
+                        q_cbf_y,
+                        true,
+                        true,
+                        ref_pocs_l0,
+                        ref_pocs_l1,
+                    );
+                    if bs_y > 0 {
+                        let mut lines = [[0i32; 16]; 4];
+                        for (dx, line) in lines.iter_mut().enumerate() {
+                            for (k, sample) in line.iter_mut().enumerate() {
+                                *sample = i32::from(planes.y.get(bx + dx, y - 8 + k));
+                            }
+                        }
+                        super::filter::deblock_luma_edge_normative(
+                            &mut lines,
+                            qp,
+                            qp,
+                            bs_y,
+                            beta_offset_div2,
+                            tc_offset_div2,
+                            luma_max_len,
+                            luma_max_len,
+                            true,
+                        );
+                        for (dx, line) in lines.iter().enumerate() {
+                            for (k, &sample) in line.iter().enumerate() {
+                                planes.y.set(bx + dx, y - 8 + k, sample.clamp(0, 255) as u8);
+                            }
+                        }
+                    }
+                    bx += 4;
+                }
+            }
+
+            let cand_p = mv_grid.get_at_luma(gx * ctu_size, y - 1);
+            let cand_q = mv_grid.get_at_luma(gx * ctu_size, y);
+            let bs_u = derive_inter_boundary_strength(
+                cand_p,
+                cand_q,
+                cbf_u.get(p_idx).copied().unwrap_or(false),
+                cbf_u.get(q_idx).copied().unwrap_or(false),
+                true,
+                false,
+                ref_pocs_l0,
+                ref_pocs_l1,
+            );
+            if bs_u > 0 {
+                let cx_start = gx * cw;
+                let cx_end = ((gx + 1) * cw).min(planes.u.width);
+                super::filter::deblock_chroma_edge_region(
+                    &mut planes.u,
+                    false,
+                    cy,
+                    cx_start,
+                    cx_end,
+                    i32::from(chroma_qp),
+                    bs_u,
+                    beta_offset_div2,
+                    tc_offset_div2,
+                    1,
+                    chroma_len,
+                    2,
+                );
+            }
+
+            let bs_v = derive_inter_boundary_strength(
+                cand_p,
+                cand_q,
+                cbf_v.get(p_idx).copied().unwrap_or(false),
+                cbf_v.get(q_idx).copied().unwrap_or(false),
+                true,
+                false,
+                ref_pocs_l0,
+                ref_pocs_l1,
+            );
+            if bs_v > 0 {
+                let cx_start = gx * cw;
+                let cx_end = ((gx + 1) * cw).min(planes.v.width);
+                super::filter::deblock_chroma_edge_region(
+                    &mut planes.v,
+                    false,
+                    cy,
+                    cx_start,
+                    cx_end,
+                    i32::from(chroma_qp),
+                    bs_v,
+                    beta_offset_div2,
+                    tc_offset_div2,
+                    1,
+                    chroma_len,
+                    2,
+                );
+            }
+        }
+    }
+}
+
 /// Apply configured in-loop filters (`Deblocking`, `SAO`, `ALF`) on an inter slice using
-/// per-CU CBF and MV grids to derive normative Boundary Strength `Bs` (`0` or `1`) on
-/// every CTU boundary (`H.266 §8.8.3.4`, VTM `DeblockingFilter.cpp:790-915`).
+/// per-CU CBF and MV grids to derive normative Boundary Strength `bS` (`0`, `1`, or `2`) on
+/// every CTU boundary (`H.266 §8.8.3.5`).
 #[allow(clippy::too_many_arguments)]
 fn apply_inter_loop_filters(
-    planes: &mut Planes,
+    planes: &mut ReconstructedPlanes,
     qp: u8,
     ctu: usize,
     options: &SliceCodingOptions,
@@ -2297,256 +2688,25 @@ fn apply_inter_loop_filters(
     cbf_u_grid: &[bool],
     cbf_v_grid: &[bool],
     mv_grid: &super::inter::MotionFieldGrid,
+    ref_pocs_l0: &[i32],
+    ref_pocs_l1: &[i32],
     sao_grid: Option<&[[super::filter::SaoType; 3]]>,
     alf_grid: Option<&[Option<u8>]>,
 ) {
     if options.enable_deblock {
-        let grid_w = planes.y.width / ctu;
-        let grid_h = planes.y.height / ctu;
-        let cw = ctu / 2;
-        let chroma_qp = super::hls::derived_chroma_qp(i32::from(qp)).clamp(0, 63) as u8;
-        // Coding units are at most 32x32, so every transform side on a filtered edge
-        // is at least that long.
-        let luma_max_len = super::filter::luma_filter_length(ctu.min(32));
-        let chroma_len = super::filter::chroma_filter_length(cw);
-
-        // 1. Vertical CTU boundaries (x = gx * ctu) with normative per-edge Bs (§8.8.3.5)
-        for gx in 1..grid_w {
-            let x = gx * ctu;
-            let cx = gx * cw;
-            for gy in 0..grid_h {
-                let p_idx = gy * grid_w + (gx - 1);
-                let q_idx = gy * grid_w + gx;
-                let cand_p = mv_grid.get_at_luma(x - 1, gy * ctu).unwrap_or_default();
-                let cand_q = mv_grid.get_at_luma(x, gy * ctu).unwrap_or_default();
-                let mv_p = cand_p.mv_field[0].mv;
-                let mv_q = cand_q.mv_field[0].mv;
-                let ref_p = i32::from(cand_p.mv_field[0].ref_idx);
-                let ref_q = i32::from(cand_q.mv_field[0].ref_idx);
-
-                let bs_y = super::filter::derive_boundary_strength(
-                    false,
-                    false,
-                    cbf_y_grid.get(p_idx).copied().unwrap_or(false),
-                    cbf_y_grid.get(q_idx).copied().unwrap_or(false),
-                    true,
-                    mv_p,
-                    mv_q,
-                    ref_p,
-                    ref_q,
-                );
-                if bs_y > 0 && x >= 8 && x + 8 <= planes.y.width {
-                    let mut y = gy * ctu;
-                    let y_end = ((gy + 1) * ctu).min(planes.y.height);
-                    while y + 4 <= y_end {
-                        let mut lines = [[0i32; 16]; 4];
-                        for dy in 0..4 {
-                            for k in 0..16 {
-                                lines[dy][k] = i32::from(planes.y.get(x - 8 + k, y + dy));
-                            }
-                        }
-                        super::filter::deblock_luma_edge_normative(
-                            &mut lines,
-                            qp,
-                            qp,
-                            bs_y,
-                            0,
-                            0,
-                            luma_max_len,
-                            luma_max_len,
-                            false,
-                        );
-                        for dy in 0..4 {
-                            for k in 0..16 {
-                                planes
-                                    .y
-                                    .set(x - 8 + k, y + dy, lines[dy][k].clamp(0, 255) as u8);
-                            }
-                        }
-                        y += 4;
-                    }
-                }
-
-                let bs_u = super::filter::derive_boundary_strength(
-                    false,
-                    false,
-                    cbf_u_grid.get(p_idx).copied().unwrap_or(false),
-                    cbf_u_grid.get(q_idx).copied().unwrap_or(false),
-                    true,
-                    mv_p,
-                    mv_q,
-                    ref_p,
-                    ref_q,
-                );
-                if bs_u > 0 {
-                    let cy_start = gy * cw;
-                    let cy_end = ((gy + 1) * cw).min(planes.u.height);
-                    super::filter::deblock_chroma_edge_region(
-                        &mut planes.u,
-                        true,
-                        cx,
-                        cy_start,
-                        cy_end,
-                        i32::from(chroma_qp),
-                        bs_u,
-                        0,
-                        0,
-                        chroma_len,
-                        chroma_len,
-                        2,
-                    );
-                }
-
-                let bs_v = super::filter::derive_boundary_strength(
-                    false,
-                    false,
-                    cbf_v_grid.get(p_idx).copied().unwrap_or(false),
-                    cbf_v_grid.get(q_idx).copied().unwrap_or(false),
-                    true,
-                    mv_p,
-                    mv_q,
-                    ref_p,
-                    ref_q,
-                );
-                if bs_v > 0 {
-                    let cy_start = gy * cw;
-                    let cy_end = ((gy + 1) * cw).min(planes.v.height);
-                    super::filter::deblock_chroma_edge_region(
-                        &mut planes.v,
-                        true,
-                        cx,
-                        cy_start,
-                        cy_end,
-                        i32::from(chroma_qp),
-                        bs_v,
-                        0,
-                        0,
-                        chroma_len,
-                        chroma_len,
-                        2,
-                    );
-                }
-            }
-        }
-
-        // 2. Horizontal CTU boundaries (y = gy * ctu) with normative per-edge Bs (§8.8.3.5)
-        for gy in 1..grid_h {
-            let y = gy * ctu;
-            let cy = gy * cw;
-            for gx in 0..grid_w {
-                let p_idx = (gy - 1) * grid_w + gx;
-                let q_idx = gy * grid_w + gx;
-                let cand_p = mv_grid.get_at_luma(gx * ctu, y - 1).unwrap_or_default();
-                let cand_q = mv_grid.get_at_luma(gx * ctu, y).unwrap_or_default();
-                let mv_p = cand_p.mv_field[0].mv;
-                let mv_q = cand_q.mv_field[0].mv;
-                let ref_p = i32::from(cand_p.mv_field[0].ref_idx);
-                let ref_q = i32::from(cand_q.mv_field[0].ref_idx);
-
-                let bs_y = super::filter::derive_boundary_strength(
-                    false,
-                    false,
-                    cbf_y_grid.get(p_idx).copied().unwrap_or(false),
-                    cbf_y_grid.get(q_idx).copied().unwrap_or(false),
-                    true,
-                    mv_p,
-                    mv_q,
-                    ref_p,
-                    ref_q,
-                );
-                if bs_y > 0 && y >= 8 && y + 8 <= planes.y.height {
-                    let mut bx = gx * ctu;
-                    let x_end = ((gx + 1) * ctu).min(planes.y.width);
-                    while bx + 4 <= x_end {
-                        let mut lines = [[0i32; 16]; 4];
-                        for dx in 0..4 {
-                            for k in 0..16 {
-                                lines[dx][k] = i32::from(planes.y.get(bx + dx, y - 8 + k));
-                            }
-                        }
-                        super::filter::deblock_luma_edge_normative(
-                            &mut lines,
-                            qp,
-                            qp,
-                            bs_y,
-                            0,
-                            0,
-                            luma_max_len,
-                            luma_max_len,
-                            true,
-                        );
-                        for dx in 0..4 {
-                            for k in 0..16 {
-                                planes
-                                    .y
-                                    .set(bx + dx, y - 8 + k, lines[dx][k].clamp(0, 255) as u8);
-                            }
-                        }
-                        bx += 4;
-                    }
-                }
-
-                let bs_u = super::filter::derive_boundary_strength(
-                    false,
-                    false,
-                    cbf_u_grid.get(p_idx).copied().unwrap_or(false),
-                    cbf_u_grid.get(q_idx).copied().unwrap_or(false),
-                    true,
-                    mv_p,
-                    mv_q,
-                    ref_p,
-                    ref_q,
-                );
-                if bs_u > 0 {
-                    let cx_start = gx * cw;
-                    let cx_end = ((gx + 1) * cw).min(planes.u.width);
-                    super::filter::deblock_chroma_edge_region(
-                        &mut planes.u,
-                        false,
-                        cy,
-                        cx_start,
-                        cx_end,
-                        i32::from(chroma_qp),
-                        bs_u,
-                        0,
-                        0,
-                        1,
-                        chroma_len,
-                        2,
-                    );
-                }
-
-                let bs_v = super::filter::derive_boundary_strength(
-                    false,
-                    false,
-                    cbf_v_grid.get(p_idx).copied().unwrap_or(false),
-                    cbf_v_grid.get(q_idx).copied().unwrap_or(false),
-                    true,
-                    mv_p,
-                    mv_q,
-                    ref_p,
-                    ref_q,
-                );
-                if bs_v > 0 {
-                    let cx_start = gx * cw;
-                    let cx_end = ((gx + 1) * cw).min(planes.v.width);
-                    super::filter::deblock_chroma_edge_region(
-                        &mut planes.v,
-                        false,
-                        cy,
-                        cx_start,
-                        cx_end,
-                        i32::from(chroma_qp),
-                        bs_v,
-                        0,
-                        0,
-                        1,
-                        chroma_len,
-                        2,
-                    );
-                }
-            }
-        }
+        apply_inter_deblock(
+            planes,
+            qp,
+            ctu,
+            mv_grid,
+            cbf_y_grid,
+            cbf_u_grid,
+            cbf_v_grid,
+            ref_pocs_l0,
+            ref_pocs_l1,
+            0,
+            0,
+        );
     }
     let mut no_deblock_opts = *options;
     no_deblock_opts.enable_deblock = false;
@@ -3531,6 +3691,8 @@ pub fn encode_inter_picture(
     }
 
     let _ = cur_poc;
+    let ref_pocs_l0: Vec<i32> = ref_l0.iter().map(|r| r.poc).collect();
+    let ref_pocs_l1: Vec<i32> = ref_l1.iter().map(|r| r.poc).collect();
     apply_inter_loop_filters(
         &mut recon,
         luma_qp,
@@ -3540,6 +3702,8 @@ pub fn encode_inter_picture(
         &cbf_u_grid,
         &cbf_v_grid,
         &mv_grid,
+        &ref_pocs_l0,
+        &ref_pocs_l1,
         Some(&sao_grid),
         Some(&alf_grid),
     );
@@ -3820,6 +3984,8 @@ pub fn decode_inter_picture(
 
     dec.end_of_slice()
         .map_err(|err| VvcError::Bitstream(err.to_string()))?;
+    let ref_pocs_l0: Vec<i32> = ref_l0.iter().map(|r| r.poc).collect();
+    let ref_pocs_l1: Vec<i32> = ref_l1.iter().map(|r| r.poc).collect();
     apply_inter_loop_filters(
         &mut recon,
         luma_qp,
@@ -3829,10 +3995,966 @@ pub fn decode_inter_picture(
         &cbf_u_grid,
         &cbf_v_grid,
         &mv_grid,
+        &ref_pocs_l0,
+        &ref_pocs_l1,
         Some(&sao_grid),
         Some(&alf_grid),
     );
     Ok((recon.into_frame(), mv_grid))
+}
+
+/// Encode `merge_idx` using truncated unary binarization (`ctx::MERGE_IDX` for bin 0,
+/// equiprobable bypass for subsequent bins, ITU-T Rec. H.266 §7.3.11.7).
+fn encode_merge_idx(enc: &mut BinEncoder, ctx: &mut CtxStore, merge_idx: usize, max_cands: usize) {
+    let max_minus1 = max_cands.saturating_sub(1);
+    if max_minus1 == 0 {
+        return;
+    }
+    let idx = merge_idx.min(max_minus1);
+    enc.encode_bin(idx > 0, &mut ctx.models[ctx::MERGE_IDX]);
+    if idx == 0 {
+        return;
+    }
+    for bin in 1..max_minus1 {
+        if idx == bin {
+            enc.encode_bin_ep(false);
+            break;
+        }
+        enc.encode_bin_ep(true);
+    }
+}
+
+/// Decode `merge_idx` written by [`encode_merge_idx`] (ITU-T Rec. H.266 §7.3.11.7).
+fn decode_merge_idx(dec: &mut BinDecoder<'_>, ctx: &mut CtxStore, max_cands: usize) -> usize {
+    let max_minus1 = max_cands.saturating_sub(1);
+    if max_minus1 == 0 || !dec.decode_bin(&mut ctx.models[ctx::MERGE_IDX]) {
+        return 0;
+    }
+    let mut idx = 1usize;
+    while idx < max_minus1 && dec.decode_bin_ep() {
+        idx += 1;
+    }
+    idx
+}
+
+/// Derive the CABAC context offset for `inter_pred_idc` bin 0 (`PRED_BI` flag,
+/// ITU-T Rec. H.266 §9.3.4.2.2).
+#[inline]
+fn b_slice_inter_dir_ctx(w: usize, h: usize) -> usize {
+    let sum = w.trailing_zeros() as usize + h.trailing_zeros() as usize;
+    7usize.saturating_sub((sum + 1) >> 1).min(4)
+}
+
+/// Encode `inter_pred_idc` (`1 = PRED_L0`, `2 = PRED_L1`, `3 = PRED_BI`) in a B slice
+/// (ITU-T Rec. H.266 §7.3.11.5).
+fn encode_b_inter_pred_idc(
+    enc: &mut BinEncoder,
+    ctx: &mut CtxStore,
+    inter_dir: u8,
+    w: usize,
+    h: usize,
+) {
+    let is_bi = inter_dir == 3;
+    enc.encode_bin(
+        is_bi,
+        &mut ctx.models[ctx::INTER_DIR + b_slice_inter_dir_ctx(w, h)],
+    );
+    if !is_bi {
+        enc.encode_bin(inter_dir == 2, &mut ctx.models[ctx::INTER_DIR + 5]);
+    }
+}
+
+/// Decode `inter_pred_idc` (`1 = PRED_L0`, `2 = PRED_L1`, `3 = PRED_BI`) in a B slice
+/// (ITU-T Rec. H.266 §7.3.11.5).
+fn decode_b_inter_pred_idc(dec: &mut BinDecoder<'_>, ctx: &mut CtxStore, w: usize, h: usize) -> u8 {
+    if dec.decode_bin(&mut ctx.models[ctx::INTER_DIR + b_slice_inter_dir_ctx(w, h)]) {
+        3
+    } else if dec.decode_bin(&mut ctx.models[ctx::INTER_DIR + 5]) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Encode `ref_idx_l0` / `ref_idx_l1` using truncated unary binarization (`ctx::REF_PIC`,
+/// `ctx::REF_PIC + 1`, then bypass, ITU-T Rec. H.266 §7.3.11.5).
+fn encode_ref_idx(enc: &mut BinEncoder, ctx: &mut CtxStore, ref_idx: usize, num_refs: usize) {
+    let max_minus1 = num_refs.saturating_sub(1);
+    if max_minus1 == 0 {
+        return;
+    }
+    let idx = ref_idx.min(max_minus1);
+    for bin in 0..max_minus1 {
+        let gt = idx > bin;
+        if bin < 2 {
+            enc.encode_bin(gt, &mut ctx.models[ctx::REF_PIC + bin]);
+        } else {
+            enc.encode_bin_ep(gt);
+        }
+        if !gt {
+            break;
+        }
+    }
+}
+
+/// Decode `ref_idx_l0` / `ref_idx_l1` written by [`encode_ref_idx`].
+fn decode_ref_idx(dec: &mut BinDecoder<'_>, ctx: &mut CtxStore, num_refs: usize) -> i8 {
+    let max_minus1 = num_refs.saturating_sub(1);
+    let mut idx = 0usize;
+    while idx < max_minus1 {
+        let gt = if idx < 2 {
+            dec.decode_bin(&mut ctx.models[ctx::REF_PIC + idx])
+        } else {
+            dec.decode_bin_ep()
+        };
+        if !gt {
+            break;
+        }
+        idx += 1;
+    }
+    idx as i8
+}
+
+/// Fast integer + quarter-pel diamond motion search on a single reference luma plane.
+#[allow(clippy::too_many_arguments)]
+fn search_single_list_mv(
+    src_y: &Plane,
+    ref_y: &Plane,
+    start_mvp: super::inter::Mv,
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+    search_range_pel: i32,
+) -> (super::inter::Mv, u64) {
+    let calc_sad = |pred: &[i32]| -> u64 {
+        let mut total = 0u64;
+        for y in 0..h {
+            for x in 0..w {
+                let s = i32::from(src_y.get(bx + x, by + y));
+                total += u64::from((s - pred[y * w + x]).unsigned_abs());
+            }
+        }
+        total
+    };
+
+    let start_pel_x = start_mvp.hor >> 4;
+    let start_pel_y = start_mvp.ver >> 4;
+    let mut best_mv = super::inter::Mv::from_int_pel(start_pel_x, start_pel_y);
+    let init_pred = super::inter::interpolate_luma_block(
+        ref_y,
+        bx as isize,
+        by as isize,
+        w,
+        h,
+        best_mv,
+        false,
+        false,
+        false,
+    );
+    let mut best_sad = calc_sad(&init_pred);
+
+    const DIAMOND: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    for _ in 0..search_range_pel.max(1) {
+        let mut improved = false;
+        let center = best_mv;
+        for &(dx, dy) in &DIAMOND {
+            let trial =
+                super::inter::Mv::from_int_pel((center.hor >> 4) + dx, (center.ver >> 4) + dy);
+            let pred = super::inter::interpolate_luma_block(
+                ref_y,
+                bx as isize,
+                by as isize,
+                w,
+                h,
+                trial,
+                false,
+                false,
+                false,
+            );
+            let sad = calc_sad(&pred);
+            if sad < best_sad {
+                best_sad = sad;
+                best_mv = trial;
+                improved = true;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    // Quarter-pel refinement (4 units in 1/16-pel precision).
+    let int_center = best_mv;
+    for &(qx, qy) in &[(4, 0), (-4, 0), (0, 4), (0, -4)] {
+        let trial = super::inter::Mv::new(int_center.hor + qx, int_center.ver + qy);
+        let pred = super::inter::interpolate_luma_block(
+            ref_y,
+            bx as isize,
+            by as isize,
+            w,
+            h,
+            trial,
+            false,
+            false,
+            false,
+        );
+        let sad = calc_sad(&pred);
+        if sad < best_sad {
+            best_sad = sad;
+            best_mv = trial;
+        }
+    }
+
+    (best_mv, best_sad)
+}
+
+/// Encode a B-slice picture with per-CTU selection among Skip/Merge, Uni-L0, Uni-L1,
+/// and Bi-Pred (L0 + L1) with MVD coding, residual coding, and normative bi-pred in-loop
+/// filtering (`apply_inter_deblock` + SAO/ALF).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_b_slice_picture(
+    planes: &YuvPlanes<'_>,
+    ref_l0: &[&super::inter::RefFrame],
+    ref_l1: &[&super::inter::RefFrame],
+    curr_poc: i32,
+    qp: u8,
+    ctu_log2: u8,
+    cabac_init_flag: bool,
+    options: &SliceCodingOptions,
+) -> Result<(Vec<u8>, ReconstructedPlanes, super::inter::MotionFieldGrid), VvcError> {
+    let width = planes.y.width;
+    let height = planes.y.height;
+    let ctu = validate_coded_geometry(ctu_log2, width as u32, height as u32)?;
+    let expected_cw = width.div_ceil(2);
+    let expected_ch = height.div_ceil(2);
+    if planes.u.width != expected_cw || planes.u.height != expected_ch {
+        return Err(VvcError::PlaneSize {
+            plane: "U",
+            actual: planes.u.data.len(),
+            expected: expected_cw * expected_ch,
+        });
+    }
+    if planes.v.width != expected_cw || planes.v.height != expected_ch {
+        return Err(VvcError::PlaneSize {
+            plane: "V",
+            actual: planes.v.data.len(),
+            expected: expected_cw * expected_ch,
+        });
+    }
+
+    let mut enc = BinEncoder::new();
+    let mut ctx =
+        CtxStore::new_for_slice(super::hls::VvcSliceType::B, cabac_init_flag, i32::from(qp));
+    let mut recon = ReconstructedPlanes::new(width, height);
+    let cw = ctu / 2;
+    let luma_qp = qp.max(4);
+    let chroma_qp = (super::hls::derived_chroma_qp(i32::from(qp)).clamp(0, 63) as u8).max(4);
+    let luma_ts = luma_qp == 4;
+    let chroma_ts = chroma_qp == 4;
+
+    let mut mv_grid = super::inter::MotionFieldGrid::new(width, height);
+    let mut hmvp = super::inter::HmvpTable::new();
+    let grid_w = width / ctu;
+    let grid_h = height / ctu;
+    let mut skip_grid = vec![false; grid_w * grid_h];
+    let mut cbf_y_grid = vec![false; grid_w * grid_h];
+    let mut cbf_u_grid = vec![false; grid_w * grid_h];
+    let mut cbf_v_grid = vec![false; grid_w * grid_h];
+    let sao_grid = vec![[super::filter::SaoType::Off; 3]; grid_w * grid_h];
+    let mut alf_grid = vec![None; grid_w * grid_h];
+    let mut cu_index = 0usize;
+
+    const MAX_MERGE_CANDS: usize = 6;
+
+    for ctu_y in (0..height).step_by(ctu) {
+        hmvp.reset();
+        for ctu_x in (0..width).step_by(ctu) {
+            let cx = ctu_x / 2;
+            let cy = ctu_y / 2;
+            let gx = ctu_x / ctu;
+            let gy = ctu_y / ctu;
+
+            if options.enable_sao {
+                let merge_left = gx > 0;
+                let merge_up = !merge_left && gy > 0;
+                encode_ctu_sao(
+                    &mut enc,
+                    &mut ctx,
+                    gx,
+                    gy,
+                    true,
+                    true,
+                    &sao_grid[cu_index],
+                    merge_left,
+                    merge_up,
+                    8,
+                );
+            }
+            if options.enable_alf {
+                encode_ctu_alf_luma_fixed(&mut enc, &mut ctx, false, false, false, 0);
+                alf_grid[cu_index] = None;
+            }
+
+            let calc_luma_sad = |pred: &[i32]| -> u64 {
+                let mut total = 0u64;
+                for y in 0..ctu {
+                    for x in 0..ctu {
+                        let s = i32::from(planes.y.get(ctu_x + x, ctu_y + y));
+                        total += u64::from((s - pred[y * ctu + x]).unsigned_abs());
+                    }
+                }
+                total
+            };
+
+            // 1. Evaluate Merge candidates.
+            let merge_cands = super::inter::derive_merge_candidates(
+                &mv_grid,
+                &hmvp,
+                None,
+                ctu_x,
+                ctu_y,
+                ctu,
+                ctu,
+                true,
+                MAX_MERGE_CANDS,
+            );
+            let mut best_merge_idx = 0usize;
+            let mut best_merge_cand = merge_cands[0];
+            let mut best_merge_sad = u64::MAX;
+            for (idx, cand) in merge_cands.iter().enumerate() {
+                let (pred_y, _, _) = super::inter::predict_inter_pu(
+                    cand, ref_l0, ref_l1, curr_poc, ctu_x, ctu_y, ctu, ctu, false, false,
+                );
+                let sad = calc_luma_sad(&pred_y);
+                if sad < best_merge_sad {
+                    best_merge_sad = sad;
+                    best_merge_idx = idx;
+                    best_merge_cand = *cand;
+                }
+            }
+
+            // 2. Evaluate AMVP candidates: Uni-L0, Uni-L1, and Bi-Pred (L0 + L1).
+            let amvp_l0 = super::inter::derive_amvp_candidates(
+                &mv_grid,
+                &hmvp,
+                ctu_x,
+                ctu_y,
+                ctu,
+                ctu,
+                0,
+                0,
+                super::inter::AmvrPrecision::QuarterPel,
+            );
+            let amvp_l1 = super::inter::derive_amvp_candidates(
+                &mv_grid,
+                &hmvp,
+                ctu_x,
+                ctu_y,
+                ctu,
+                ctu,
+                1,
+                0,
+                super::inter::AmvrPrecision::QuarterPel,
+            );
+
+            let pick_best_mvp = |target: super::inter::Mv, cands: [super::inter::Mv; 2]| -> usize {
+                let cost0 = (target.hor - cands[0].hor).abs() + (target.ver - cands[0].ver).abs();
+                let cost1 = (target.hor - cands[1].hor).abs() + (target.ver - cands[1].ver).abs();
+                usize::from(cost1 < cost0)
+            };
+
+            let mut best_amvp_sad = u64::MAX;
+            let mut best_amvp_cand = best_merge_cand;
+            let mut best_mvp_idx_l0 = 0usize;
+            let mut best_mvp_idx_l1 = 0usize;
+            let mut best_mv_l0 = None;
+            let mut best_mv_l1 = None;
+
+            if !ref_l0.is_empty() {
+                let (mv0, sad0) = search_single_list_mv(
+                    planes.y,
+                    &ref_l0[0].y,
+                    amvp_l0[0],
+                    ctu_x,
+                    ctu_y,
+                    ctu,
+                    ctu,
+                    4,
+                );
+                best_mv_l0 = Some(mv0);
+                if sad0 < best_amvp_sad {
+                    best_amvp_sad = sad0;
+                    best_amvp_cand = super::inter::InterMergeCand::uni_l0(0, mv0);
+                    best_mvp_idx_l0 = pick_best_mvp(mv0, amvp_l0);
+                }
+            }
+
+            if !ref_l1.is_empty() {
+                let (mv1, sad1) = search_single_list_mv(
+                    planes.y,
+                    &ref_l1[0].y,
+                    amvp_l1[0],
+                    ctu_x,
+                    ctu_y,
+                    ctu,
+                    ctu,
+                    4,
+                );
+                best_mv_l1 = Some(mv1);
+                if sad1 < best_amvp_sad {
+                    best_amvp_sad = sad1;
+                    best_amvp_cand = super::inter::InterMergeCand {
+                        inter_dir: 2,
+                        mv_field: [
+                            super::inter::MvField::default(),
+                            super::inter::MvField::new(mv1, 0),
+                        ],
+                        bcw_idx: super::inter::BCW_DEFAULT,
+                        use_alt_hpel_if: false,
+                    };
+                    best_mvp_idx_l1 = pick_best_mvp(mv1, amvp_l1);
+                }
+            }
+
+            if let (Some(mv0), Some(mv1)) = (best_mv_l0, best_mv_l1) {
+                let bi_cand = super::inter::InterMergeCand {
+                    inter_dir: 3,
+                    mv_field: [
+                        super::inter::MvField::new(mv0, 0),
+                        super::inter::MvField::new(mv1, 0),
+                    ],
+                    bcw_idx: super::inter::BCW_DEFAULT,
+                    use_alt_hpel_if: false,
+                };
+                let (pred_y, _, _) = super::inter::predict_inter_pu(
+                    &bi_cand, ref_l0, ref_l1, curr_poc, ctu_x, ctu_y, ctu, ctu, false, false,
+                );
+                let sad_bi = calc_luma_sad(&pred_y);
+                if sad_bi < best_amvp_sad {
+                    best_amvp_sad = sad_bi;
+                    best_amvp_cand = bi_cand;
+                    best_mvp_idx_l0 = pick_best_mvp(mv0, amvp_l0);
+                    best_mvp_idx_l1 = pick_best_mvp(mv1, amvp_l1);
+                }
+            }
+
+            let use_merge = best_merge_sad <= best_amvp_sad;
+            let chosen_cand = if use_merge {
+                best_merge_cand
+            } else {
+                best_amvp_cand
+            };
+
+            let (pred_y, pred_u, pred_v) = super::inter::predict_inter_pu(
+                &chosen_cand,
+                ref_l0,
+                ref_l1,
+                curr_poc,
+                ctu_x,
+                ctu_y,
+                ctu,
+                ctu,
+                false,
+                false,
+            );
+
+            let (levels_y, recon_y_blk, cbf_y) = encode_component_full(
+                &pred_y,
+                planes.y,
+                ctu_x,
+                ctu_y,
+                ctu,
+                ctu,
+                luma_qp,
+                luma_ts,
+                options.dep_quant,
+            )?;
+            let (levels_u, recon_u_blk, cbf_u) = encode_component_full(
+                &pred_u,
+                planes.u,
+                cx,
+                cy,
+                cw,
+                cw,
+                chroma_qp,
+                chroma_ts,
+                options.dep_quant,
+            )?;
+            let (levels_v, recon_v_blk, cbf_v) = encode_component_full(
+                &pred_v,
+                planes.v,
+                cx,
+                cy,
+                cw,
+                cw,
+                chroma_qp,
+                chroma_ts,
+                options.dep_quant,
+            )?;
+
+            for y in 0..ctu {
+                for x in 0..ctu {
+                    recon.y.set(ctu_x + x, ctu_y + y, recon_y_blk[y * ctu + x]);
+                }
+            }
+            for y in 0..cw {
+                for x in 0..cw {
+                    recon.u.set(cx + x, cy + y, recon_u_blk[y * cw + x]);
+                    recon.v.set(cx + x, cy + y, recon_v_blk[y * cw + x]);
+                }
+            }
+
+            mv_grid.fill_block(ctu_x, ctu_y, ctu, ctu, chosen_cand);
+            hmvp.push(chosen_cand);
+
+            let any_cbf = cbf_y || cbf_u || cbf_v;
+            let cu_skip = use_merge && !any_cbf;
+            let left_skip = gx > 0 && skip_grid[gy * grid_w + (gx - 1)];
+            let above_skip = gy > 0 && skip_grid[(gy - 1) * grid_w + gx];
+            let skip_ctx = ctx::SKIP_FLAG + usize::from(left_skip) + usize::from(above_skip);
+            enc.encode_bin(cu_skip, &mut ctx.models[skip_ctx]);
+            skip_grid[cu_index] = cu_skip;
+            cbf_y_grid[cu_index] = cbf_y;
+            cbf_u_grid[cu_index] = cbf_u;
+            cbf_v_grid[cu_index] = cbf_v;
+            cu_index += 1;
+
+            if cu_skip {
+                encode_merge_idx(&mut enc, &mut ctx, best_merge_idx, merge_cands.len());
+                continue;
+            }
+
+            enc.encode_bin(false, &mut ctx.models[ctx::PRED_MODE]);
+            enc.encode_bin(use_merge, &mut ctx.models[ctx::MERGE_FLAG]);
+            if use_merge {
+                encode_merge_idx(&mut enc, &mut ctx, best_merge_idx, merge_cands.len());
+            } else {
+                encode_b_inter_pred_idc(&mut enc, &mut ctx, chosen_cand.inter_dir, ctu, ctu);
+                if (chosen_cand.inter_dir & 1) != 0 {
+                    encode_ref_idx(
+                        &mut enc,
+                        &mut ctx,
+                        chosen_cand.mv_field[0].ref_idx.max(0) as usize,
+                        ref_l0.len(),
+                    );
+                    let mvd_l0 = chosen_cand.mv_field[0].mv - amvp_l0[best_mvp_idx_l0];
+                    encode_mvd(&mut enc, &mut ctx, mvd_l0);
+                    enc.encode_bin(best_mvp_idx_l0 != 0, &mut ctx.models[ctx::MVP_IDX]);
+                }
+                if (chosen_cand.inter_dir & 2) != 0 {
+                    encode_ref_idx(
+                        &mut enc,
+                        &mut ctx,
+                        chosen_cand.mv_field[1].ref_idx.max(0) as usize,
+                        ref_l1.len(),
+                    );
+                    let mvd_l1 = chosen_cand.mv_field[1].mv - amvp_l1[best_mvp_idx_l1];
+                    encode_mvd(&mut enc, &mut ctx, mvd_l1);
+                    enc.encode_bin(best_mvp_idx_l1 != 0, &mut ctx.models[ctx::MVP_IDX]);
+                }
+                enc.encode_bin(any_cbf, &mut ctx.models[ctx::QT_ROOT_CBF]);
+            }
+
+            if any_cbf {
+                enc.encode_bin(cbf_u, &mut ctx.models[ctx::QT_CBF_CB]);
+                enc.encode_bin(cbf_v, &mut ctx.models[ctx::QT_CBF_CR + usize::from(cbf_u)]);
+                if cbf_u || cbf_v {
+                    enc.encode_bin(cbf_y, &mut ctx.models[ctx::QT_CBF_Y]);
+                }
+                if options.enable_jccr && cbf_u && cbf_v {
+                    residual::encode_joint_cbcr_flag(&mut enc, &mut ctx, true, cbf_u, cbf_v, false);
+                }
+
+                let luma_scan = CoeffScan::new(ctu, ctu);
+                if cbf_y {
+                    enc.encode_bin(luma_ts, &mut ctx.models[ctx::TRANSFORM_SKIP_FLAG]);
+                    if luma_ts {
+                        encode_ts_block(&mut enc, &mut ctx, &luma_scan, &levels_y);
+                    } else {
+                        residual::encode_residual_with_options(
+                            &mut enc,
+                            &mut ctx,
+                            &luma_scan,
+                            &levels_y,
+                            true,
+                            options.dep_quant,
+                            options.sign_data_hiding,
+                        );
+                    }
+                }
+                let chroma_scan = CoeffScan::new(cw, cw);
+                if cbf_u {
+                    enc.encode_bin(chroma_ts, &mut ctx.models[ctx::TRANSFORM_SKIP_FLAG + 1]);
+                    if chroma_ts {
+                        encode_ts_block(&mut enc, &mut ctx, &chroma_scan, &levels_u);
+                    } else {
+                        residual::encode_residual_with_options(
+                            &mut enc,
+                            &mut ctx,
+                            &chroma_scan,
+                            &levels_u,
+                            false,
+                            options.dep_quant,
+                            options.sign_data_hiding,
+                        );
+                    }
+                }
+                if cbf_v {
+                    enc.encode_bin(chroma_ts, &mut ctx.models[ctx::TRANSFORM_SKIP_FLAG + 1]);
+                    if chroma_ts {
+                        encode_ts_block(&mut enc, &mut ctx, &chroma_scan, &levels_v);
+                    } else {
+                        residual::encode_residual_with_options(
+                            &mut enc,
+                            &mut ctx,
+                            &chroma_scan,
+                            &levels_v,
+                            false,
+                            options.dep_quant,
+                            options.sign_data_hiding,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let ref_pocs_l0: Vec<i32> = ref_l0.iter().map(|r| r.poc).collect();
+    let ref_pocs_l1: Vec<i32> = ref_l1.iter().map(|r| r.poc).collect();
+    apply_inter_loop_filters(
+        &mut recon,
+        luma_qp,
+        ctu,
+        options,
+        &cbf_y_grid,
+        &cbf_u_grid,
+        &cbf_v_grid,
+        &mv_grid,
+        &ref_pocs_l0,
+        &ref_pocs_l1,
+        Some(&sao_grid),
+        Some(&alf_grid),
+    );
+    enc.encode_bin_trm(true);
+    Ok((enc.finish_and_align(), recon, mv_grid))
+}
+
+/// Decode a B-slice picture coded by [`encode_b_slice_picture`].
+#[allow(clippy::too_many_arguments)]
+pub fn decode_b_slice_picture(
+    cabac: &[u8],
+    coded_width: u32,
+    coded_height: u32,
+    ref_l0: &[&super::inter::RefFrame],
+    ref_l1: &[&super::inter::RefFrame],
+    curr_poc: i32,
+    qp: u8,
+    ctu_log2: u8,
+    cabac_init_flag: bool,
+    options: &SliceCodingOptions,
+) -> Result<(ReconstructedPlanes, super::inter::MotionFieldGrid), VvcError> {
+    let ctu = validate_coded_geometry(ctu_log2, coded_width, coded_height)?;
+    let mut dec = BinDecoder::new(cabac).map_err(|err| VvcError::Bitstream(err.to_string()))?;
+    let mut ctx =
+        CtxStore::new_for_slice(super::hls::VvcSliceType::B, cabac_init_flag, i32::from(qp));
+    let width = coded_width as usize;
+    let height = coded_height as usize;
+    let cw = ctu / 2;
+    let luma_qp = qp.max(4);
+    let chroma_qp = (super::hls::derived_chroma_qp(i32::from(qp)).clamp(0, 63) as u8).max(4);
+
+    let mut recon = ReconstructedPlanes::new(width, height);
+    let mut mv_grid = super::inter::MotionFieldGrid::new(width, height);
+    let mut hmvp = super::inter::HmvpTable::new();
+    let grid_w = width / ctu;
+    let grid_h = height / ctu;
+    let mut skip_grid = vec![false; grid_w * grid_h];
+    let mut cbf_y_grid = vec![false; grid_w * grid_h];
+    let mut cbf_u_grid = vec![false; grid_w * grid_h];
+    let mut cbf_v_grid = vec![false; grid_w * grid_h];
+    let mut sao_grid = vec![[super::filter::SaoType::Off; 3]; grid_w * grid_h];
+    let mut alf_grid = vec![None; grid_w * grid_h];
+    let mut cu_index = 0usize;
+
+    const MAX_MERGE_CANDS: usize = 6;
+
+    for ctu_y in (0..height).step_by(ctu) {
+        hmvp.reset();
+        for ctu_x in (0..width).step_by(ctu) {
+            let cx = ctu_x / 2;
+            let cy = ctu_y / 2;
+            let gx = ctu_x / ctu;
+            let gy = ctu_y / ctu;
+
+            if options.enable_sao {
+                let left_sao = if gx > 0 {
+                    Some(sao_grid[gy * grid_w + (gx - 1)])
+                } else {
+                    None
+                };
+                let up_sao = if gy > 0 {
+                    Some(sao_grid[(gy - 1) * grid_w + gx])
+                } else {
+                    None
+                };
+                sao_grid[cu_index] =
+                    decode_ctu_sao(&mut dec, &mut ctx, gx, gy, true, true, left_sao, up_sao, 8);
+            }
+            if options.enable_alf {
+                let left_alf = gx > 0 && alf_grid[gy * grid_w + (gx - 1)].is_some();
+                let up_alf = gy > 0 && alf_grid[(gy - 1) * grid_w + gx].is_some();
+                alf_grid[cu_index] =
+                    decode_ctu_alf_luma_fixed(&mut dec, &mut ctx, left_alf, up_alf);
+            }
+
+            let left_skip = gx > 0 && skip_grid[gy * grid_w + (gx - 1)];
+            let above_skip = gy > 0 && skip_grid[(gy - 1) * grid_w + gx];
+            let skip_ctx = ctx::SKIP_FLAG + usize::from(left_skip) + usize::from(above_skip);
+            let cu_skip = dec.decode_bin(&mut ctx.models[skip_ctx]);
+            skip_grid[cu_index] = cu_skip;
+            let cur_cu_idx = cu_index;
+            cu_index += 1;
+
+            let (chosen_cand, any_cbf) = if cu_skip {
+                let cands = super::inter::derive_merge_candidates(
+                    &mv_grid,
+                    &hmvp,
+                    None,
+                    ctu_x,
+                    ctu_y,
+                    ctu,
+                    ctu,
+                    true,
+                    MAX_MERGE_CANDS,
+                );
+                let merge_idx = decode_merge_idx(&mut dec, &mut ctx, cands.len());
+                (cands[merge_idx.min(cands.len() - 1)], false)
+            } else {
+                let is_intra = dec.decode_bin(&mut ctx.models[ctx::PRED_MODE]);
+                if is_intra {
+                    return Err(VvcError::Unsupported("intra CU inside B slice"));
+                }
+                let use_merge = dec.decode_bin(&mut ctx.models[ctx::MERGE_FLAG]);
+                let cand = if use_merge {
+                    let cands = super::inter::derive_merge_candidates(
+                        &mv_grid,
+                        &hmvp,
+                        None,
+                        ctu_x,
+                        ctu_y,
+                        ctu,
+                        ctu,
+                        true,
+                        MAX_MERGE_CANDS,
+                    );
+                    let merge_idx = decode_merge_idx(&mut dec, &mut ctx, cands.len());
+                    cands[merge_idx.min(cands.len() - 1)]
+                } else {
+                    let inter_dir = decode_b_inter_pred_idc(&mut dec, &mut ctx, ctu, ctu);
+                    let mut mv_field = [super::inter::MvField::default(); 2];
+                    if (inter_dir & 1) != 0 {
+                        let ref_idx_l0 = decode_ref_idx(&mut dec, &mut ctx, ref_l0.len());
+                        let mvd_l0 = decode_mvd(&mut dec, &mut ctx);
+                        let mvp_idx_l0 = usize::from(dec.decode_bin(&mut ctx.models[ctx::MVP_IDX]));
+                        let amvp_l0 = super::inter::derive_amvp_candidates(
+                            &mv_grid,
+                            &hmvp,
+                            ctu_x,
+                            ctu_y,
+                            ctu,
+                            ctu,
+                            0,
+                            ref_idx_l0,
+                            super::inter::AmvrPrecision::QuarterPel,
+                        );
+                        mv_field[0] =
+                            super::inter::MvField::new(amvp_l0[mvp_idx_l0] + mvd_l0, ref_idx_l0);
+                    }
+                    if (inter_dir & 2) != 0 {
+                        let ref_idx_l1 = decode_ref_idx(&mut dec, &mut ctx, ref_l1.len());
+                        let mvd_l1 = decode_mvd(&mut dec, &mut ctx);
+                        let mvp_idx_l1 = usize::from(dec.decode_bin(&mut ctx.models[ctx::MVP_IDX]));
+                        let amvp_l1 = super::inter::derive_amvp_candidates(
+                            &mv_grid,
+                            &hmvp,
+                            ctu_x,
+                            ctu_y,
+                            ctu,
+                            ctu,
+                            1,
+                            ref_idx_l1,
+                            super::inter::AmvrPrecision::QuarterPel,
+                        );
+                        mv_field[1] =
+                            super::inter::MvField::new(amvp_l1[mvp_idx_l1] + mvd_l1, ref_idx_l1);
+                    }
+                    super::inter::InterMergeCand {
+                        inter_dir,
+                        mv_field,
+                        bcw_idx: super::inter::BCW_DEFAULT,
+                        use_alt_hpel_if: false,
+                    }
+                };
+                let root_cbf = use_merge || dec.decode_bin(&mut ctx.models[ctx::QT_ROOT_CBF]);
+                (cand, root_cbf)
+            };
+
+            mv_grid.fill_block(ctu_x, ctu_y, ctu, ctu, chosen_cand);
+            hmvp.push(chosen_cand);
+
+            let (pred_y, pred_u, pred_v) = super::inter::predict_inter_pu(
+                &chosen_cand,
+                ref_l0,
+                ref_l1,
+                curr_poc,
+                ctu_x,
+                ctu_y,
+                ctu,
+                ctu,
+                false,
+                false,
+            );
+
+            let mut cbf_u = false;
+            let mut cbf_v = false;
+            let mut cbf_y = false;
+            let mut ts_y = false;
+            let mut ts_u = false;
+            let mut ts_v = false;
+            let mut levels_y = vec![0i32; ctu * ctu];
+            let mut levels_u = vec![0i32; cw * cw];
+            let mut levels_v = vec![0i32; cw * cw];
+
+            if any_cbf {
+                cbf_u = dec.decode_bin(&mut ctx.models[ctx::QT_CBF_CB]);
+                cbf_v = dec.decode_bin(&mut ctx.models[ctx::QT_CBF_CR + usize::from(cbf_u)]);
+                cbf_y = if cbf_u || cbf_v {
+                    dec.decode_bin(&mut ctx.models[ctx::QT_CBF_Y])
+                } else {
+                    true
+                };
+                if options.enable_jccr && cbf_u && cbf_v {
+                    let _ =
+                        residual::decode_joint_cbcr_flag(&mut dec, &mut ctx, false, cbf_u, cbf_v);
+                }
+
+                let luma_scan = CoeffScan::new(ctu, ctu);
+                if cbf_y {
+                    ts_y = dec.decode_bin(&mut ctx.models[ctx::TRANSFORM_SKIP_FLAG]);
+                    if ts_y {
+                        decode_ts_block(&mut dec, &mut ctx, &luma_scan, &mut levels_y);
+                    } else {
+                        residual::decode_residual_with_options(
+                            &mut dec,
+                            &mut ctx,
+                            &luma_scan,
+                            &mut levels_y,
+                            true,
+                            options.dep_quant,
+                            options.sign_data_hiding,
+                        )?;
+                    }
+                }
+                let chroma_scan = CoeffScan::new(cw, cw);
+                if cbf_u {
+                    ts_u = dec.decode_bin(&mut ctx.models[ctx::TRANSFORM_SKIP_FLAG + 1]);
+                    if ts_u {
+                        decode_ts_block(&mut dec, &mut ctx, &chroma_scan, &mut levels_u);
+                    } else {
+                        residual::decode_residual_with_options(
+                            &mut dec,
+                            &mut ctx,
+                            &chroma_scan,
+                            &mut levels_u,
+                            false,
+                            options.dep_quant,
+                            options.sign_data_hiding,
+                        )?;
+                    }
+                }
+                if cbf_v {
+                    ts_v = dec.decode_bin(&mut ctx.models[ctx::TRANSFORM_SKIP_FLAG + 1]);
+                    if ts_v {
+                        decode_ts_block(&mut dec, &mut ctx, &chroma_scan, &mut levels_v);
+                    } else {
+                        residual::decode_residual_with_options(
+                            &mut dec,
+                            &mut ctx,
+                            &chroma_scan,
+                            &mut levels_v,
+                            false,
+                            options.dep_quant,
+                            options.sign_data_hiding,
+                        )?;
+                    }
+                }
+            }
+            cbf_y_grid[cur_cu_idx] = cbf_y;
+            cbf_u_grid[cur_cu_idx] = cbf_u;
+            cbf_v_grid[cur_cu_idx] = cbf_v;
+
+            reconstruct_component_full(
+                &mut recon.y,
+                &pred_y,
+                ctu_x,
+                ctu_y,
+                ctu,
+                ctu,
+                luma_qp,
+                &levels_y,
+                cbf_y,
+                ts_y,
+                options.dep_quant,
+            )?;
+            reconstruct_component_full(
+                &mut recon.u,
+                &pred_u,
+                cx,
+                cy,
+                cw,
+                cw,
+                chroma_qp,
+                &levels_u,
+                cbf_u,
+                ts_u,
+                options.dep_quant,
+            )?;
+            reconstruct_component_full(
+                &mut recon.v,
+                &pred_v,
+                cx,
+                cy,
+                cw,
+                cw,
+                chroma_qp,
+                &levels_v,
+                cbf_v,
+                ts_v,
+                options.dep_quant,
+            )?;
+        }
+    }
+
+    dec.end_of_slice()
+        .map_err(|err| VvcError::Bitstream(err.to_string()))?;
+    let ref_pocs_l0: Vec<i32> = ref_l0.iter().map(|r| r.poc).collect();
+    let ref_pocs_l1: Vec<i32> = ref_l1.iter().map(|r| r.poc).collect();
+    apply_inter_loop_filters(
+        &mut recon,
+        luma_qp,
+        ctu,
+        options,
+        &cbf_y_grid,
+        &cbf_u_grid,
+        &cbf_v_grid,
+        &mv_grid,
+        &ref_pocs_l0,
+        &ref_pocs_l1,
+        Some(&sao_grid),
+        Some(&alf_grid),
+    );
+    Ok((recon, mv_grid))
 }
 
 /// Encode `cu_act_enabled_flag` (`ctx::ACT_FLAG`, ITU-T Rec. H.266 §7.3.11.5,
@@ -5534,6 +6656,382 @@ mod tests {
                     assert_eq!(coded_pred, shared, "{mode:?} {bw}x{bh} at ({bx},{by})");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn inter_bs_derivation_matches_h266_8_8_3_5() {
+        use super::super::inter::{BCW_DEFAULT, InterMergeCand, Mv, MvField};
+
+        let ref_l0 = [0i32, 4];
+        let ref_l1 = [4i32, 0];
+
+        // 1. Intra on either side -> bS = 2 (for both luma and chroma).
+        let uni_a = InterMergeCand::uni_l0(0, Mv::new(0, 0));
+        assert_eq!(
+            derive_inter_boundary_strength(
+                None,
+                Some(uni_a),
+                false,
+                false,
+                true,
+                true,
+                &ref_l0,
+                &ref_l1
+            ),
+            2
+        );
+        assert_eq!(
+            derive_inter_boundary_strength(
+                Some(uni_a),
+                None,
+                false,
+                false,
+                true,
+                false,
+                &ref_l0,
+                &ref_l1
+            ),
+            2
+        );
+
+        // 2. Same MV & ref POC, no CBF -> bS = 0.
+        let uni_same = InterMergeCand::uni_l0(0, Mv::new(7, -7));
+        assert_eq!(
+            derive_inter_boundary_strength(
+                Some(uni_a),
+                Some(uni_same),
+                false,
+                false,
+                true,
+                true,
+                &ref_l0,
+                &ref_l1
+            ),
+            0
+        );
+
+        // 3. Coded CBF on a TU edge -> bS = 1 (even with identical MV/ref).
+        assert_eq!(
+            derive_inter_boundary_strength(
+                Some(uni_a),
+                Some(uni_a),
+                true,
+                false,
+                true,
+                true,
+                &ref_l0,
+                &ref_l1
+            ),
+            1
+        );
+        assert_eq!(
+            derive_inter_boundary_strength(
+                Some(uni_a),
+                Some(uni_a),
+                false,
+                true,
+                true,
+                false,
+                &ref_l0,
+                &ref_l1
+            ),
+            1
+        );
+
+        // 4. MV diff >= 8 in 1/16-pel -> bS = 1 for luma, 0 for chroma (no CBF).
+        let uni_mv_ge8 = InterMergeCand::uni_l0(0, Mv::new(8, 0));
+        assert_eq!(
+            derive_inter_boundary_strength(
+                Some(uni_a),
+                Some(uni_mv_ge8),
+                false,
+                false,
+                true,
+                true,
+                &ref_l0,
+                &ref_l1
+            ),
+            1
+        );
+        assert_eq!(
+            derive_inter_boundary_strength(
+                Some(uni_a),
+                Some(uni_mv_ge8),
+                false,
+                false,
+                true,
+                false,
+                &ref_l0,
+                &ref_l1
+            ),
+            0
+        );
+
+        // 5. Different reference POC -> bS = 1.
+        let uni_diff_ref = InterMergeCand::uni_l0(1, Mv::new(0, 0));
+        assert_eq!(
+            derive_inter_boundary_strength(
+                Some(uni_a),
+                Some(uni_diff_ref),
+                false,
+                false,
+                true,
+                true,
+                &ref_l0,
+                &ref_l1
+            ),
+            1
+        );
+
+        // 6. Bi-pred with swapped L0/L1 pointing to the same two POCs and matching MVs -> bS = 0.
+        let bi_p = InterMergeCand {
+            inter_dir: 3,
+            mv_field: [
+                MvField::new(Mv::new(16, -4), 0),
+                MvField::new(Mv::new(-12, 8), 0),
+            ],
+            bcw_idx: BCW_DEFAULT,
+            use_alt_hpel_if: false,
+        };
+        let bi_q_swapped_match = InterMergeCand {
+            inter_dir: 3,
+            // ref_l0[1] == POC 4 == ref_l1[0], ref_l1[1] == POC 0 == ref_l0[0]
+            mv_field: [
+                MvField::new(Mv::new(-10, 4), 1),
+                MvField::new(Mv::new(20, 0), 1),
+            ],
+            bcw_idx: BCW_DEFAULT,
+            use_alt_hpel_if: false,
+        };
+        assert_eq!(
+            derive_inter_boundary_strength(
+                Some(bi_p),
+                Some(bi_q_swapped_match),
+                false,
+                false,
+                true,
+                true,
+                &ref_l0,
+                &ref_l1
+            ),
+            0
+        );
+
+        // 7. Bi-pred with swapped L0/L1 where one matched-POC MV differs by >= 8 -> bS = 1.
+        let bi_q_swapped_mismatch = InterMergeCand {
+            inter_dir: 3,
+            mv_field: [
+                MvField::new(Mv::new(-10, 4), 1),
+                MvField::new(Mv::new(24, 0), 1),
+            ],
+            bcw_idx: BCW_DEFAULT,
+            use_alt_hpel_if: false,
+        };
+        assert_eq!(
+            derive_inter_boundary_strength(
+                Some(bi_p),
+                Some(bi_q_swapped_mismatch),
+                false,
+                false,
+                true,
+                true,
+                &ref_l0,
+                &ref_l1
+            ),
+            1
+        );
+
+        // 8. Uni-pred vs Bi-pred (different number of MVs) -> bS = 1.
+        assert_eq!(
+            derive_inter_boundary_strength(
+                Some(uni_a),
+                Some(bi_p),
+                false,
+                false,
+                true,
+                true,
+                &ref_l0,
+                &ref_l1
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn encode_decode_inter_picture_with_deblock_parity() {
+        let (w, h) = (64u32, 64u32);
+        let (cw, ch) = (32usize, 32usize);
+
+        // Reference frame with a clean step across CTU boundaries.
+        let mut ref_y = vec![0u8; (w * h) as usize];
+        let mut src_y = vec![0u8; (w * h) as usize];
+        for j in 0..h as usize {
+            for i in 0..w as usize {
+                let base = if i < 32 { 60u8 } else { 190u8 };
+                ref_y[j * w as usize + i] = base;
+                src_y[j * w as usize + i] = base.saturating_add(((i + j) % 19) as u8);
+            }
+        }
+        let ref_frame = super::super::inter::RefFrame::from_planes(
+            0,
+            false,
+            Plane::from_slice(w as usize, h as usize, &ref_y).expect("ref Y"),
+            Plane::from_slice(cw, ch, &vec![120u8; cw * ch]).expect("ref U"),
+            Plane::from_slice(cw, ch, &vec![136u8; cw * ch]).expect("ref V"),
+            super::super::inter::MotionFieldGrid::new(w as usize, h as usize),
+        );
+        let src_frame = I420Frame {
+            width: w,
+            height: h,
+            y: src_y,
+            u: vec![124u8; cw * ch],
+            v: vec![132u8; cw * ch],
+        };
+        let opts = SliceCodingOptions {
+            enable_deblock: true,
+            ..SliceCodingOptions::default()
+        };
+        let refs = [ref_frame];
+        let (cabac, enc_recon, enc_mv) = encode_inter_picture(
+            &src_frame,
+            26,
+            5,
+            super::super::hls::VvcSliceType::P,
+            1,
+            &refs,
+            &[],
+            &opts,
+        )
+        .expect("encode inter P with deblock");
+        let (dec_recon, dec_mv) = decode_inter_picture(
+            &cabac,
+            26,
+            5,
+            w,
+            h,
+            super::super::hls::VvcSliceType::P,
+            &refs,
+            &[],
+            &opts,
+        )
+        .expect("decode inter P with deblock");
+
+        assert_eq!(dec_recon.y, enc_recon.y);
+        assert_eq!(dec_recon.u, enc_recon.u);
+        assert_eq!(dec_recon.v, enc_recon.v);
+        assert_eq!(dec_mv.blocks, enc_mv.blocks);
+    }
+
+    #[test]
+    fn b_slice_round_trip_lossless_qp4_and_lossy_qp26_with_deblock() {
+        let (w, h) = (64usize, 64usize);
+        let (cw, ch) = (32usize, 32usize);
+
+        let make_plane = |offset: i32, shift_x: i32| -> Plane {
+            let mut data = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let sx = (x as i32 + shift_x).clamp(0, (w - 1) as i32);
+                    let val = (32 + sx * 2 + (y as i32) * 2 + offset).clamp(16, 235);
+                    data[y * w + x] = val as u8;
+                }
+            }
+            Plane::from_slice(w, h, &data).expect("luma plane")
+        };
+
+        // Past reference L0 (POC 0), future reference L1 (POC 4), current B frame (POC 2).
+        let ref_l0_frame = super::super::inter::RefFrame::from_planes(
+            0,
+            false,
+            make_plane(-12, -2),
+            Plane::from_slice(cw, ch, &vec![116u8; cw * ch]).expect("U0"),
+            Plane::from_slice(cw, ch, &vec![140u8; cw * ch]).expect("V0"),
+            super::super::inter::MotionFieldGrid::new(w, h),
+        );
+        let ref_l1_frame = super::super::inter::RefFrame::from_planes(
+            4,
+            false,
+            make_plane(12, 2),
+            Plane::from_slice(cw, ch, &vec![128u8; cw * ch]).expect("U1"),
+            Plane::from_slice(cw, ch, &vec![128u8; cw * ch]).expect("V1"),
+            super::super::inter::MotionFieldGrid::new(w, h),
+        );
+        let src_y = make_plane(0, 0);
+        let src_u = Plane::from_slice(cw, ch, &vec![122u8; cw * ch]).expect("src U");
+        let src_v = Plane::from_slice(cw, ch, &vec![134u8; cw * ch]).expect("src V");
+        let src_planes = YuvPlanes {
+            y: &src_y,
+            u: &src_u,
+            v: &src_v,
+        };
+        let l0_refs = [&ref_l0_frame];
+        let l1_refs = [&ref_l1_frame];
+
+        // 1. Lossless round-trip at QP 4 (transform skip, deblocking disabled).
+        let lossless_opts = SliceCodingOptions::default();
+        let (cabac_q4, enc_q4, enc_mv_q4) = encode_b_slice_picture(
+            &src_planes,
+            &l0_refs,
+            &l1_refs,
+            2,
+            4,
+            5,
+            false,
+            &lossless_opts,
+        )
+        .expect("encode B lossless QP 4");
+        let (dec_q4, dec_mv_q4) = decode_b_slice_picture(
+            &cabac_q4,
+            w as u32,
+            h as u32,
+            &l0_refs,
+            &l1_refs,
+            2,
+            4,
+            5,
+            false,
+            &lossless_opts,
+        )
+        .expect("decode B lossless QP 4");
+        assert_eq!(enc_q4, dec_q4);
+        assert_eq!(dec_q4.y, src_y);
+        assert_eq!(dec_q4.u, src_u);
+        assert_eq!(dec_q4.v, src_v);
+        assert_eq!(enc_mv_q4.blocks, dec_mv_q4.blocks);
+
+        // 2. Lossy round-trip at QP 26 with normative inter deblocking enabled (both cabac_init_flag values).
+        let lossy_opts = SliceCodingOptions {
+            enable_deblock: true,
+            ..SliceCodingOptions::default()
+        };
+        for cabac_init in [false, true] {
+            let (cabac_q26, enc_q26, enc_mv_q26) = encode_b_slice_picture(
+                &src_planes,
+                &l0_refs,
+                &l1_refs,
+                2,
+                26,
+                5,
+                cabac_init,
+                &lossy_opts,
+            )
+            .expect("encode B lossy QP 26");
+            let (dec_q26, dec_mv_q26) = decode_b_slice_picture(
+                &cabac_q26,
+                w as u32,
+                h as u32,
+                &l0_refs,
+                &l1_refs,
+                2,
+                26,
+                5,
+                cabac_init,
+                &lossy_opts,
+            )
+            .expect("decode B lossy QP 26");
+            assert_eq!(enc_q26, dec_q26);
+            assert_eq!(enc_mv_q26.blocks, dec_mv_q26.blocks);
         }
     }
 }
