@@ -38,6 +38,9 @@ pub enum ObuError {
     /// Invalid FLAC metadata or frame data.
     #[error(transparent)]
     Flac(#[from] FlacError),
+    /// Invalid Opus packet or decoder state.
+    #[error(transparent)]
+    Opus(#[from] crate::OpusError),
 }
 
 /// Parses one unsigned IAMF LEB128 value, returning the remaining bytes.
@@ -320,6 +323,48 @@ impl<'a> Obu<'a> {
         })
     }
 
+    /// Parses an Opus codec configuration descriptor (IAMF v2.0 §3.13.2).
+    pub fn opus_config(self) -> Result<OpusCodecConfig, ObuError> {
+        let raw = self.codec_config_fields()?;
+        if raw.codec_id != *b"Opus" {
+            return Err(ObuError::UnsupportedCodec(raw.codec_id));
+        }
+        let mut data = raw.data;
+        let header = take(&mut data, 11, "Opus decoder configuration")?;
+        let version = header[0];
+        let output_channel_count = header[1];
+        let pre_skip = u16::from_be_bytes([header[2], header[3]]);
+        let input_sample_rate = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        let output_gain = i16::from_be_bytes([header[8], header[9]]);
+        let channel_mapping_family = header[10];
+        if version != 1
+            || output_channel_count != 2
+            || output_gain != 0
+            || channel_mapping_family != 0
+        {
+            return Err(ObuError::Malformed(
+                "invalid IAMF Opus decoder configuration",
+            ));
+        }
+        Ok(OpusCodecConfig {
+            id: raw.id,
+            samples_per_frame: raw.samples_per_frame,
+            audio_roll_distance: raw.roll,
+            pre_skip,
+            input_sample_rate,
+        })
+    }
+
+    /// Parses any supported IAMF codec configuration (`ipcm`, `fLaC`, `Opus`).
+    pub fn codec_config(self) -> Result<CodecConfig, ObuError> {
+        match self.codec_config_fields()?.codec_id {
+            id if id == *b"ipcm" => self.lpcm_config().map(CodecConfig::Lpcm),
+            id if id == *b"fLaC" => self.flac_config().map(CodecConfig::Flac),
+            id if id == *b"Opus" => self.opus_config().map(CodecConfig::Opus),
+            id => Err(ObuError::UnsupportedCodec(id)),
+        }
+    }
+
     /// Parses a supported lossless codec configuration.
     pub fn lossless_config(self) -> Result<LosslessCodecConfig, ObuError> {
         match self.codec_config_fields()?.codec_id {
@@ -423,6 +468,85 @@ impl FlacCodecConfig {
     #[must_use]
     pub const fn stream_info(&self) -> &StreamInfo {
         &self.info
+    }
+}
+
+/// Validated IAMF Opus codec descriptor (§3.13.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpusCodecConfig {
+    id: u32,
+    samples_per_frame: u32,
+    audio_roll_distance: i16,
+    pre_skip: u16,
+    input_sample_rate: u32,
+}
+
+impl OpusCodecConfig {
+    /// Codec configuration identifier.
+    #[must_use]
+    pub const fn id(self) -> u32 {
+        self.id
+    }
+    /// Coded samples per channel at 48 kHz before trimming.
+    #[must_use]
+    pub const fn samples_per_frame(self) -> u32 {
+        self.samples_per_frame
+    }
+    /// Negative audio roll distance in frames.
+    #[must_use]
+    pub const fn audio_roll_distance(self) -> i16 {
+        self.audio_roll_distance
+    }
+    /// Opus pre-skip samples at 48 kHz.
+    #[must_use]
+    pub const fn pre_skip(self) -> u16 {
+        self.pre_skip
+    }
+    /// Original input sample rate reported in the descriptor.
+    #[must_use]
+    pub const fn input_sample_rate(self) -> u32 {
+        self.input_sample_rate
+    }
+}
+
+/// Supported IAMF codec configuration (`ipcm`, `fLaC`, `Opus`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodecConfig {
+    /// Uncompressed PCM.
+    Lpcm(LpcmCodecConfig),
+    /// Independently framed FLAC.
+    Flac(FlacCodecConfig),
+    /// Opus elementary substreams (48 kHz).
+    Opus(OpusCodecConfig),
+}
+
+impl CodecConfig {
+    /// Codec configuration identifier.
+    #[must_use]
+    pub const fn id(&self) -> u32 {
+        match self {
+            Self::Lpcm(c) => c.id(),
+            Self::Flac(c) => c.id(),
+            Self::Opus(c) => c.id(),
+        }
+    }
+    /// Coded samples per channel before trimming.
+    #[must_use]
+    pub const fn samples_per_frame(&self) -> u32 {
+        match self {
+            Self::Lpcm(c) => c.samples_per_frame(),
+            Self::Flac(c) => c.samples_per_frame(),
+            Self::Opus(c) => c.samples_per_frame(),
+        }
+    }
+    /// Output sample rate in Hz.
+    #[must_use]
+    pub const fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Lpcm(c) => c.config().sample_rate(),
+            Self::Flac(c) => c.stream_info().sample_rate,
+            Self::Opus(_) => 48_000,
+        }
     }
 }
 

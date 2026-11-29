@@ -180,20 +180,24 @@ impl SilkDecoder {
         self.last_range
     }
 
-    /// Decodes one SILK-only Opus frame.
-    ///
-    /// `bandwidth` and `duration_us` come from the packet's TOC byte and
-    /// `stereo` from its stereo bit.  `pcm` receives interleaved signed
-    /// 16-bit samples.  The return value is the number of samples per
-    /// channel written.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed error for an unsupported bandwidth or duration, a
-    /// short output buffer, or a corrupt range-coded payload.
-    pub fn decode_frame(
+    /// Resets all SILK channel, resampler, and stereo states (RFC 8251 §3).
+    pub fn reset(&mut self) {
+        self.channels = [
+            ChannelDecoder::new(self.fs_khz, 4),
+            ChannelDecoder::new(self.fs_khz, 4),
+        ];
+        self.resamplers = [None, None];
+        self.weights_reset();
+        self.previous_stereo = false;
+        self.side_uncoded = true;
+    }
+
+    /// Decodes one SILK frame from an existing [`RangeDecoder`], leaving the
+    /// range coder positioned right after the SILK payload (for redundancy or
+    /// Hybrid CELT decoding).
+    pub(crate) fn decode_frame_with_ec(
         &mut self,
-        data: &[u8],
+        decoder: &mut RangeDecoder<'_>,
         bandwidth: OpusBandwidth,
         duration_us: u32,
         stereo: bool,
@@ -203,11 +207,7 @@ impl SilkDecoder {
             OpusBandwidth::Narrowband => 8,
             OpusBandwidth::Mediumband => 12,
             OpusBandwidth::Wideband => 16,
-            OpusBandwidth::SuperWideband | OpusBandwidth::Fullband => {
-                return Err(OpusError::Malformed(
-                    "SILK does not support super-wideband or fullband",
-                ));
-            }
+            OpusBandwidth::SuperWideband | OpusBandwidth::Fullband => 16,
         };
         let (frames, nb_subfr) = match duration_us {
             10_000 => (1_usize, 2_usize),
@@ -232,18 +232,12 @@ impl SilkDecoder {
 
         self.configure(fs_khz, nb_subfr);
         if stereo && !self.previous_stereo {
-            // The prediction weights start at zero on a mono-to-stereo
-            // transition, but the mid delay line stays continuous.
             self.previous_weights = [0; 2];
             self.side_history = [0; 2];
         }
 
-        let mut decoder = RangeDecoder::new(data);
         let mut lbrr = [[false; 3]; 2];
         let mut lbrr_flag = [false; 2];
-        // Per channel: one VAD bit per 20 ms interval, then that channel's
-        // LBRR flag (RFC 6716, Section 4.2.3).  The side channel repeats the
-        // whole group.
         for channel in 0..internal_channels {
             for vad in self.channels[channel].vad_flags.iter_mut().take(frames) {
                 *vad = decoder.decode_bit_logp(1)?;
@@ -268,7 +262,7 @@ impl SilkDecoder {
             }
         }
 
-        self.skip_lbrr(&mut decoder, &lbrr, frames, internal_channels)?;
+        self.skip_lbrr(decoder, &lbrr, frames, internal_channels)?;
 
         let frame_length = self.channels[0].frame_length();
         let frame_out = frame_length * self.output_rate as usize / (usize::from(fs_khz) * 1000);
@@ -279,9 +273,9 @@ impl SilkDecoder {
             let mut mid_only = false;
             let mut weights = [0_i32; 2];
             if internal_channels == 2 {
-                weights = stereo::decode_weights(&mut decoder)?;
+                weights = stereo::decode_weights(decoder)?;
                 if !self.channels[1].vad_flags[frame] {
-                    mid_only = stereo::decode_mid_only(&mut decoder)?;
+                    mid_only = stereo::decode_mid_only(decoder)?;
                 }
             }
 
@@ -290,7 +284,7 @@ impl SilkDecoder {
             } else {
                 CondCoding::Conditionally
             };
-            self.channels[0].decode_frame(&mut decoder, frame, false, mid_condition, true)?;
+            self.channels[0].decode_frame(decoder, frame, false, mid_condition, true)?;
 
             if internal_channels == 2 {
                 if mid_only {
@@ -308,13 +302,7 @@ impl SilkDecoder {
                     } else {
                         CondCoding::Conditionally
                     };
-                    self.channels[1].decode_frame(
-                        &mut decoder,
-                        frame,
-                        false,
-                        side_condition,
-                        true,
-                    )?;
+                    self.channels[1].decode_frame(decoder, frame, false, side_condition, true)?;
                     self.side_frame.clear();
                     self.side_frame.extend_from_slice(&self.channels[1].pcm);
                     self.side_uncoded = false;
@@ -365,6 +353,37 @@ impl SilkDecoder {
             self.side_uncoded = true;
         }
         Ok(written)
+    }
+
+    /// Decodes one SILK-only Opus frame.
+    ///
+    /// `bandwidth` and `duration_us` come from the packet's TOC byte and
+    /// `stereo` from its stereo bit.  `pcm` receives interleaved signed
+    /// 16-bit samples.  The return value is the number of samples per
+    /// channel written.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for an unsupported bandwidth or duration, a
+    /// short output buffer, or a corrupt range-coded payload.
+    pub fn decode_frame(
+        &mut self,
+        data: &[u8],
+        bandwidth: OpusBandwidth,
+        duration_us: u32,
+        stereo: bool,
+        pcm: &mut [i16],
+    ) -> Result<usize, OpusError> {
+        if matches!(
+            bandwidth,
+            OpusBandwidth::SuperWideband | OpusBandwidth::Fullband
+        ) {
+            return Err(OpusError::Malformed(
+                "SILK does not support super-wideband or fullband",
+            ));
+        }
+        let mut decoder = RangeDecoder::new(data);
+        self.decode_frame_with_ec(&mut decoder, bandwidth, duration_us, stereo, pcm)
     }
 
     /// Conceals an explicitly lost SILK-only Opus frame (RFC 6716 section 4.4).

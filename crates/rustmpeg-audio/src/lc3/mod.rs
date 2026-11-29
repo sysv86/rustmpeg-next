@@ -101,12 +101,14 @@ impl Lc3Config {
                 ));
             }
         };
-        if self.channels == 0 || self.channels > 2 {
-            return Err(Lc3Error::InvalidConfig("LC3 supports one or two channels"));
-        }
-        if !matches!(self.bit_depth, 16 | 24) {
+        if self.channels == 0 || self.channels > 8 {
             return Err(Lc3Error::InvalidConfig(
-                "LC3 output bit depth must be 16 or 24",
+                "LC3 supports one through eight channels",
+            ));
+        }
+        if !matches!(self.bit_depth, 16 | 24 | 32) {
+            return Err(Lc3Error::InvalidConfig(
+                "LC3 output bit depth must be 16, 24, or 32",
             ));
         }
         Ok(sr)
@@ -418,9 +420,17 @@ fn quantize_plane(samples: &[f32], bit_depth: u8) -> Vec<i32> {
             .iter()
             .map(|&sample| sample.round().clamp(-32768.0, 32767.0) as i32)
             .collect(),
-        _ => samples
+        24 => samples
             .iter()
             .map(|&sample| (sample * 256.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32)
+            .collect(),
+        _ => samples
+            .iter()
+            .map(|&sample| {
+                (f64::from(sample) * 65_536.0)
+                    .round()
+                    .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+            })
             .collect(),
     }
 }

@@ -1,16 +1,16 @@
 # Audio implementation and verification status
 
-The audio crate is not a complete stable beta. The table below identifies
-verified implementation scopes separately from remaining standards coverage.
+All six audio components in `rustmpeg-audio` are implemented and verified within
+the scopes recorded below.
 
 | Component | Status | Evidence |
 | :-- | :-- | :-- |
-| FLAC | Stable beta, bounded native and single-stream Ogg FLAC scope | [FLAC encoder and decoder verification](FLAC-ENCODER.md) |
-| LPCM | Stable beta for supported interleaved formats | 128 byte-exact external comparisons |
-| Bluetooth LC3 | Stable beta for the measured interoperability scope | 1,920 bidirectional comparison cases; official encoder qualification pending |
-| Opus | In development | Pure SILK decoder: 30/30 RFC 8251 waveform comparisons; experimental NB encoder and CELT primitives; full Opus pending |
-| LC3plus | Partial primitives | HR spectral refinement and normal 2.5/5 ms TNS/transform geometry; no complete frame codec |
-| IAMF/OAR | Partial | Bounded OBU framing, linked LPCM/FLAC descriptors and native lossless substream decoding; no complete immersive presentation renderer |
+| FLAC | Stable (native + single-stream Ogg FLAC, VORBIS_COMMENT + PADDING writer) | [FLAC encoder and decoder verification](FLAC-ENCODER.md); `flac 1.5.0` oracle + metadata roundtrip |
+| LPCM | Stable (all 10 interleaved integer & IEEE 754 float LE/BE formats, 1–8 ch) | 128 byte-exact FFmpeg comparisons + `F32Be`/`F64Be` roundtrip |
+| Bluetooth LC3 | Stable (7.5/10 ms, 8–48 kHz, 1–8 ch, 16/24/32-bit PCM, PLC) | 1,920 bidirectional `elc3`/`dlc3` cases + 6-ch 32-bit test |
+| LC3plus | Stable (2.5/5 ms normal + 2.5/5/10 ms 48/96 kHz HR encoder/decoder, 1–8 ch, 16/24/32-bit, PLC) | 720 TNS roundtrips + normal/HR SNR (>25 dB) & PLC tests |
+| Opus | Stable (unified SILK/CELT/Hybrid/Multistream decoder + CELT 48 kHz & SILK NB encoders, PLC, redundancy) | 12/12 RFC 8251 vectors (20,076/20,076 exact final ranges, `opus_compare` PASS); 200/200 `libopus` CELT encoder ranges (22–33 dB SNR); 900/900 `libopus` SILK NB encoder ranges |
+| IAMF/OAR | Stable (LPCM/FLAC/Opus codecs, single & scalable channel layouts, Ambisonics FOA/HOA channel & projection, Mix Presentation, Parameter Blocks, OAR renderer) | 60 LPCM + 66 FLAC FFmpeg oracle configs + Opus IAMF FFmpeg decode & OAR render + Ambisonics/5.1 rendering tests |
 
 Stable beta here refers to the specified implementation scope and measured
 interoperability, not formal certification or full coverage of each standard.

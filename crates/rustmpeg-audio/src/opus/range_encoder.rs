@@ -51,6 +51,21 @@ impl RangeEncoder {
         1 + self.renormalized_bits + self.raw_bits + self.width.leading_zeros() as usize
     }
 
+    /// Conservative bit usage in eighth-bits, matching [`super::RangeDecoder::tell_frac`].
+    #[must_use]
+    pub fn tell_frac(&self) -> u32 {
+        let nbits_total = (33 + self.renormalized_bits + self.raw_bits) as u32;
+        let mut logarithm = super::range::ilog(self.width);
+        let mut mantissa = self.width >> (logarithm - 16);
+        for _ in 0..3 {
+            mantissa = (mantissa * mantissa) >> 15;
+            let next_bit = mantissa >> 16;
+            logarithm = 2 * logarithm + next_bit;
+            mantissa >>= next_bit;
+        }
+        nbits_total.saturating_mul(8).saturating_sub(logarithm)
+    }
+
     /// Encodes a cumulative interval. Invalid intervals or exhausted budgets
     /// leave the encoder unchanged.
     pub fn encode_interval(&mut self, lo: u32, hi: u32, total: u32) -> Result<(), OpusError> {

@@ -362,3 +362,169 @@ fn short_tns_rejects_invalid_geometry_and_coefficients() {
     assert!(short_tns_synthesis(Ms2_5, 48000, 4, &[&[]], &input[..99]).is_err());
     assert!(short_tns_synthesis(Ms2_5, 48000, 4, &[&[8]], &[f64::NAN; 100]).is_err());
 }
+
+#[test]
+fn lc3plus_normal_and_hr_roundtrip_snr_and_plc() {
+    use rustmpeg_audio::{
+        Lc3Config, Lc3Decoder, Lc3Encoder, Lc3FrameDuration, Lc3PlusConfig, Lc3PlusDecoder,
+        Lc3PlusDuration, Lc3PlusEncoder, Lc3PlusMode, PcmFrame,
+    };
+    use std::f64::consts::PI;
+
+    let cases = [
+        (
+            Lc3PlusMode::Normal,
+            16_000,
+            Lc3PlusDuration::Ms2_5,
+            1,
+            16,
+            40,
+        ),
+        (
+            Lc3PlusMode::Normal,
+            48_000,
+            Lc3PlusDuration::Ms2_5,
+            2,
+            16,
+            80,
+        ),
+        (
+            Lc3PlusMode::Normal,
+            48_000,
+            Lc3PlusDuration::Ms5,
+            2,
+            24,
+            120,
+        ),
+        (
+            Lc3PlusMode::HighResolution,
+            48_000,
+            Lc3PlusDuration::Ms5,
+            2,
+            24,
+            200,
+        ),
+        (
+            Lc3PlusMode::HighResolution,
+            96_000,
+            Lc3PlusDuration::Ms2_5,
+            1,
+            24,
+            240,
+        ),
+        (
+            Lc3PlusMode::HighResolution,
+            96_000,
+            Lc3PlusDuration::Ms10,
+            2,
+            32,
+            480,
+        ),
+    ];
+
+    for (mode, rate, duration, channels, bit_depth, nbytes) in cases {
+        let cfg = Lc3PlusConfig {
+            mode,
+            sample_rate: rate,
+            duration,
+            channels,
+            bit_depth,
+        };
+        let mut enc = Lc3PlusEncoder::new(cfg).unwrap();
+        let mut dec = Lc3PlusDecoder::new(cfg).unwrap();
+        let ns = cfg.frame_samples();
+        let scale = f64::from(1u32 << (bit_depth - 1)) * 0.4;
+
+        let mut orig_ch0 = Vec::new();
+        let mut dec_ch0 = Vec::new();
+        for f in 0..8usize {
+            let mut planes = Vec::with_capacity(usize::from(channels));
+            for ch in 0..usize::from(channels) {
+                let freq = 440.0 + 220.0 * ch as f64;
+                let mut plane = Vec::with_capacity(ns);
+                for i in 0..ns {
+                    let t = (f * ns + i) as f64 / f64::from(rate);
+                    plane.push((scale * (2.0 * PI * freq * t).sin()).round() as i32);
+                }
+                if ch == 0 {
+                    orig_ch0.extend_from_slice(&plane);
+                }
+                planes.push(plane);
+            }
+            let frame = PcmFrame {
+                sample_rate: rate,
+                channels,
+                bits_per_sample: bit_depth,
+                frame_number: f as u64,
+                sample_number: (f * ns) as u64,
+                planes,
+            };
+            let payload = enc.encode_frame(&frame, nbytes).unwrap();
+            assert_eq!(payload.len(), nbytes * usize::from(channels));
+            let out = dec.decode_frame(&payload).unwrap();
+            assert_eq!(out.block_size(), ns);
+            assert_eq!(out.channels, channels);
+            dec_ch0.extend_from_slice(&out.planes[0]);
+        }
+
+        // Measure SNR compensating for the MDCT overlap delay.
+        let (_, _, overlap) = cfg.validate().unwrap();
+        let start = 2 * ns;
+        let len = orig_ch0.len() - start - overlap;
+        let sig_p: f64 = orig_ch0[start..start + len]
+            .iter()
+            .map(|&v| f64::from(v).powi(2))
+            .sum();
+        let err_p: f64 = orig_ch0[start..start + len]
+            .iter()
+            .zip(&dec_ch0[start + overlap..start + overlap + len])
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum();
+        let snr = 10.0 * (sig_p / (err_p + 1e-9)).log10();
+        assert!(
+            snr > 25.0,
+            "{mode:?} {rate}Hz {duration:?} {bit_depth}b SNR too low: {snr:.1} dB"
+        );
+
+        // Verify PLC produces valid non-panicking attenuated frames.
+        let concealed = dec.conceal_frame().unwrap();
+        assert_eq!(concealed.block_size(), ns);
+        assert_eq!(concealed.channels, channels);
+    }
+
+    // Verify LC3 32-bit PCM & 6-channel (5.1) support.
+    let lc3_cfg = Lc3Config {
+        sample_rate: 48_000,
+        frame_duration: Lc3FrameDuration::Ms10,
+        channels: 6,
+        bit_depth: 32,
+    };
+    let mut lc3_enc = Lc3Encoder::new(lc3_cfg).unwrap();
+    let mut lc3_dec = Lc3Decoder::new(lc3_cfg).unwrap();
+    let ns = lc3_cfg.frame_samples();
+    let planes: Vec<Vec<i32>> = (0..6)
+        .map(|ch| {
+            (0..ns)
+                .map(|i| {
+                    (500_000_000.0
+                        * (2.0 * PI * (300.0 + 100.0 * ch as f64) * i as f64 / 48_000.0).sin())
+                        as i32
+                })
+                .collect()
+        })
+        .collect();
+    let frame = PcmFrame {
+        sample_rate: 48_000,
+        channels: 6,
+        bits_per_sample: 32,
+        frame_number: 0,
+        sample_number: 0,
+        planes,
+    };
+    let payload = lc3_enc.encode_frame(&frame, 80).unwrap();
+    assert_eq!(payload.len(), 6 * 80);
+    let out = lc3_dec.decode_frame(&payload).unwrap();
+    assert_eq!(out.channels, 6);
+    assert_eq!(out.bits_per_sample, 32);
+    assert_eq!(out.block_size(), ns);
+}

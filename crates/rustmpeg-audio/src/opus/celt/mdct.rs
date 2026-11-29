@@ -190,6 +190,50 @@ pub fn inverse_fast(
     Ok(output)
 }
 
+/// Evaluates the forward MDCT cosine sum matching [`inverse_fast`] using the
+/// same mixed-radix DFT: `scale * sum(n=0..2N-1) x[n] cos(pi/N*(n+1/2+N/2)*(k+1/2))`.
+///
+/// With `scale = 2.0 / N` and [`low_overlap_window`], forward followed by
+/// `inverse_fast(..., 1.0)` gives perfect reconstruction.
+pub fn forward_fast(
+    frame: CeltFrameSize,
+    windowed: &[f64],
+    scale: f64,
+) -> Result<Vec<f64>, OpusError> {
+    let n = frame.samples();
+    let length = 2 * n;
+    if windowed.len() != length || !scale.is_finite() || windowed.iter().any(|x| !x.is_finite()) {
+        return Err(OpusError::Malformed("invalid CELT forward MDCT input"));
+    }
+    let angular_step = PI / n as f64;
+    let shift = (n as f64 + 1.0) * 0.5;
+    let roots: Vec<_> = (0..length)
+        .map(|k| Complex::phase(angular_step * k as f64))
+        .collect();
+    let mut input = vec![Complex::default(); length];
+    for (i, &value) in windowed.iter().enumerate() {
+        let phase = Complex::phase(0.5 * angular_step * (i as f64 + shift));
+        input[i] = Complex {
+            re: value * phase.re,
+            im: value * phase.im,
+        };
+    }
+    let mut spectrum = vec![Complex::default(); length];
+    positive_fft(&input, 1, &mut spectrum, &roots);
+    let output: Vec<_> = (0..n)
+        .map(|k| {
+            scale
+                * spectrum[k]
+                    .multiply(Complex::phase(angular_step * shift * k as f64))
+                    .re
+        })
+        .collect();
+    if output.iter().any(|x| !x.is_finite()) {
+        return Err(OpusError::Malformed("CELT forward MDCT overflow"));
+    }
+    Ok(output)
+}
+
 /// Low-overlap synthesis state for one channel.
 ///
 /// The zero-padded portions of the MDCT window are discarded. Each frame

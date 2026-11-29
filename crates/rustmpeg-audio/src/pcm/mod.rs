@@ -39,6 +39,10 @@ pub enum PcmFormat {
     S24Be,
     /// Signed 32-bit big-endian.
     S32Be,
+    /// IEEE 754 binary32 big-endian.
+    F32Be,
+    /// IEEE 754 binary64 big-endian.
+    F64Be,
 }
 
 impl PcmFormat {
@@ -49,8 +53,8 @@ impl PcmFormat {
             Self::S16Le | Self::S16Be => 16,
             Self::S24Le | Self::S24Be => 24,
             Self::S32Le | Self::S32Be => 32,
-            Self::F32Le => 32,
-            Self::F64Le => 64,
+            Self::F32Le | Self::F32Be => 32,
+            Self::F64Le | Self::F64Be => 64,
         }
     }
 
@@ -61,21 +65,24 @@ impl PcmFormat {
             Self::S16Le | Self::S16Be => 2,
             Self::S24Le | Self::S24Be => 3,
             Self::S32Le | Self::S32Be => 4,
-            Self::F32Le => 4,
-            Self::F64Le => 8,
+            Self::F32Le | Self::F32Be => 4,
+            Self::F64Le | Self::F64Be => 8,
         }
     }
 
     /// Returns `true` for the IEEE 754 formats.
     #[must_use]
     pub const fn is_float(self) -> bool {
-        matches!(self, Self::F32Le | Self::F64Le)
+        matches!(self, Self::F32Le | Self::F64Le | Self::F32Be | Self::F64Be)
     }
 
-    /// Returns `true` for big-endian integer layouts.
+    /// Returns `true` for big-endian layouts.
     #[must_use]
     pub const fn is_big_endian(self) -> bool {
-        matches!(self, Self::S16Be | Self::S24Be | Self::S32Be)
+        matches!(
+            self,
+            Self::S16Be | Self::S24Be | Self::S32Be | Self::F32Be | Self::F64Be
+        )
     }
 }
 
@@ -344,18 +351,27 @@ pub fn decode_pcm(bytes: &[u8], params: &PcmParams) -> Result<PcmData, PcmError>
                 planes,
             }))
         }
-        PcmFormat::F32Le | PcmFormat::F64Le => {
+        PcmFormat::F32Le | PcmFormat::F64Le | PcmFormat::F32Be | PcmFormat::F64Be => {
             let bytes_per_sample = params.format.bytes_per_sample();
+            let be = params.format.is_big_endian();
             let mut planes = vec![Vec::with_capacity(samples); channels];
             for frame in bytes.chunks_exact(block_align) {
                 for (channel, plane) in planes.iter_mut().enumerate() {
                     let offset = channel * bytes_per_sample;
                     let value = if bytes_per_sample == 4 {
-                        f64::from(f32::from_le_bytes(
-                            frame[offset..offset + 4].try_into().unwrap(),
-                        ))
+                        let arr: [u8; 4] = frame[offset..offset + 4].try_into().unwrap();
+                        f64::from(if be {
+                            f32::from_be_bytes(arr)
+                        } else {
+                            f32::from_le_bytes(arr)
+                        })
                     } else {
-                        f64::from_le_bytes(frame[offset..offset + 8].try_into().unwrap())
+                        let arr: [u8; 8] = frame[offset..offset + 8].try_into().unwrap();
+                        if be {
+                            f64::from_be_bytes(arr)
+                        } else {
+                            f64::from_le_bytes(arr)
+                        }
                     };
                     plane.push(value);
                 }
@@ -397,10 +413,20 @@ pub fn encode_pcm(data: &PcmData, format: PcmFormat) -> Result<Vec<u8>, PcmError
             let mut out = Vec::with_capacity(samples * channels * format.bytes_per_sample());
             for index in 0..samples {
                 for plane in &frame.planes {
-                    if format == PcmFormat::F32Le {
-                        out.extend_from_slice(&(plane[index] as f32).to_le_bytes());
-                    } else {
-                        out.extend_from_slice(&plane[index].to_le_bytes());
+                    match format {
+                        PcmFormat::F32Le => {
+                            out.extend_from_slice(&(plane[index] as f32).to_le_bytes());
+                        }
+                        PcmFormat::F32Be => {
+                            out.extend_from_slice(&(plane[index] as f32).to_be_bytes());
+                        }
+                        PcmFormat::F64Le => {
+                            out.extend_from_slice(&plane[index].to_le_bytes());
+                        }
+                        PcmFormat::F64Be => {
+                            out.extend_from_slice(&plane[index].to_be_bytes());
+                        }
+                        _ => unreachable!(),
                     }
                 }
             }

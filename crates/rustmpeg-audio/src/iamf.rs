@@ -8,6 +8,8 @@
 //! spatial rendering are not implemented.
 
 pub mod element;
+pub mod mix;
+pub mod oar;
 pub mod obu;
 pub mod sequence;
 

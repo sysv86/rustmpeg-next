@@ -68,7 +68,10 @@ use std::io::{Read, Seek, SeekFrom};
 use bitreader::BitReader;
 use thiserror::Error;
 
-pub use encoder::{FlacEncoder, FlacEncoderConfig, encode_flac, encode_flac_to_vec};
+pub use encoder::{
+    FlacEncoder, FlacEncoderConfig, FlacMetadataBlocks, encode_flac, encode_flac_to_vec,
+    encode_flac_with_metadata,
+};
 pub use ogg::{OggFlacDecoder, encode_ogg_flac, encode_ogg_flac_to_vec};
 
 /// Maximum combined size of all metadata block headers and payloads (64 MiB).

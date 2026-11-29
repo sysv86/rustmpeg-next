@@ -38,7 +38,7 @@ Nightly is pinned in `rust-toolchain.toml` (`std::simd`). More commands:
 | :-- | :-- | :-- |
 | Containers | Matroska/WebM, ISOBMFF/CMAF | demux + mux |
 | Video | H.266/VVC (intra + multi-tool P/B + general decoder), AV2 (experimental), APV intra | partial |
-| Audio | Opus (SILK + CELT primitives), FLAC, LPCM, LC3/LC3plus, IAMF lossless | FLAC, LPCM, LC3 stable beta within [verified scopes](docs/AUDIO-STATUS.md); Opus, LC3plus, IAMF partial |
+| Audio | Opus (SILK + CELT + Hybrid + Multistream + CELT/SILK encoders), FLAC, LPCM, LC3/LC3plus, IAMF/OAR | stable across all 6 audio components ([verified scopes](docs/AUDIO-STATUS.md)) |
 | Image | JPEG XL (`JxlDecoder` + `JxlEncoder`), OpenEXR (`ExrDecoder` + `ExrEncoder`), `moxcms` | implemented; JPEG XL stable beta ([verified scope](docs/JXL.md)) |
 | Transport | — | planned |
 | GPU | Vulkan Compute, opt-in, bit-exact vs CPU | partial |

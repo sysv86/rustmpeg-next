@@ -89,6 +89,22 @@ impl<'a> RangeDecoder<'a> {
         self.rng
     }
 
+    /// Shrinks the trailing raw-bit buffer by `bytes` (RFC 6716 §4.5.1.3).
+    pub(crate) fn shrink(&mut self, bytes: usize) -> Result<(), OpusError> {
+        let new_len = self
+            .data
+            .len()
+            .checked_sub(bytes)
+            .ok_or(OpusError::Malformed("redundancy exceeds frame length"))?;
+        self.data = &self.data[..new_len];
+        Ok(())
+    }
+
+    /// Advances `nbits_total` for CELT silence frames (RFC 6716 §4.3).
+    pub(crate) fn advance_nbits_total(&mut self, delta: u32) {
+        self.nbits_total = self.nbits_total.saturating_add(delta);
+    }
+
     /// Returns a conservative upper bound, in whole bits, of how much of the
     /// frame has been consumed so far.
     ///

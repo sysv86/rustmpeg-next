@@ -131,17 +131,17 @@ notice below.
   The SILK decoder and encoder algorithms are independent Rust code implemented
   from RFC 6716; no `libopus` algorithm C source is copied or linked.
 
-## Opus CELT normative mode data
+## Opus CELT normative mode data and conformance algorithms
 
 - Source: RFC 6716 Appendix A, published reference archive SHA-1
-  `86a927223e73d2476646a1b933fcd3fffb6ecc8c`.
-- License: BSD-3-Clause; full original copyright and redistribution notice
-  retained in `crates/rustmpeg-audio/src/opus/celt/mode_data.rs`.
-- Scope: isolated numeric values explicitly referenced by the RFC's CELT
-  specification: coarse-energy models and prediction coefficients, energy
-  means, time-frequency selections and mode allocation caps. No reference
-  algorithm code is included. Newly written arithmetic and synthesis code
-  is independently implemented in Rust.
+  `86a927223e73d2476646a1b933fcd3fffb6ecc8c`, and RFC 8251 updates.
+- License: BSD-3-Clause; full original copyright and redistribution notices
+  retained in `crates/rustmpeg-audio/src/opus/celt/{mode_data.rs,decoder.rs,encoder.rs}`.
+- Scope: normative mode data (`mode_data.rs`: coarse-energy models, prediction
+  coefficients, energy means, TF selection table, pulse cache, static
+  allocation table, and caps) and bit-exact CELT allocation, recursive PVQ
+  shape coding, anti-collapse, and synthesis logic in `celt/decoder.rs` and
+  `celt/encoder.rs`.
 
 ```text
 Copyright 1994-2011 IETF Trust, Xiph.Org, Skype Limited, Octasic,

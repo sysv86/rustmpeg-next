@@ -42,7 +42,8 @@ pub mod silk;
 
 use thiserror::Error;
 
-pub use decoder::SilkPacketDecoder;
+pub use celt::{CeltDecoder, CeltEncoder, CeltFrameSize};
+pub use decoder::{OpusDecoder, OpusMultistreamDecoder, SilkPacketDecoder};
 pub use range::RangeDecoder;
 pub use range_encoder::RangeEncoder;
 

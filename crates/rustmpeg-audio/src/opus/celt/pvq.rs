@@ -140,6 +140,90 @@ pub fn unrank(dimensions: usize, pulses: u32, index: u32) -> Result<Vec<i32>, Op
     Ok(result)
 }
 
+/// Computes the RFC 6716 Section 4.3.4.2 codeword index for a signed pulse
+/// vector of L1 norm `pulses`.
+///
+/// Inverse of [`unrank`].
+pub fn rank(vector: &[i32]) -> Result<(u32, u32), OpusError> {
+    let dimensions = vector.len();
+    let pulses: u64 = vector.iter().map(|&v| u64::from(v.unsigned_abs())).sum();
+    let pulses =
+        u32::try_from(pulses).map_err(|_| OpusError::Malformed("CELT PVQ pulse count overflow"))?;
+    let size = codebook_size(dimensions, pulses)?;
+    let mut k = pulses;
+    let mut index = 0u64;
+    for (j, &value) in vector.iter().enumerate() {
+        if k == 0 {
+            break;
+        }
+        let n = dimensions - j;
+        let mag = value.unsigned_abs();
+        let rem = k - mag;
+        if value < 0 {
+            index += positive_prefix(n, k) + count_capped(n - 1, k);
+        }
+        index += positive_prefix(n, rem);
+        k = rem;
+    }
+    Ok((index as u32, size))
+}
+
+/// Quantizes a normalized floating-point vector onto the signed L1 sphere of
+/// radius `pulses` using greedy cosine-similarity search.
+pub fn quantize_vector(values: &[f64], pulses: u32) -> Result<Vec<i32>, OpusError> {
+    let n = values.len();
+    if !(1..=MAX_DIMENSIONS).contains(&n) || pulses == 0 {
+        return Err(OpusError::Malformed("invalid CELT PVQ quantization input"));
+    }
+    let mut iy = vec![0i32; n];
+    let abs_x: Vec<f64> = values.iter().map(|v| v.abs()).collect();
+    let mut xy = 0.0f64;
+    let mut yy = 0.0f64;
+    let mut pulses_left = pulses;
+
+    // Initial projection when K is large.
+    let l1: f64 = abs_x.iter().sum();
+    if l1 > 1e-12 && pulses > 1 {
+        let scale = f64::from(pulses - 1) / l1;
+        let mut used = 0u32;
+        for i in 0..n {
+            let p = (abs_x[i] * scale).floor() as u32;
+            if p > 0 {
+                let pf = f64::from(p);
+                iy[i] = p as i32;
+                xy += abs_x[i] * pf;
+                yy += pf * pf;
+                used += p;
+            }
+        }
+        pulses_left -= used;
+    }
+
+    for _ in 0..pulses_left {
+        let mut best_idx = 0usize;
+        let mut best_score = -1.0f64;
+        for i in 0..n {
+            let new_xy = xy + abs_x[i];
+            let new_yy = yy + 2.0 * f64::from(iy[i]) + 1.0;
+            let score = (new_xy * new_xy) / new_yy;
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        xy += abs_x[best_idx];
+        yy += 2.0 * f64::from(iy[best_idx]) + 1.0;
+        iy[best_idx] += 1;
+    }
+
+    for (dst, &src) in iy.iter_mut().zip(values) {
+        if src < 0.0 {
+            *dst = -*dst;
+        }
+    }
+    Ok(iy)
+}
+
 /// Decodes a single uniform PVQ codeword and recovers its signed pulse vector.
 ///
 /// A zero-pulse codebook contains only the zero vector and consumes no bits.

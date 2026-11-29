@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-//! CELT decoding primitives derived from RFC 6716, Section 4.3.
-//!
-//! This module is not a CELT packet decoder. The primitives are independently
-//! testable building blocks for the eventual bit-exact decoding pipeline.
+//! CELT codec modules derived from RFC 6716, Section 4.3.
 
 pub mod allocation;
+pub mod decoder;
+pub mod encoder;
 pub mod energy;
 pub mod header;
 pub mod mdct;
 mod mode_data;
 pub mod pvq;
 pub mod shape;
+
+pub use decoder::CeltDecoder;
+pub use encoder::CeltEncoder;
 
 /// CELT has 21 frequency bands (RFC 6716, Table 55).
 pub const BAND_COUNT: usize = 21;

@@ -1028,6 +1028,91 @@ pub(crate) fn prepare_stream(
     })
 }
 
+/// Optional FLAC metadata blocks written after STREAMINFO (RFC 9639 §§8.4, 8.6).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlacMetadataBlocks {
+    /// Vendor string for the VORBIS_COMMENT block (defaults to `"rustmpeg-audio"`).
+    pub vendor: Option<String>,
+    /// Vorbis comment `KEY=VALUE` pairs (type 4).
+    pub comments: Vec<(String, String)>,
+    /// Optional trailing PADDING block length in bytes (type 1).
+    pub padding_bytes: usize,
+}
+
+fn vorbis_comment_payload(
+    vendor: &str,
+    comments: &[(String, String)],
+) -> Result<Vec<u8>, FlacError> {
+    let mut out = Vec::new();
+    let v_bytes = vendor.as_bytes();
+    out.extend_from_slice(&(v_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(v_bytes);
+    out.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+    for (k, v) in comments {
+        if k.is_empty() || k.bytes().any(|b| !(0x20..=0x7d).contains(&b) || b == b'=') {
+            return Err(FlacError::InvalidConfig(
+                "invalid Vorbis comment field name",
+            ));
+        }
+        let entry = format!("{k}={v}");
+        let eb = entry.as_bytes();
+        out.extend_from_slice(&(eb.len() as u32).to_le_bytes());
+        out.extend_from_slice(eb);
+    }
+    if out.len() > 0x00ff_ffff {
+        return Err(FlacError::EncodeError(
+            "VORBIS_COMMENT block exceeds 24-bit metadata limit",
+        ));
+    }
+    Ok(out)
+}
+
+/// Encodes planar PCM into a native FLAC stream with optional VORBIS_COMMENT
+/// and PADDING metadata blocks (RFC 9639 §§8.4, 8.6).
+pub fn encode_flac_with_metadata<W: Write>(
+    mut writer: W,
+    config: &FlacEncoderConfig,
+    planes: &[Vec<i32>],
+    metadata: &FlacMetadataBlocks,
+) -> Result<StreamInfo, FlacError> {
+    if metadata.padding_bytes > 0x00ff_ffff {
+        return Err(FlacError::EncodeError(
+            "PADDING block exceeds 24-bit metadata limit",
+        ));
+    }
+    let prepared = prepare_stream(config, planes)?;
+    let info = prepared.info.clone();
+    let seektable = seektable_payload(&prepared.frame_meta, config.sample_rate);
+    let mut extras: Vec<(u8, Vec<u8>)> = Vec::new();
+    if !seektable.is_empty() {
+        extras.push((3, seektable));
+    }
+    if metadata.vendor.is_some() || !metadata.comments.is_empty() {
+        let vendor = metadata.vendor.as_deref().unwrap_or("rustmpeg-audio");
+        extras.push((4, vorbis_comment_payload(vendor, &metadata.comments)?));
+    }
+    if metadata.padding_bytes > 0 {
+        extras.push((1, vec![0u8; metadata.padding_bytes]));
+    }
+
+    writer.write_all(b"fLaC")?;
+    write_metadata_block(
+        &mut writer,
+        0,
+        &streaminfo_payload(&info),
+        extras.is_empty(),
+    )?;
+    for (idx, (block_type, payload)) in extras.iter().enumerate() {
+        let is_last = idx + 1 == extras.len();
+        write_metadata_block(&mut writer, *block_type, payload, is_last)?;
+    }
+    for frame in &prepared.frames {
+        writer.write_all(frame)?;
+    }
+    writer.flush()?;
+    Ok(info)
+}
+
 /// Encodes planar PCM into a complete native FLAC stream.
 ///
 /// The whole input is buffered internally so that STREAMINFO can carry exact

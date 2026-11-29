@@ -81,8 +81,8 @@ impl ChannelEncoder {
         if !(MIN_NBYTES..=MAX_NBYTES).contains(&nbytes) {
             return Err(Lc3Error::Encode("LC3 frame size must be 20 to 400 bytes"));
         }
-        if !matches!(bit_depth, 16 | 24) {
-            return Err(Lc3Error::Encode("LC3 PCM bit depth must be 16 or 24"));
+        if !matches!(bit_depth, 16 | 24 | 32) {
+            return Err(Lc3Error::Encode("LC3 PCM bit depth must be 16, 24, or 32"));
         }
         let ns = NS[self.dt][self.sr];
         if pcm.len() != ns {

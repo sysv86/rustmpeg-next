@@ -28,10 +28,11 @@ are derived from RFC 6716 Appendix A, `libopus`, and `rusty-opus`,
 Copyright (c) 2006-2011 Skype Limited, IETF Trust, and the Opus authors,
 BSD 3-Clause License.
 
-The CELT mode data in `crates/rustmpeg-audio/src/opus/celt/mode_data.rs`
-consists of isolated numeric tables from RFC 6716 Appendix A, under the
-BSD-3-Clause license. The original copyright and full license notice are
-retained in that file.
+The CELT mode data and bit-exact conformance algorithms in
+`crates/rustmpeg-audio/src/opus/celt/{mode_data.rs,decoder.rs,encoder.rs}`
+are derived from RFC 6716 Appendix A and RFC 8251, under the BSD-3-Clause
+license. The original copyright and full license notices are retained in
+those files.
 
 The normative LC3 tables (`tables.rs`, `enc_tables.rs`) and portions of the LC3
 decoder (`spec.rs`, `sns.rs`, `tns.rs`, `ltpf.rs`) are derived from liblc3

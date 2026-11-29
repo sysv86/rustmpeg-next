@@ -18,13 +18,18 @@ pub mod pcm;
 pub mod synth;
 
 pub use flac::{
-    FlacDecoder, FlacEncoder, FlacEncoderConfig, FlacError, OggFlacDecoder, StreamInfo,
-    encode_flac, encode_flac_to_vec, encode_ogg_flac, encode_ogg_flac_to_vec,
+    FlacDecoder, FlacEncoder, FlacEncoderConfig, FlacError, FlacMetadataBlocks, OggFlacDecoder,
+    StreamInfo, encode_flac, encode_flac_to_vec, encode_flac_with_metadata, encode_ogg_flac,
+    encode_ogg_flac_to_vec,
 };
 pub use frame::PcmFrame;
-pub use lc3::{Lc3Config, Lc3Decoder, Lc3Encoder, Lc3Error, Lc3FrameDuration};
+pub use lc3::{
+    Lc3Config, Lc3Decoder, Lc3Encoder, Lc3Error, Lc3FrameDuration,
+    plus::{Lc3PlusConfig, Lc3PlusDecoder, Lc3PlusDuration, Lc3PlusEncoder, Lc3PlusMode},
+};
 pub use opus::{
-    OpusBandwidth, OpusError, OpusMode, OpusPacket, OpusPacketInfo, RangeDecoder, RangeEncoder,
+    CeltDecoder, CeltEncoder, CeltFrameSize, OpusBandwidth, OpusDecoder, OpusError, OpusMode,
+    OpusMultistreamDecoder, OpusPacket, OpusPacketInfo, RangeDecoder, RangeEncoder,
     SilkPacketDecoder,
 };
 pub use pcm::{FloatFrame, PcmData, PcmError, PcmFormat, PcmParams, decode_pcm, encode_pcm};
