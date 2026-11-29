@@ -69,11 +69,15 @@ pub mod lfnst;
 pub mod predict;
 /// Regular and DepQuant/SDH transform coefficient coding and Joint CbCr flag coding.
 pub mod residual;
+/// Normative H.266/VVC scaling lists and explicit scaling-matrix dequantization (§7.4.3.20, §8.7.3).
+pub mod scaling_list;
 /// Slice-level CTU/CU/TU encoding and decoding for Intra and Inter P/B slices.
 pub mod slice;
 mod tr_tables;
 /// Transform-skip helpers, Subblock Transform (SBT), Joint CbCr ICT, and QT/MTT split geometry.
 pub mod transform;
+/// Explicit weighted prediction (`pred_weight_table`, §7.3.4, §8.5.6.6.3) and virtual boundaries (§7.3.2.8).
+pub mod wp_vb;
 
 use crate::I420Frame;
 use crate::accelerator::{AcceleratorError, CpuRgbaToI420, RgbaToI420Converter};

@@ -21,6 +21,8 @@ mod boxes;
 mod cmaf;
 mod reader;
 mod sample_entry;
+/// VVC (H.266) ISOBMFF `vvcC` decoder configuration record and NALU framing.
+pub mod vvc;
 mod writer;
 
 pub use cmaf::{CmafConfig, CmafWriter};
