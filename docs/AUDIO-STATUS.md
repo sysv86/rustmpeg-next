@@ -6,11 +6,11 @@ verified implementation scopes separately from remaining standards coverage.
 | Component | Status | Evidence |
 | :-- | :-- | :-- |
 | FLAC | Stable beta, bounded native and single-stream Ogg FLAC scope | [FLAC encoder and decoder verification](FLAC-ENCODER.md) |
-| LPCM | Stable beta for supported interleaved little-endian formats | 80 byte-exact external comparisons |
+| LPCM | Stable beta for supported interleaved formats | 128 byte-exact external comparisons |
 | Bluetooth LC3 | Stable beta for the measured interoperability scope | 1,920 bidirectional comparison cases; official encoder qualification pending |
-| Opus | In development | Packet framing, entropy decoder, SILK synthesis; full conformance not established |
+| Opus | In development | Packet framing, entropy encoder/decoder, SILK synthesis, experimental CELT primitives; full conformance not established |
 | LC3plus | Planned | Separate ETSI codec extensions are not implemented |
-| IAMF/OAR | Planned | No complete immersive presentation decoder or renderer |
+| IAMF/OAR | Partial | LPCM configuration and payload adapter; no complete immersive presentation decoder or renderer |
 
 Stable beta here refers to the specified implementation scope and measured
 interoperability, not formal certification or full coverage of each standard.
@@ -19,7 +19,8 @@ The workspace package version is unchanged.
 ## LPCM
 
 Supported raw formats: signed 16/24/32-bit integers and IEEE 754 binary32/64
-floats, little-endian, interleaved, one to eight channels. Nonzero sample rates
+floats, interleaved, one to eight channels. Integer PCM supports both byte
+orders; floating-point PCM supports little-endian. Nonzero sample rates
 are accepted. Native integer samples outside the declared bit depth and invalid
 planar layouts are rejected rather than wrapped. Conversion from float to
 integer clips finite values to the target range, rounds ties away from zero,
@@ -35,7 +36,7 @@ Reproduce the external test with FFmpeg installed:
 cargo test -p rustmpeg-audio --test pcm_oracle -- --ignored --nocapture
 ```
 
-FFmpeg n9.1 passed all 80 cases (five formats, eight channel counts, two sample
+FFmpeg n9.1 passed all 128 cases (eight formats, eight channel counts, two sample
 rates of 8 and 192 kHz); the original packed bytes and normalized f64 output
 matched exactly. The generated samples include integer extrema, sign changes,
 distinct channel values, signed zero and finite floats outside [-1, 1].
@@ -91,6 +92,28 @@ See [the Opus decoder plan](OPUS-DECODER-PLAN.md) for remaining decoder stages.
 Passing entropy/framing fixtures is not proof of waveform conformance.
 Full Opus stable beta requires the RFC 6716 section 6 quality and final-range
 tests, CELT and hybrid mode, and a verified encoder scope.
+
+The bounded range encoder implements interval, binary, inverse-CDF, uniform
+integer, and raw-bit coding with transactional budget validation. Tests check
+known short bitstreams, exhaustive small intervals, raw-tail overlap, and
+randomized range-state agreement. This primitive is not an audio encoder.
+
+CELT primitives implement signed-L1 PVQ cardinality and unranking, fine/final
+energy refinement, coarse prediction with caller-supplied models, partial
+allocation arithmetic, direct IMDCT, low-overlap synthesis, and de-emphasis.
+Twelve tests include independent cardinality and transform checks. The complete
+entropy models, bit allocation, band processing, stereo and transient handling,
+packet decoding and hybrid mode are still missing.
+
+## IAMF LPCM
+
+The `iamf::IamfLpcmConfig` adapter implements the six-byte `ipcm` codec-specific
+configuration and mono/stereo frame payload format from the IAMF specification
+section 3.13.4. It validates 16/24/32-bit PCM, both byte orders, and
+16/32/44.1/48/96 kHz, and rejects mismatched frame sizes. Tests cover endian
+conversion, signed extremes and invalid descriptors. IAMF OBU framing, audio
+elements, mix presentations, rendering and complete IAMF interoperability are
+not implemented or verified.
 
 ## Primary references
 
