@@ -1366,6 +1366,9 @@ pub struct VvcVps {
 }
 
 /// Parse a single-layer VPS RBSP (`H.266 §7.3.2.3`, `VLCReader.cpp:2265-2350`).
+///
+/// Supports single-layer streams (`vps_max_layers_minus1 == 0`) with up to 7
+/// temporal sublayers (`vps_max_sublayers_minus1` in `0..=6`).
 pub fn parse_vps_rbsp(rbsp: &[u8]) -> Result<VvcVps, VvcError> {
     let mut br = BitReader::new(rbsp);
     let vps_id = hls_bit("VPS", br.read_bits(4))? as u8;
@@ -1376,28 +1379,41 @@ pub fn parse_vps_rbsp(rbsp: &[u8]) -> Result<VvcVps, VvcError> {
     }
     let max_layers_minus1 = hls_bit("VPS", br.read_bits(6))? as u8;
     let max_sublayers_minus1 = hls_bit("VPS", br.read_bits(3))? as u8;
-    if max_layers_minus1 != 0 || max_sublayers_minus1 != 0 {
-        return Err(VvcError::Unsupported("VPS: multi-layer or multi-sublayer"));
+    if max_sublayers_minus1 > 6 {
+        return Err(VvcError::Bitstream(format!(
+            "VPS: vps_max_sublayers_minus1 ({max_sublayers_minus1}) exceeds 6"
+        )));
     }
+    if max_layers_minus1 != 0 {
+        return Err(VvcError::Unsupported("VPS: multi-layer"));
+    }
+    // When `vps_max_layers_minus1 == 0` (H.266 §7.3.2.3 / §7.4.3.3):
+    // - `vps_default_ptl_dpb_hrd_max_tid_flag` is absent and inferred to 1,
+    // - `vps_all_independent_layers_flag` is absent and inferred to 1,
+    // - `vps_each_layer_is_an_ols_flag` is absent and inferred to 1,
+    // - `vps_num_ptls_minus1` is absent and inferred to 0,
+    // - `vps_pt_present_flag[0]` is inferred to 1,
+    // - `vps_ptl_max_tid[0]` is absent and inferred to `vps_max_sublayers_minus1`.
     let layer_id_0 = hls_bit("VPS", br.read_bits(6))? as u8;
     while !br.is_byte_aligned() {
         if hls_bit("VPS", br.read_bit())? {
             return Err(VvcError::Bitstream(
-                "VPS: vps_ptl_reserved_zero_bit is non-zero".to_string(),
+                "VPS: vps_ptl_alignment_zero_bit is non-zero".to_string(),
             ));
         }
     }
-    let profile_idc = hls_bit("VPS", br.read_bits(7))? as u8;
-    let tier_flag = hls_bit("VPS", br.read_bit())?;
-    let level_idc = hls_bit("VPS", br.read_bits(8))? as u8;
+    let ptl = parse_profile_tier_level_fields(&mut br, max_sublayers_minus1)?;
+    // With `vps_num_ptls_minus1 == 0` and `vps_each_layer_is_an_ols_flag == 1`,
+    // neither `vps_ols_ptl_idx` nor VPS-level DPB/HRD parameters are present.
+    let _vps_extension_flag = hls_bit("VPS", br.read_bit())?;
     Ok(VvcVps {
         vps_id,
         max_layers_minus1,
         max_sublayers_minus1,
         layer_id_0,
-        profile_idc,
-        tier_flag,
-        level_idc,
+        profile_idc: ptl.profile_idc,
+        tier_flag: ptl.tier_flag,
+        level_idc: ptl.level_idc,
     })
 }
 
@@ -3254,6 +3270,8 @@ pub struct VvcPictureHeader {
     pub scaling_list_aps_id: u8,
     /// `ph_pic_output_flag`.
     pub pic_output: bool,
+    /// Virtual boundaries signalled in the picture header (`H.266 §7.3.2.8`).
+    pub virtual_boundaries: Option<super::wp_vb::VirtualBoundaries>,
     /// Reference picture lists carried by the PH when
     /// `pps_rpl_info_in_ph_flag == 1` (`H.266 §7.3.2.8`).
     pub rpl: [VvcRefPicListStruct; 2],
@@ -3293,6 +3311,8 @@ pub struct VvcPictureHeader {
     pub dmvr_disabled: bool,
     /// `ph_prof_disabled_flag`.
     pub prof_disabled: bool,
+    /// Weighted prediction table signalled in the picture header (`H.266 §7.3.2.8`, `§7.3.8`).
+    pub pred_weight_table: Option<super::wp_vb::PredWeightTable>,
     /// `ph_qp_delta`.
     pub qp_delta: i32,
     /// `ph_joint_cbcr_sign_flag`.
@@ -3338,6 +3358,7 @@ impl Default for VvcPictureHeader {
             explicit_scaling_list_enabled: false,
             scaling_list_aps_id: 0,
             pic_output: true,
+            virtual_boundaries: None,
             rpl: [
                 VvcRefPicListStruct::default(),
                 VvcRefPicListStruct::default(),
@@ -3360,6 +3381,7 @@ impl Default for VvcPictureHeader {
             bdof_disabled: false,
             dmvr_disabled: false,
             prof_disabled: false,
+            pred_weight_table: None,
             qp_delta: 0,
             joint_cbcr_sign: false,
             sao_luma: false,
@@ -3428,6 +3450,14 @@ pub fn write_picture_header_structure(
     }
     if pps.output_flag_present && !ph.non_ref_pic {
         bw.write_bit(ph.pic_output);
+    }
+    if sps.virtual_boundaries_enabled && !sps.virtual_boundaries_present {
+        if let Some(vb) = &ph.virtual_boundaries {
+            bw.write_bit(true); // ph_virtual_boundaries_present_flag
+            super::wp_vb::write_virtual_boundaries(bw, vb);
+        } else {
+            bw.write_bit(false); // ph_virtual_boundaries_present_flag
+        }
     }
     if pps.rpl_info_in_ph {
         let forbidden_zero = !sps.weighted_pred && !sps.weighted_bipred;
@@ -3530,6 +3560,29 @@ pub fn write_picture_header_structure(
         }
         if sps.prof_control_present_in_ph {
             bw.write_bit(ph.prof_disabled);
+        }
+        if (pps.weighted_pred || pps.weighted_bipred) && pps.wp_info_in_ph {
+            let weighted_bipred = pps.weighted_bipred && !ph.rpl[1].entries.is_empty();
+            if let Some(table) = &ph.pred_weight_table {
+                super::wp_vb::write_pred_weight_table(
+                    bw,
+                    table,
+                    sps.info.chroma_format_idc,
+                    weighted_bipred,
+                    true,
+                    sps.info.bit_depth_luma,
+                );
+            } else {
+                let default_table = super::wp_vb::PredWeightTable::default();
+                super::wp_vb::write_pred_weight_table(
+                    bw,
+                    &default_table,
+                    sps.info.chroma_format_idc,
+                    weighted_bipred,
+                    true,
+                    sps.info.bit_depth_luma,
+                );
+            }
         }
     }
     if pps.qp_delta_info_in_ph {
@@ -3670,13 +3723,17 @@ pub fn parse_picture_header_structure(
     } else {
         true
     };
-    if sps.virtual_boundaries_enabled && !sps.virtual_boundaries_present {
+    let virtual_boundaries = if sps.virtual_boundaries_enabled && !sps.virtual_boundaries_present {
         if hls_bit("PH", br.read_bit())? {
-            return Err(VvcError::Unsupported(
-                "PH: virtual boundaries signalled in the picture header",
-            ));
+            Some(super::wp_vb::parse_virtual_boundaries(
+                br, pps.width, pps.height,
+            )?)
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
 
     let mut rpl = [
         VvcRefPicListStruct::default(),
@@ -3803,6 +3860,7 @@ pub fn parse_picture_header_structure(
     let mut prof_disabled = !sps.affine_prof_enabled;
     let mut cu_qp_delta_subdiv_inter = 0u32;
     let mut cu_chroma_qp_offset_subdiv_inter = 0u32;
+    let mut pred_weight_table = None;
     if inter_slice_allowed {
         if pps.cu_qp_delta_enabled {
             cu_qp_delta_subdiv_inter = hls_bit("PH", br.read_ue())?;
@@ -3850,9 +3908,15 @@ pub fn parse_picture_header_structure(
             prof_disabled = hls_bit("PH", br.read_bit())?;
         }
         if (pps.weighted_pred || pps.weighted_bipred) && pps.wp_info_in_ph {
-            return Err(VvcError::Unsupported(
-                "PH: weighted prediction parameters in the picture header",
-            ));
+            pred_weight_table = Some(super::wp_vb::parse_pred_weight_table(
+                br,
+                sps.info.chroma_format_idc,
+                rpl[0].entries.len(),
+                rpl[1].entries.len(),
+                pps.weighted_bipred,
+                true,
+                sps.info.bit_depth_luma,
+            )?);
         }
     }
 
@@ -3959,6 +4023,7 @@ pub fn parse_picture_header_structure(
         explicit_scaling_list_enabled,
         scaling_list_aps_id,
         pic_output,
+        virtual_boundaries,
         rpl,
         rpl_idx,
         partition_constraints_override,
@@ -3978,6 +4043,7 @@ pub fn parse_picture_header_structure(
         bdof_disabled,
         dmvr_disabled,
         prof_disabled,
+        pred_weight_table,
         qp_delta,
         joint_cbcr_sign,
         sao_luma,
@@ -4075,8 +4141,11 @@ pub struct VvcSliceHeader {
     pub sign_data_hiding_used: bool,
     /// `sh_ts_residual_coding_disabled_flag`.
     pub ts_residual_coding_disabled: bool,
-    /// `sh_pred_weight_table()` is present for this slice.
+    /// `sh_pred_weight_table()` is present for this slice (or inherited from the PH).
     pub weighted_pred_table: bool,
+    /// Weighted prediction table signalled in the slice header or inherited from the PH
+    /// (`H.266 §7.3.7`, `§7.3.8`).
+    pub pred_weight_table: Option<super::wp_vb::PredWeightTable>,
     /// `sh_cu_chroma_qp_offset_enabled_flag`.
     pub cu_chroma_qp_offset_enabled: bool,
     /// Entry point offsets (`sh_entry_point_offset_minus1[i] + 1`).
@@ -4124,6 +4193,7 @@ impl Default for VvcSliceHeader {
             sign_data_hiding_used: false,
             ts_residual_coding_disabled: false,
             weighted_pred_table: false,
+            pred_weight_table: None,
             cu_chroma_qp_offset_enabled: false,
             entry_point_offsets: Vec::new(),
         }
@@ -4236,6 +4306,47 @@ pub fn build_full_slice_header_bits(
             };
             if active_col > 1 {
                 bw.write_ue(u32::from(sh.collocated_ref_idx));
+            }
+        }
+        if !pps.wp_info_in_ph
+            && ((pps.weighted_pred && sh.slice_type == VvcSliceType::P)
+                || (pps.weighted_bipred && sh.slice_type == VvcSliceType::B))
+        {
+            let weighted_bipred = pps.weighted_bipred && sh.slice_type == VvcSliceType::B;
+            if let Some(table) = &sh.pred_weight_table {
+                super::wp_vb::write_pred_weight_table(
+                    &mut bw,
+                    table,
+                    sps.info.chroma_format_idc,
+                    weighted_bipred,
+                    false,
+                    sps.info.bit_depth_luma,
+                );
+            } else {
+                let default_table = super::wp_vb::PredWeightTable {
+                    luma_log2_weight_denom: 0,
+                    chroma_log2_weight_denom: 0,
+                    l0_weights: vec![
+                        super::wp_vb::RefWeightEntry::identity(0, 0);
+                        usize::from(sh.num_ref_idx_active[0])
+                    ],
+                    l1_weights: if weighted_bipred {
+                        vec![
+                            super::wp_vb::RefWeightEntry::identity(0, 0);
+                            usize::from(sh.num_ref_idx_active[1])
+                        ]
+                    } else {
+                        Vec::new()
+                    },
+                };
+                super::wp_vb::write_pred_weight_table(
+                    &mut bw,
+                    &default_table,
+                    sps.info.chroma_format_idc,
+                    weighted_bipred,
+                    false,
+                    sps.info.bit_depth_luma,
+                );
             }
         }
     }
@@ -4443,6 +4554,8 @@ pub fn parse_full_slice_header(
     let mut cabac_init_flag = false;
     let mut collocated_from_l0 = true;
     let mut collocated_ref_idx = 0u8;
+    let mut pred_weight_table = None;
+    let mut wp_present = false;
     if slice_type != VvcSliceType::I {
         if pps.cabac_init_present {
             cabac_init_flag = hls_bit("SH", br.read_bit())?;
@@ -4463,6 +4576,32 @@ pub fn parse_full_slice_header(
                 if active_col > 1 {
                     collocated_ref_idx = hls_bit("SH", br.read_ue())? as u8;
                 }
+            }
+        }
+        if (pps.weighted_pred && slice_type == VvcSliceType::P)
+            || (pps.weighted_bipred && slice_type == VvcSliceType::B)
+        {
+            if pps.wp_info_in_ph {
+                pred_weight_table = ph.pred_weight_table.clone();
+                wp_present = pred_weight_table.is_some();
+            } else {
+                let num_ref_l0 = usize::from(num_ref_idx_active[0]);
+                let num_ref_l1 = if slice_type == VvcSliceType::B {
+                    usize::from(num_ref_idx_active[1])
+                } else {
+                    0
+                };
+                let weighted_bipred = pps.weighted_bipred && slice_type == VvcSliceType::B;
+                pred_weight_table = Some(super::wp_vb::parse_pred_weight_table(
+                    &mut br,
+                    sps.info.chroma_format_idc,
+                    num_ref_l0,
+                    num_ref_l1,
+                    weighted_bipred,
+                    false,
+                    sps.info.bit_depth_luma,
+                )?);
+                wp_present = true;
             }
         }
     }
@@ -4535,19 +4674,6 @@ pub fn parse_full_slice_header(
         } else {
             false
         };
-
-    let wp_present = if (pps.weighted_pred && slice_type == VvcSliceType::P)
-        || (pps.weighted_bipred && slice_type == VvcSliceType::B)
-    {
-        if pps.wp_info_in_ph {
-            return Err(VvcError::Unsupported(
-                "SH: weighted prediction parameters signalled in the picture header",
-            ));
-        }
-        true
-    } else {
-        false
-    };
 
     let mut entry_point_offsets = Vec::new();
     if sps.entry_points_present {
@@ -4642,6 +4768,7 @@ pub fn parse_full_slice_header(
             sign_data_hiding_used,
             ts_residual_coding_disabled,
             weighted_pred_table: wp_present,
+            pred_weight_table,
             cu_chroma_qp_offset_enabled,
             entry_point_offsets,
         },
@@ -5960,5 +6087,334 @@ mod tests {
         };
         let alf_rbsp = build_aps_rbsp(&alf).expect("build ALF APS");
         assert_eq!(parse_aps_rbsp(&alf_rbsp).expect("parse ALF APS"), alf);
+    }
+
+    #[test]
+    fn ph_virtual_boundaries_round_trip() {
+        let sps_rbsp = build_sps_rbsp(&reference_config());
+        let mut sps = parse_full_sps_rbsp(&sps_rbsp).expect("parse SPS");
+        sps.virtual_boundaries_enabled = true;
+        sps.virtual_boundaries_present = false;
+        let pps = VvcPps {
+            width: 128,
+            height: 128,
+            ..VvcPps::default()
+        };
+        let vb = super::super::wp_vb::VirtualBoundaries {
+            ver_pos: vec![32, 96],
+            hor_pos: vec![64],
+        };
+        let ph = VvcPictureHeader {
+            poc_lsb: 7,
+            virtual_boundaries: Some(vb.clone()),
+            ..VvcPictureHeader::default()
+        };
+
+        let rbsp = build_full_ph_rbsp(&ph, &sps, &pps);
+        let sps_table: [Option<VvcSps>; 16] =
+            core::array::from_fn(|i| if i == 0 { Some(sps.clone()) } else { None });
+        let pps_table: [Option<VvcPps>; 64] =
+            core::array::from_fn(|i| if i == 0 { Some(pps.clone()) } else { None });
+        let parsed = parse_full_ph_rbsp(&rbsp, &sps_table, &pps_table).expect("parse PH with VB");
+        assert_eq!(parsed.poc_lsb, 7);
+        assert_eq!(parsed.virtual_boundaries, Some(vb));
+
+        // Also verify absent virtual boundaries flag when enabled in SPS.
+        let ph_none = VvcPictureHeader {
+            poc_lsb: 8,
+            virtual_boundaries: None,
+            ..VvcPictureHeader::default()
+        };
+        let rbsp_none = build_full_ph_rbsp(&ph_none, &sps, &pps);
+        let parsed_none =
+            parse_full_ph_rbsp(&rbsp_none, &sps_table, &pps_table).expect("parse PH without VB");
+        assert_eq!(parsed_none.poc_lsb, 8);
+        assert_eq!(parsed_none.virtual_boundaries, None);
+    }
+
+    #[test]
+    fn ph_pred_weight_table_round_trip_p_and_b() {
+        let sps_rbsp = build_sps_rbsp(&reference_config());
+        let mut sps = parse_full_sps_rbsp(&sps_rbsp).expect("parse SPS");
+        sps.weighted_pred = true;
+        sps.weighted_bipred = true;
+        sps.rpl_lists[0] = vec![VvcRefPicListStruct {
+            ltrp_in_header_flag: false,
+            entries: vec![
+                VvcRefPicEntry::ShortTerm { delta_poc: -4 },
+                VvcRefPicEntry::ShortTerm { delta_poc: -8 },
+            ],
+        }];
+        sps.rpl_lists[1] = vec![VvcRefPicListStruct {
+            ltrp_in_header_flag: false,
+            entries: vec![VvcRefPicEntry::ShortTerm { delta_poc: 4 }],
+        }];
+
+        // P-slice style PH (L0 weights only, weighted_bipred disabled on PPS)
+        let pps_p = VvcPps {
+            rpl_info_in_ph: true,
+            weighted_pred: true,
+            weighted_bipred: false,
+            wp_info_in_ph: true,
+            qp_delta_info_in_ph: true,
+            ..VvcPps::default()
+        };
+        let p_table = super::super::wp_vb::PredWeightTable {
+            luma_log2_weight_denom: 5,
+            chroma_log2_weight_denom: 4,
+            l0_weights: vec![
+                super::super::wp_vb::RefWeightEntry {
+                    luma_weight_flag: true,
+                    luma_weight: 36,
+                    luma_offset: -10,
+                    chroma_weight_flag: true,
+                    chroma_weight: [18, 14],
+                    chroma_offset: [5, -7],
+                },
+                super::super::wp_vb::RefWeightEntry::identity(5, 4),
+            ],
+            l1_weights: Vec::new(),
+        };
+        let ph_p = VvcPictureHeader {
+            inter_slice_allowed: true,
+            intra_slice_allowed: true,
+            poc_lsb: 12,
+            rpl_idx: [0, 0],
+            rpl: [sps.rpl_lists[0][0].clone(), sps.rpl_lists[1][0].clone()],
+            pred_weight_table: Some(p_table.clone()),
+            qp_delta: -2,
+            ..VvcPictureHeader::default()
+        };
+        let sps_table: [Option<VvcSps>; 16] =
+            core::array::from_fn(|i| if i == 0 { Some(sps.clone()) } else { None });
+        let pps_p_table: [Option<VvcPps>; 64] =
+            core::array::from_fn(|i| if i == 0 { Some(pps_p.clone()) } else { None });
+        let rbsp_p = build_full_ph_rbsp(&ph_p, &sps, &pps_p);
+        let parsed_p =
+            parse_full_ph_rbsp(&rbsp_p, &sps_table, &pps_p_table).expect("parse PH P WP");
+        assert_eq!(parsed_p.pred_weight_table, Some(p_table.clone()));
+        assert_eq!(parsed_p.qp_delta, -2);
+
+        // B-slice style PH (L0 + L1 weights, weighted_bipred enabled on PPS)
+        let pps_b = VvcPps {
+            rpl_info_in_ph: true,
+            weighted_pred: true,
+            weighted_bipred: true,
+            wp_info_in_ph: true,
+            qp_delta_info_in_ph: true,
+            ..VvcPps::default()
+        };
+        let b_table = super::super::wp_vb::PredWeightTable {
+            luma_log2_weight_denom: 6,
+            chroma_log2_weight_denom: 5,
+            l0_weights: vec![super::super::wp_vb::RefWeightEntry {
+                luma_weight_flag: true,
+                luma_weight: 70,
+                luma_offset: 12,
+                chroma_weight_flag: true,
+                chroma_weight: [30, 35],
+                chroma_offset: [-4, 9],
+            }],
+            l1_weights: vec![super::super::wp_vb::RefWeightEntry {
+                luma_weight_flag: true,
+                luma_weight: 58,
+                luma_offset: -15,
+                chroma_weight_flag: true,
+                chroma_weight: [34, 28],
+                chroma_offset: [6, -5],
+            }],
+        };
+        let ph_b = VvcPictureHeader {
+            inter_slice_allowed: true,
+            intra_slice_allowed: true,
+            poc_lsb: 16,
+            rpl_idx: [0, 0],
+            rpl: [sps.rpl_lists[0][0].clone(), sps.rpl_lists[1][0].clone()],
+            pred_weight_table: Some(b_table.clone()),
+            qp_delta: 3,
+            ..VvcPictureHeader::default()
+        };
+        let pps_b_table: [Option<VvcPps>; 64] =
+            core::array::from_fn(|i| if i == 0 { Some(pps_b.clone()) } else { None });
+        let rbsp_b = build_full_ph_rbsp(&ph_b, &sps, &pps_b);
+        let parsed_b =
+            parse_full_ph_rbsp(&rbsp_b, &sps_table, &pps_b_table).expect("parse PH B WP");
+        assert_eq!(parsed_b.pred_weight_table, Some(b_table.clone()));
+        assert_eq!(parsed_b.qp_delta, 3);
+
+        // Verify SH inherits PH pred_weight_table when pps.wp_info_in_ph == true.
+        let sh_b = VvcSliceHeader {
+            slice_type: VvcSliceType::B,
+            num_ref_idx_active: [1, 1],
+            ..VvcSliceHeader::default()
+        };
+        let sh_rbsp = build_full_slice_header_bits(&sh_b, NAL_TRAIL, &parsed_b, &sps, &pps_b);
+        let (parsed_sh, _) = parse_full_slice_header(
+            &sh_rbsp,
+            NAL_TRAIL,
+            Some(&parsed_b),
+            &sps_table,
+            &pps_b_table,
+        )
+        .expect("parse SH inheriting PH WP");
+        assert!(parsed_sh.weighted_pred_table);
+        assert_eq!(parsed_sh.pred_weight_table, Some(b_table));
+    }
+
+    #[test]
+    fn sh_pred_weight_table_round_trip_p_and_b() {
+        let sps_rbsp = build_sps_rbsp(&reference_config());
+        let mut sps = parse_full_sps_rbsp(&sps_rbsp).expect("parse SPS");
+        sps.weighted_pred = true;
+        sps.weighted_bipred = true;
+        let pps = VvcPps {
+            rpl_info_in_ph: false,
+            weighted_pred: true,
+            weighted_bipred: true,
+            wp_info_in_ph: false,
+            qp_delta_info_in_ph: false,
+            num_ref_idx_default_active: [2, 1],
+            ..VvcPps::default()
+        };
+        let ph = VvcPictureHeader {
+            inter_slice_allowed: true,
+            intra_slice_allowed: true,
+            poc_lsb: 20,
+            ..VvcPictureHeader::default()
+        };
+        let sps_table: [Option<VvcSps>; 16] =
+            core::array::from_fn(|i| if i == 0 { Some(sps.clone()) } else { None });
+        let pps_table: [Option<VvcPps>; 64] =
+            core::array::from_fn(|i| if i == 0 { Some(pps.clone()) } else { None });
+
+        let rpl_l0 = VvcRefPicListStruct {
+            ltrp_in_header_flag: false,
+            entries: vec![
+                VvcRefPicEntry::ShortTerm { delta_poc: -4 },
+                VvcRefPicEntry::ShortTerm { delta_poc: -8 },
+            ],
+        };
+        let rpl_l1 = VvcRefPicListStruct {
+            ltrp_in_header_flag: false,
+            entries: vec![VvcRefPicEntry::ShortTerm { delta_poc: 4 }],
+        };
+
+        // P-slice SH round-trip
+        let p_table = super::super::wp_vb::PredWeightTable {
+            luma_log2_weight_denom: 4,
+            chroma_log2_weight_denom: 4,
+            l0_weights: vec![
+                super::super::wp_vb::RefWeightEntry {
+                    luma_weight_flag: true,
+                    luma_weight: 20,
+                    luma_offset: -5,
+                    chroma_weight_flag: true,
+                    chroma_weight: [18, 14],
+                    chroma_offset: [3, -4],
+                },
+                super::super::wp_vb::RefWeightEntry::identity(4, 4),
+            ],
+            l1_weights: Vec::new(),
+        };
+        let sh_p = VvcSliceHeader {
+            slice_type: VvcSliceType::P,
+            rpl: [rpl_l0.clone(), VvcRefPicListStruct::default()],
+            num_ref_idx_active: [2, 0],
+            qp_delta: -4,
+            pred_weight_table: Some(p_table.clone()),
+            ..VvcSliceHeader::default()
+        };
+        let sh_p_rbsp = build_full_slice_header_bits(&sh_p, NAL_TRAIL, &ph, &sps, &pps);
+        let (parsed_p, _) =
+            parse_full_slice_header(&sh_p_rbsp, NAL_TRAIL, Some(&ph), &sps_table, &pps_table)
+                .expect("parse P SH with WP");
+        assert!(parsed_p.weighted_pred_table);
+        assert_eq!(parsed_p.pred_weight_table, Some(p_table));
+        assert_eq!(parsed_p.qp_delta, -4);
+
+        // B-slice SH round-trip
+        let b_table = super::super::wp_vb::PredWeightTable {
+            luma_log2_weight_denom: 5,
+            chroma_log2_weight_denom: 4,
+            l0_weights: vec![
+                super::super::wp_vb::RefWeightEntry {
+                    luma_weight_flag: true,
+                    luma_weight: 38,
+                    luma_offset: 8,
+                    chroma_weight_flag: true,
+                    chroma_weight: [19, 13],
+                    chroma_offset: [-2, 6],
+                },
+                super::super::wp_vb::RefWeightEntry::identity(5, 4),
+            ],
+            l1_weights: vec![super::super::wp_vb::RefWeightEntry {
+                luma_weight_flag: true,
+                luma_weight: 26,
+                luma_offset: -6,
+                chroma_weight_flag: true,
+                chroma_weight: [15, 17],
+                chroma_offset: [4, -3],
+            }],
+        };
+        let sh_b = VvcSliceHeader {
+            slice_type: VvcSliceType::B,
+            rpl: [rpl_l0, rpl_l1],
+            num_ref_idx_active: [2, 1],
+            qp_delta: 5,
+            pred_weight_table: Some(b_table.clone()),
+            ..VvcSliceHeader::default()
+        };
+        let sh_b_rbsp = build_full_slice_header_bits(&sh_b, NAL_TRAIL, &ph, &sps, &pps);
+        let (parsed_b, _) =
+            parse_full_slice_header(&sh_b_rbsp, NAL_TRAIL, Some(&ph), &sps_table, &pps_table)
+                .expect("parse B SH with WP");
+        assert!(parsed_b.weighted_pred_table);
+        assert_eq!(parsed_b.pred_weight_table, Some(b_table));
+        assert_eq!(parsed_b.qp_delta, 5);
+    }
+
+    #[test]
+    fn multi_sublayer_vps_parsing() {
+        let mut bw = BitWriter::with_capacity(32);
+        bw.write_bits(2, 4); // vps_video_parameter_set_id = 2
+        bw.write_bits(0, 6); // vps_max_layers_minus1 = 0
+        bw.write_bits(3, 3); // vps_max_sublayers_minus1 = 3
+        bw.write_bits(0, 6); // vps_layer_id[0] = 0
+        bw.align_zero(); // vps_ptl_alignment_zero_bit
+        write_ptl_sub_layers(&mut bw, 51, 3);
+        bw.write_bit(false); // vps_extension_flag
+        bw.rbsp_trailing_bits();
+        let rbsp = bw.into_bytes();
+
+        let vps = parse_vps_rbsp(&rbsp).expect("parse multi-sublayer single-layer VPS");
+        assert_eq!(vps.vps_id, 2);
+        assert_eq!(vps.max_layers_minus1, 0);
+        assert_eq!(vps.max_sublayers_minus1, 3);
+        assert_eq!(vps.layer_id_0, 0);
+        assert_eq!(vps.profile_idc, 1);
+        assert!(!vps.tier_flag);
+        assert_eq!(vps.level_idc, 51);
+
+        // Multi-layer VPS (vps_max_layers_minus1 > 0) must still be rejected as Unsupported.
+        let mut bw_ml = BitWriter::with_capacity(8);
+        bw_ml.write_bits(1, 4); // vps_id = 1
+        bw_ml.write_bits(1, 6); // vps_max_layers_minus1 = 1
+        bw_ml.write_bits(0, 3); // vps_max_sublayers_minus1 = 0
+        bw_ml.rbsp_trailing_bits();
+        assert!(matches!(
+            parse_vps_rbsp(&bw_ml.into_bytes()),
+            Err(VvcError::Unsupported(_))
+        ));
+
+        // Out-of-range vps_max_sublayers_minus1 == 7 must be rejected as Bitstream error.
+        let mut bw_bad = BitWriter::with_capacity(8);
+        bw_bad.write_bits(1, 4); // vps_id = 1
+        bw_bad.write_bits(0, 6); // vps_max_layers_minus1 = 0
+        bw_bad.write_bits(7, 3); // vps_max_sublayers_minus1 = 7 (> 6)
+        bw_bad.rbsp_trailing_bits();
+        assert!(matches!(
+            parse_vps_rbsp(&bw_bad.into_bytes()),
+            Err(VvcError::Bitstream(_))
+        ));
     }
 }
