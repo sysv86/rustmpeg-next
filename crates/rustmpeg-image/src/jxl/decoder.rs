@@ -1,4 +1,8 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Copyright (c) Wonwoo Choi (jxl-oxide, MIT OR Apache-2.0)
+// Copyright (c) the JPEG XL Project Authors (libjxl, BSD-3-Clause)
+// Copyright 2026 The rustmpeg-next Contributors
+// Portions derived from jxl-oxide (Apache-2.0) and libjxl (BSD-3-Clause); see THIRD_PARTY.md.
 
 //! JPEG XL v2 image and animation decoder (ISO/IEC 18181-1 & 18181-2).
 

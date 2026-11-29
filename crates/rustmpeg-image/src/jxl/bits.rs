@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright (c) Wonwoo Choi (jxl-oxide, MIT OR Apache-2.0)
+// Copyright 2026 The rustmpeg-next Contributors
+// Portions derived from jxl-oxide (Apache-2.0); see THIRD_PARTY.md.
 //! LSB-first bit reader and writer for ISO/IEC 18181-1 (JPEG XL) codestreams.
 //!
 //! Per ISO/IEC 18181-1 Annex B, JPEG XL packs bits in least-significant-bit-first

@@ -4,7 +4,7 @@
 //! This crate implements the image and texture subsystem defined in `docs/CONCEPT.md`:
 //!
 //! * [`jxl`] — ISO/IEC 18181-1 (core codestream) and ISO/IEC 18181-2 (file format)
-//!   JPEG XL v2 decoder and clean-room encoder (Modular lossless/near-lossless and VarDCT lossy);
+//!   JPEG XL v2 decoder and encoder (Modular lossless/near-lossless and VarDCT lossy);
 //! * [`exr`] — OpenEXR v2/v3 decoder and encoder (OpenEXRCore-derived algorithms and
 //!   tables, BSD-3-Clause) supporting single-part and
 //!   multi-part scanline, tiled (`OneLevel`, `MipmapLevels`, `RipmapLevels`), deep

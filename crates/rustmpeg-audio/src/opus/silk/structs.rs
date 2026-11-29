@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Copyright (c) 2006-2011 Skype Limited / IETF Trust and the Opus authors (BSD-3-Clause)
+// Copyright 2026 The rustmpeg-next Contributors
+// Derived from RFC 6716 Appendix A / libopus silk/structs.h; see THIRD_PARTY.md.
 //! Small SILK descriptor structures.
 
 /// One normalized-LSF codebook and its entropy tables.

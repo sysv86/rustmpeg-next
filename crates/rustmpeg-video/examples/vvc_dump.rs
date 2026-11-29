@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0
 //! Encode a synthetic sequence with [`VvcEncoder`] and dump the Annex-B
 //! bitstream together with the raw source and self-decoded reconstruction.
 //!

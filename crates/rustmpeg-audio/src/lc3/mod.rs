@@ -7,9 +7,9 @@
 //! mono frames), matching the LC3 tools and the specification's per-channel
 //! decoder model.
 //!
-//! The normative tables are transcribed from the liblc3 reference tables
-//! (Apache-2.0); see `THIRD_PARTY.md`. The decoder implementation is original
-//! safe Rust and follows the decoding process of Bluetooth LC3 v1.0.1 §3.4.
+//! The normative tables (`tables.rs`, `enc_tables.rs`) and portions of the
+//! decoder (`spec.rs`, `sns.rs`, `tns.rs`, `ltpf.rs`) are derived from liblc3
+//! (Apache-2.0, Copyright 2022 Google LLC); see `THIRD_PARTY.md`.
 
 mod bits;
 mod bwdet;

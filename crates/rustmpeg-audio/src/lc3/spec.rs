@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright 2022 Google LLC (liblc3, Apache-2.0)
+// Copyright 2026 The rustmpeg-next Contributors
+// Portions derived from liblc3 (Apache-2.0); see THIRD_PARTY.md.
 //! LC3 spectrum decoding: side information, arithmetic spectrum, residual
 //! bits, noise filling, and gain (Bluetooth LC3 v1.0.1 §3.4.2 and §3.4.3–3.4.5).
 

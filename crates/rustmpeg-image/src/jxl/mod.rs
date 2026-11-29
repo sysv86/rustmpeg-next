@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! JPEG XL (ISO/IEC 18181-1 & 18181-2) v2 decoder and clean-room encoder.
+//! JPEG XL (ISO/IEC 18181-1 & 18181-2) v2 decoder and encoder.
 //!
 //! This module implements:
 //! - [`container`]: ISO/IEC 18181-2 container parser and writer (`JXL `, `ftyp`, `jxll`, `jxlc`,
 //!   `jxlp`, `Exif`, `xml `) and policy rejection of legacy JPEG reconstruction (`jbrd`).
 //! - [`bits`]: LSB-first bitstream reader/writer (`U32Specifier`, `F16`, `UnpackSigned`, `Enum`, `Name`).
 //! - [`entropy`]: Hybrid integer coding, canonical prefix codes, 12-bit rANS with alias mapping,
-//!   2D LZ77 special distances, and clean-room `Prefix` / `12-bit rANS` + `2D LZ77` encoder.
+//!   2D LZ77 special distances, and `Prefix` / `12-bit rANS` + `2D LZ77` encoder.
 //! - [`headers`]: `SizeHeader`, `ImageMetadata`, `ColourEncoding`, `ToneMapping`,
 //!   `OpsinInverseMatrix`, `ExtraChannelInfo`, `AnimationHeader`, `read_icc`/`write_icc`,
 //!   `FrameHeader`, `RestorationFilter`, and `Toc`.

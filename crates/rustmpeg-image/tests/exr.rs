@@ -2,8 +2,6 @@
 
 //! Integration, round-trip, conformance, and cross-oracle validation tests for `rustmpeg-image::exr` v2.
 
-use std::path::Path;
-
 use rustmpeg_core::{ColorDescription, PixelFormat, VideoFrame};
 use rustmpeg_image::exr::{
     ExrAttribute, ExrAttributeValue, ExrBox2f, ExrBox2i, ExrChannelData, ExrChannelDesc,
@@ -576,7 +574,10 @@ fn test_negative_validation_and_bounds() {
 
 #[test]
 fn test_conformance_corpus_if_present() {
-    let kit_root = Path::new("/tmp/work_exr/exr_kit/openexr-kit");
+    let Some(kit_dir) = std::env::var_os("OPENEXR_KIT_DIR") else {
+        return;
+    };
+    let kit_root = std::path::PathBuf::from(kit_dir);
     if !kit_root.exists() {
         return;
     }
@@ -696,11 +697,16 @@ fn test_conformance_corpus_if_present() {
 
 #[test]
 fn test_cross_oracle_openexr_3_5_2_if_present() {
-    let oracle_bin = Path::new("/tmp/exr_build/verify_oracle");
-    let exrinfo_bin = Path::new("/tmp/exr_build/exrinfo");
+    let Some(oracle_dir) = std::env::var_os("OPENEXR_ORACLE_DIR") else {
+        return;
+    };
+    let oracle_dir = std::path::PathBuf::from(oracle_dir);
+    let oracle_bin = oracle_dir.join("verify_oracle");
+    let exrinfo_bin = oracle_dir.join("exrinfo");
     if !oracle_bin.exists() || !exrinfo_bin.exists() {
         return;
     }
+    let tmp_dir = std::env::temp_dir();
 
     let enc = ExrEncoder::default();
     let dec = ExrDecoder::default();
@@ -726,12 +732,14 @@ fn test_cross_oracle_openexr_3_5_2_if_present() {
         let img = ExrImage::from_single_part(part);
         let encoded = enc.encode(&img).unwrap();
 
-        let exr_path = format!("/tmp/exr_build/rustmpeg_v2_out_{idx}.exr");
-        let raw_path = format!("/tmp/exr_build/oracle_v2_out_{idx}.raw");
+        let exr_path = tmp_dir.join(format!("rustmpeg_v2_out_{idx}.exr"));
+        let raw_path = tmp_dir.join(format!("oracle_v2_out_{idx}.raw"));
         std::fs::write(&exr_path, &encoded).unwrap();
 
-        let status_info = std::process::Command::new(exrinfo_bin)
-            .args(["-a", "-v", &exr_path])
+        let status_info = std::process::Command::new(&exrinfo_bin)
+            .arg("-a")
+            .arg("-v")
+            .arg(&exr_path)
             .output()
             .unwrap();
         assert!(
@@ -741,8 +749,9 @@ fn test_cross_oracle_openexr_3_5_2_if_present() {
             String::from_utf8_lossy(&status_info.stderr)
         );
 
-        let status_oracle = std::process::Command::new(oracle_bin)
-            .args([&exr_path, &raw_path])
+        let status_oracle = std::process::Command::new(&oracle_bin)
+            .arg(&exr_path)
+            .arg(&raw_path)
             .output()
             .unwrap();
         assert!(
@@ -769,74 +778,77 @@ fn test_cross_oracle_openexr_3_5_2_if_present() {
     }
 
     // 2. Verify bit-exact decoding on official DWA v1/v2 and ZSTD reference files against OpenEXR 3.5.2
-    let kit_root = Path::new("/tmp/work_exr/exr_kit/openexr-kit");
-    if kit_root.exists() {
-        for rel_path in [
-            "samples/generated_zstd_half_rgba.exr",
-            "conformance/generated/zstd_half_rgba.exr",
-            "conformance/openexr-testsuite/comp_dwaa_v1.exr",
-            "conformance/openexr-testsuite/comp_dwaa_v2.exr",
-            "conformance/openexr-testsuite/comp_dwab_v1.exr",
-            "conformance/openexr-testsuite/comp_dwab_v2.exr",
-        ] {
-            let full_path = kit_root.join(rel_path);
-            let raw_path = "/tmp/exr_build/oracle_ref_check.raw";
-            let status_oracle = std::process::Command::new(oracle_bin)
-                .args([full_path.to_str().unwrap(), raw_path])
-                .output()
-                .unwrap();
-            assert!(
-                status_oracle.status.success(),
-                "verify_oracle failed on {rel_path}"
-            );
-            let oracle_raw = std::fs::read(raw_path).unwrap();
-            let bytes = std::fs::read(&full_path).unwrap();
-            let our_decoded = dec.decode(&bytes).unwrap();
-            let mut our_raw = Vec::new();
-            for ch in &our_decoded.parts[0].channels {
-                match &ch.data {
-                    ExrChannelData::Half(v) => {
-                        for &h in v {
-                            our_raw.extend_from_slice(&h.to_le_bytes());
-                        }
-                    }
-                    ExrChannelData::Float(v) => {
-                        for &f in v {
-                            our_raw.extend_from_slice(&f.to_le_bytes());
-                        }
-                    }
-                    ExrChannelData::Uint(v) => {
-                        for &u in v {
-                            our_raw.extend_from_slice(&u.to_le_bytes());
-                        }
-                    }
-                }
-            }
-            if our_raw != oracle_raw {
-                let mut diff_u16 = 0usize;
-                let mut max_ulp = 0u16;
-                let mut first_diff = None;
-                for idx in (0..our_raw.len()).step_by(2) {
-                    let a = u16::from_le_bytes([our_raw[idx], our_raw[idx + 1]]);
-                    let b = u16::from_le_bytes([oracle_raw[idx], oracle_raw[idx + 1]]);
-                    if a != b {
-                        diff_u16 += 1;
-                        let ulp = a.abs_diff(b);
-                        if ulp > max_ulp {
-                            max_ulp = ulp;
-                        }
-                        if first_diff.is_none() {
-                            first_diff = Some((idx / 2, a, b));
-                        }
-                    }
-                }
-                panic!(
-                    "mismatch on {rel_path}: diff_u16={}/{} max_ulp={} first={:?}",
-                    diff_u16,
-                    our_raw.len() / 2,
-                    max_ulp,
-                    first_diff
+    if let Some(kit_dir) = std::env::var_os("OPENEXR_KIT_DIR") {
+        let kit_root = std::path::PathBuf::from(kit_dir);
+        if kit_root.exists() {
+            for rel_path in [
+                "samples/generated_zstd_half_rgba.exr",
+                "conformance/generated/zstd_half_rgba.exr",
+                "conformance/openexr-testsuite/comp_dwaa_v1.exr",
+                "conformance/openexr-testsuite/comp_dwaa_v2.exr",
+                "conformance/openexr-testsuite/comp_dwab_v1.exr",
+                "conformance/openexr-testsuite/comp_dwab_v2.exr",
+            ] {
+                let full_path = kit_root.join(rel_path);
+                let raw_path = tmp_dir.join("oracle_ref_check.raw");
+                let status_oracle = std::process::Command::new(&oracle_bin)
+                    .arg(&full_path)
+                    .arg(&raw_path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    status_oracle.status.success(),
+                    "verify_oracle failed on {rel_path}"
                 );
+                let oracle_raw = std::fs::read(&raw_path).unwrap();
+                let bytes = std::fs::read(&full_path).unwrap();
+                let our_decoded = dec.decode(&bytes).unwrap();
+                let mut our_raw = Vec::new();
+                for ch in &our_decoded.parts[0].channels {
+                    match &ch.data {
+                        ExrChannelData::Half(v) => {
+                            for &h in v {
+                                our_raw.extend_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                        ExrChannelData::Float(v) => {
+                            for &f in v {
+                                our_raw.extend_from_slice(&f.to_le_bytes());
+                            }
+                        }
+                        ExrChannelData::Uint(v) => {
+                            for &u in v {
+                                our_raw.extend_from_slice(&u.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                if our_raw != oracle_raw {
+                    let mut diff_u16 = 0usize;
+                    let mut max_ulp = 0u16;
+                    let mut first_diff = None;
+                    for idx in (0..our_raw.len()).step_by(2) {
+                        let a = u16::from_le_bytes([our_raw[idx], our_raw[idx + 1]]);
+                        let b = u16::from_le_bytes([oracle_raw[idx], oracle_raw[idx + 1]]);
+                        if a != b {
+                            diff_u16 += 1;
+                            let ulp = a.abs_diff(b);
+                            if ulp > max_ulp {
+                                max_ulp = ulp;
+                            }
+                            if first_diff.is_none() {
+                                first_diff = Some((idx / 2, a, b));
+                            }
+                        }
+                    }
+                    panic!(
+                        "mismatch on {rel_path}: diff_u16={}/{} max_ulp={} first={:?}",
+                        diff_u16,
+                        our_raw.len() / 2,
+                        max_ulp,
+                        first_diff
+                    );
+                }
             }
         }
     }

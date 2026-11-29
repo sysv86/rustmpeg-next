@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright (c) Wonwoo Choi (jxl-oxide, MIT OR Apache-2.0)
+// Copyright 2026 The rustmpeg-next Contributors
+// Portions derived from jxl-oxide (Apache-2.0); see THIRD_PARTY.md.
 //! ISO/IEC 18181-1 Annex D, Annex E, and Annex F headers and Table of Contents (TOC).
 //!
 //! Implements both bitstream parsing and bit-exact header writing for:

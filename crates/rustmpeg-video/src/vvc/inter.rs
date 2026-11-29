@@ -3,7 +3,7 @@
 //!
 //! Algorithms and filter tables derived from VTM 24.0 (`InterpolationFilter.cpp`,
 //! `InterPrediction.cpp`, `UnitTools.cpp`, `Buffer.cpp`, `Rom.cpp`, `Mv.h`,
-//! BSD-3-Clause, Copyright (c) 2010-2026 ITU/ISO/IEC). See `THIRD_PARTY.md`.
+//! BSD-3-Clause, Copyright (c) 2010-2020 ITU/ISO/IEC). See `THIRD_PARTY.md`.
 //!
 //! Supported tools:
 //! - Decoded Picture Buffer (`DecodedPictureBuffer`, `RefFrame`) and Reference

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Clean-room JPEG XL v2 encoder (ISO/IEC 18181-1 & 18181-2).
+//! JPEG XL v2 encoder (ISO/IEC 18181-1 & 18181-2).
 //!
-//! Written from scratch in safe Rust under Apache-2.0. Supports:
+//! Safe Rust JPEG XL v2 encoder. Supports:
 //! - Lossless and near-lossless Modular encoding with 14 spatial predictors, `SelfCorrecting`
 //!   weighted predictor, 4-context adaptive `MaConfig` trees, `YCoCg` RCT (`rct_type = 6`),
 //!   automatic lossless `Palette` extraction, and Haar-like `Squeeze` transforms;
@@ -43,7 +43,7 @@ use super::{
     JxlPixelLayout,
 };
 
-/// Clean-room JPEG XL v2 encoder.
+/// JPEG XL v2 encoder.
 #[derive(Debug, Clone, Default)]
 pub struct JxlEncoder {
     config: JxlConfig,

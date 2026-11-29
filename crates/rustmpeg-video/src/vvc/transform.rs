@@ -4,7 +4,7 @@
 //! H.266/VVC (ITU-T Rec. H.266 §7.4.9.4, §8.7.4).
 //!
 //! Algorithms derived from VTM 24.0 (`TrQuant.cpp`, `UnitTools.cpp`,
-//! BSD-3-Clause, Copyright (c) 2010-2026 ITU/ISO/IEC). See `THIRD_PARTY.md`.
+//! BSD-3-Clause, Copyright (c) 2010-2020 ITU/ISO/IEC). See `THIRD_PARTY.md`.
 
 use super::dct::TrType;
 

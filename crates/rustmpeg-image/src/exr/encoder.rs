@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
-//! Clean-room OpenEXR encoder supporting single-part and multi-part scanline,
+//! OpenEXR encoder supporting single-part and multi-part scanline,
 //! tiled (`OneLevel`, `MipmapLevels`, `RipmapLevels`), deep scanline, and deep tiled parts.
 
 use rustmpeg_core::{PixelFormat, VideoFrame};

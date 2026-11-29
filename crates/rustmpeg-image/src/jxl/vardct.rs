@@ -1,6 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Copyright (c) Wonwoo Choi (jxl-oxide, MIT OR Apache-2.0)
+// Copyright (c) the JPEG XL Project Authors (libjxl, BSD-3-Clause)
+// Copyright 2026 The rustmpeg-next Contributors
+// Portions derived from jxl-oxide (Apache-2.0) and libjxl (BSD-3-Clause); see THIRD_PARTY.md.
 
-//! JPEG XL VarDCT sub-bitstream decoder, clean-room encoder, 2D DCT/IDCT transforms,
+//! JPEG XL VarDCT sub-bitstream decoder, encoder, 2D DCT/IDCT transforms,
 //! XYB color space conversions, and in-loop restoration filters (ISO/IEC 18181-1 Annex I, J, K).
 
 use super::JxlError;

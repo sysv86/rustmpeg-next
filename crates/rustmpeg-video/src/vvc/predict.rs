@@ -3,7 +3,7 @@
 //!
 //! Algorithms and tables derived from VTM 24.0 (`IntraPrediction.cpp`,
 //! `InterpolationFilter.cpp`, `UnitTools.cpp`, `MatrixIntraPrediction.cpp`,
-//! `MipData.h`, BSD-3-Clause, Copyright (c) 2010-2026 ITU/ISO/IEC).
+//! `MipData.h`, BSD-3-Clause, Copyright (c) 2010-2020 ITU/ISO/IEC).
 //! See `THIRD_PARTY.md`.
 //!
 //! Supported tools:

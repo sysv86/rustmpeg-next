@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0
 //! Decode an Annex-B H.266/VVC bitstream file (`<input.vvc>`) using the
 //! stateful [`VvcDecoder`] and write the reconstructed YUV frames (`8`, `10`,
 //! or `12`-bit planar `4:0:0`..=`4:4:4`) to `<output.yuv>`.

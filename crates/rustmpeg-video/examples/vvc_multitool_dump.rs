@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0
 //! Encode a synthetic sequence with [`VvcMultiToolEncoder`] (Intra + Inter P/B
 //! GOP, 67 intra modes, CCLM, MIP, MRL, ISP, BDPCM, Palette, IBC, ACT, DepQuant,
 //! SDH, JCCR, and in-loop Deblock/SAO/ALF/CCALF/LMCS) and dump the Annex-B

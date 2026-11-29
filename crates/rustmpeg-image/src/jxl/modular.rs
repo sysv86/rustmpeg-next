@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright (c) Wonwoo Choi (jxl-oxide, MIT OR Apache-2.0)
+// Copyright 2026 The rustmpeg-next Contributors
+// Portions derived from jxl-oxide (Apache-2.0); see THIRD_PARTY.md.
 
-//! JPEG XL Modular sub-bitstream decoder and clean-room encoder (ISO/IEC 18181-1 Annex G & H).
+//! JPEG XL Modular sub-bitstream decoder and encoder (ISO/IEC 18181-1 Annex G & H).
 //!
 //! Modular streams represent 2D integer sample grids and are used both for standalone
 //! lossless/near-lossless Modular frames and for auxiliary sub-images inside VarDCT frames

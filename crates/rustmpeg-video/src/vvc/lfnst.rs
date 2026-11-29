@@ -3,7 +3,7 @@
 //!
 //! Algorithms and matrices translated from VTM 24.0 `TrQuant::xFwdLfnst`,
 //! `TrQuant::xInvLfnst`, `TrQuant::fwdLfnstNxN`, `TrQuant::invLfnstNxN` and
-//! `RomLFNST.cpp`, BSD-3-Clause, Copyright (c) 2010-2026 ITU/ISO/IEC. See
+//! `RomLFNST.cpp`, BSD-3-Clause, Copyright (c) 2010-2020 ITU/ISO/IEC. See
 //! `THIRD_PARTY.md`.
 //!
 //! Both non-transposed (`intra_mode <= 34` or `67..=80`) and transposed

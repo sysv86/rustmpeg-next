@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! ISO/IEC 18181-1 Annex B/C entropy coding (decoder and clean-room encoder).
+// Copyright (c) Wonwoo Choi (jxl-oxide, MIT OR Apache-2.0)
+// Copyright 2026 The rustmpeg-next Contributors
+// Portions derived from jxl-oxide (Apache-2.0); see THIRD_PARTY.md.
+//! ISO/IEC 18181-1 Annex B/C entropy coding (decoder and encoder).
 //!
 //! Implements:
 //! * context distribution clustering (`read_clusters`, `write_clusters`);
