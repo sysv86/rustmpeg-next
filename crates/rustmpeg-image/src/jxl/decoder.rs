@@ -117,11 +117,40 @@ impl JxlDecoder {
             .and_then(|idx| image_header.metadata.ec_info[idx].alpha_associated())
             .unwrap_or(false);
 
+        let mut cmyk_black = None;
         let cms_profile = if (self.apply_icc || image_header.metadata.xyb_encoded)
             && let Some(ref bytes) = icc_profile
         {
             let profile = CmsProfile::from_icc(bytes)?;
-            if profile.channels() != if is_gray { 1 } else { 3 } {
+            if profile.channels() == 4 && !is_gray {
+                let mut black_channels = image_header
+                    .metadata
+                    .ec_info
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ec)| matches!(ec.ty, ExtraChannelType::Black));
+                let (index, _) = black_channels.next().ok_or(JxlError::InvalidBitstream(
+                    "CMYK ICC profile requires a Black extra channel",
+                ))?;
+                if black_channels.next().is_some() {
+                    return Err(JxlError::InvalidBitstream(
+                        "ambiguous CMYK Black extra channels",
+                    ));
+                }
+                if image_header.metadata.xyb_encoded
+                    || alpha_associated
+                    || image_header
+                        .metadata
+                        .ec_info
+                        .iter()
+                        .any(|ec| matches!(ec.ty, ExtraChannelType::SpotColour { .. }))
+                {
+                    return Err(JxlError::Unsupported(
+                        "CMYK ICC rendering with XYB, associated alpha or spot colors",
+                    ));
+                }
+                cmyk_black = Some(index);
+            } else if profile.channels() != if is_gray { 1 } else { 3 } {
                 return Err(JxlError::InvalidBitstream(
                     "ICC profile color channel count mismatch",
                 ));
@@ -285,14 +314,18 @@ impl JxlDecoder {
                     }
 
                     if let Some(profile) = &cms_profile {
-                        convert_icc_output(
-                            &mut canvas_chs,
-                            profile,
-                            image_header.metadata.xyb_encoded,
-                            self.apply_icc,
-                            is_gray,
-                            alpha_ec_idx.filter(|_| alpha_associated),
-                        )?;
+                        if let Some(black_index) = cmyk_black {
+                            convert_cmyk_output(&mut canvas_chs, profile, black_index)?;
+                        } else {
+                            convert_icc_output(
+                                &mut canvas_chs,
+                                profile,
+                                image_header.metadata.xyb_encoded,
+                                self.apply_icc,
+                                is_gray,
+                                alpha_ec_idx.filter(|_| alpha_associated),
+                            )?;
+                        }
                         icc_applied = self.apply_icc;
                     }
 
@@ -458,6 +491,17 @@ impl JxlDecoder {
     /// Use `decode` to retain storage precision, and disable ICC application to retain the profile.
     pub fn decode_video_frame(&self, data: &[u8]) -> Result<VideoFrame, JxlError> {
         let img = self.decode(data)?;
+        if let JxlColorEncoding::Icc(ref bytes) = img.color_encoding
+            && img
+                .extra_channel_info
+                .iter()
+                .any(|ec| matches!(ec.ty, ExtraChannelType::Black))
+            && CmsProfile::from_icc(bytes)?.channels() == 4
+        {
+            return Err(JxlError::Unsupported(
+                "native CMYK samples cannot be packed as display RGBA",
+            ));
+        }
         let mut frame = img.frames[0].to_video_frame()?;
         (frame.color.primaries, frame.color.transfer) = match img.color_encoding {
             JxlColorEncoding::Srgb | JxlColorEncoding::GraySrgb => {
@@ -490,6 +534,33 @@ impl JxlDecoder {
         };
         Ok(frame)
     }
+}
+
+/// Converts native CMY and the separate Black plane through the embedded CMYK
+/// profile, retaining the original auxiliary planes in the decoded image.
+fn convert_cmyk_output(
+    channels: &mut [FloatGrid],
+    profile: &CmsProfile,
+    black_index: usize,
+) -> Result<(), JxlError> {
+    let black = channels
+        .get(3 + black_index)
+        .ok_or(JxlError::InvalidBitstream("missing CMYK Black plane"))?;
+    let mut planes: Vec<Vec<f32>> = channels[..3].iter().map(|ch| ch.data.clone()).collect();
+    planes.push(black.data.clone());
+    if planes.iter().any(|plane| plane.len() != planes[0].len()) {
+        return Err(JxlError::InvalidBitstream("CMYK color plane size mismatch"));
+    }
+    CmsTransform::new(
+        profile,
+        &CmsProfile::new_srgb(),
+        CmsRenderingIntent::Perceptual,
+    )?
+    .transform_planar(&mut planes)?;
+    for (channel, plane) in channels[..3].iter_mut().zip(planes) {
+        channel.data = plane;
+    }
+    Ok(())
 }
 
 /// Converts the final canvas to the requested ICC or sRGB output space.

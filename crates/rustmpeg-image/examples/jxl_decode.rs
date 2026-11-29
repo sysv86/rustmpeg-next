@@ -4,11 +4,17 @@
 //! into a `JxlImage` and a `rustmpeg_core::VideoFrame`.
 
 use rustmpeg_image::{
-    JxlConfig, JxlDecoder, JxlEncoder, JxlError, JxlFrame, JxlImage, JxlPixelLayout,
+    JxlColorEncoding, JxlConfig, JxlDecoder, JxlEncoder, JxlError, JxlFrame, JxlImage,
+    JxlPixelLayout,
 };
 
 fn main() -> Result<(), JxlError> {
-    let input_bytes = if let Some(path) = std::env::args().nth(1) {
+    let mut args = std::env::args().skip(1).peekable();
+    let native = args.peek().is_some_and(|arg| arg == "--native");
+    if native {
+        args.next();
+    }
+    let input_bytes = if let Some(path) = args.next() {
         std::fs::read(&path)
             .map_err(|_| JxlError::InvalidConfig("failed to read input JXL file"))?
     } else {
@@ -27,7 +33,7 @@ fn main() -> Result<(), JxlError> {
         JxlEncoder::new(JxlConfig::lossless()).encode(&image)?
     };
 
-    let decoder = JxlDecoder::new();
+    let decoder = JxlDecoder::new().with_apply_icc(!native);
     let (container, header) = decoder.probe(&input_bytes)?;
     println!(
         "Probed JXL: {:?}, {}x{}, xyb_encoded={}, extra_channels={}",
@@ -39,12 +45,12 @@ fn main() -> Result<(), JxlError> {
     );
 
     let decoded = decoder.decode(&input_bytes)?;
-    if let Some(raw_out) = std::env::args().nth(2) {
+    if let Some(raw_out) = args.next() {
         std::fs::write(&raw_out, &decoded.frames[0].data)
             .map_err(|_| JxlError::InvalidConfig("failed to write raw pixels"))?;
     }
     // Optional metadata directory for independent container comparisons.
-    if let Some(dir) = std::env::args().nth(3) {
+    if let Some(dir) = args.next() {
         let dir = std::path::Path::new(&dir);
         std::fs::create_dir_all(dir)
             .map_err(|_| JxlError::InvalidConfig("failed to create metadata directory"))?;
@@ -54,16 +60,33 @@ fn main() -> Result<(), JxlError> {
                     .map_err(|_| JxlError::InvalidConfig("failed to write metadata"))?;
             }
         }
+        if let JxlColorEncoding::Icc(profile) = &decoded.color_encoding {
+            std::fs::write(dir.join("profile.icc"), profile)
+                .map_err(|_| JxlError::InvalidConfig("failed to write ICC profile"))?;
+        }
     }
     // Export every visible frame independently for animation oracle comparisons.
-    if let Some(dir) = std::env::args().nth(4) {
+    if let Some(dir) = args.next() {
         let dir = std::path::Path::new(&dir);
         std::fs::create_dir_all(dir)
             .map_err(|_| JxlError::InvalidConfig("failed to create frame directory"))?;
         for (index, frame) in decoded.frames.iter().enumerate() {
             std::fs::write(dir.join(format!("frame-{index}.raw")), &frame.data)
                 .map_err(|_| JxlError::InvalidConfig("failed to write frame pixels"))?;
+            if native {
+                for (channel, data) in frame.extra_channels.iter().enumerate() {
+                    std::fs::write(dir.join(format!("extra-{index}-{channel}.raw")), data)
+                        .map_err(|_| JxlError::InvalidConfig("failed to write extra channel"))?;
+                }
+            }
         }
+    }
+    if native {
+        println!(
+            "Decoded {} native frame(s); ICC retained when present",
+            decoded.frames.len()
+        );
+        return Ok(());
     }
     let video_frame = decoded.frames[0].to_video_frame()?;
     println!(

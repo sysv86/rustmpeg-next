@@ -122,6 +122,12 @@ and `crates/rustmpeg-image/tests/jxl.rs`. They add the following behaviour:
 - Exact noncanonical color metadata is retained in `JxlColorEncoding::Enumerated`.
   ICC conversion errors propagate rather than silently returning unconverted
   pixels. `with_apply_icc(false)` preserves embedded ICC data for Modular images.
+  Four-channel CMYK ICC profiles use the separate Black extra plane for
+  perceptual sRGB rendering; original auxiliary planes remain retained.
+  CMYK with XYB, associated alpha or spot compositing is not supported by this
+  rendering path. Native CMYK stores CMY in the main three channels and K in
+  the Black extra plane; those samples are not display RGB. The decoder's
+  `decode_video_frame` rejects native CMYK instead of mislabeling it RGBA.
 - `VideoFrame` conversion uses the declared BT.709 or BT.2020 non-constant-luminance
   matrix and full/limited range for planar YUV; chroma is nearest-neighbor sampled.
   Packed RGB input is interpreted as full range. Encoding preserves supported
@@ -402,6 +408,59 @@ mutation testing, not exhaustive coverage-guided or long-duration fuzzing.
 
 The observed comparisons cover the listed cases only. Full profile conformance,
 exhaustive independent coverage and long-duration fuzzing are not established.
+
+### External ISO/IEC 18181-3 corpus differential testing
+
+The official JPEG XL project corpus is linked by the JPEG committee at
+<https://jpeg.org/jpegxl/software.html>. The separately obtained
+`libjxl/conformance` revision `b1d0f990b03e57bf6d137c365cd5dc8b470b9191`
+contains 40 case entries (27 unique input streams and 13 aliases). Only input
+streams and descriptors were downloaded into a scratch directory; no external
+test media or implementation source is added to this repository. The independent
+runner measures main visible-frame differences against `djxl` rather than
+claiming official reference-array conformance.
+
+```sh
+cargo build --release -p rustmpeg-image --example jxl_decode
+python3 scripts/check-jxl-conformance.py /path/to/conformance/testcases \
+  --revision b1d0f990b03e57bf6d137c365cd5dc8b470b9191 \
+  --report /tmp/jxl-conformance.json \
+  --cmyk-srgb-icc /usr/share/ghostscript/iccprofiles/srgb.icc
+```
+
+The initial release run decoded 33 entries, excluded six `jbrd` entries per
+architecture policy, and rejected one CMYK entry. All decoded frame counts
+matched. Among 22 unique compared inputs (163 frames, 140844231 samples),
+seven were exact, twelve had maximum storage-sample error <=1, and three
+required further investigation: `blendmodes` (16/65535), `progressive`
+(140/255) and `spot` (268/65535). Associated/mixed-depth alpha was not compared
+because PAM equivalence was not established. These are differential results,
+not the official ISO peak/RMS acceptance procedure.
+
+The `progressive` discrepancy was independently reproduced in the original
+BT.709 profile as well as sRGB (maximum 128/255 and 140/255 respectively).
+The embedded ICC SHA-256 matched the corpus and oracle, and raw HF multipliers
+were in 2..6, ruling out the suspected multiplier clamp. The stream combines a
+Modular reference-only frame, a Modular LF frame, patches, two progressive
+VarDCT passes, Gaborish and EPF3. Large errors occur across several transform
+types, not just one. No speculative reconstruction change was retained; this
+is a concrete unresolved release blocker.
+
+The subsequent CMYK fix decoded `cmyk_layers` successfully. A dedicated rerun
+with `--case cmyk_layers` compared native CMY+A+K against djxl (maximum errors
+1/1/1/0/1), and sRGB display output against ImageMagick's independent ICC
+conversion using the Ghostscript sRGB profile: maximum 6/255, mean absolute
+error 0.013853/255 over RGBA, exact alpha. The target profiles and numerical
+CMS engines can differ slightly. Native decoding and display conversion are
+separate checks; `djxl` PAM retained CMYK even with an sRGB request.
+
+The integrated release rerun decoded all 34 in-scope case entries (24 unique
+streams); six entries (three unique streams) were excluded for `jbrd`. All
+decoded frame counts matched. Seven unique inputs were exact, 16 differed
+numerically, and one associated/mixed-depth alpha case was not comparable.
+The compared set contains 164 frames and 141892807 samples. The runner exits
+nonzero for the remaining incomparable case; it does not certify ISO tolerance
+compliance. `progressive` remains a verified reconstruction defect.
 
 Provenance review note: during the decoder audit, a search for Annex F.2
 incidentally displayed a third-party implementation snippet. The agent reported
