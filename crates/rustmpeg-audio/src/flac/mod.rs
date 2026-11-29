@@ -58,6 +58,7 @@ mod bitwriter;
 mod crc;
 mod encoder;
 mod frame;
+pub(crate) use frame::decode_iamf_frame;
 mod md5;
 mod ogg;
 mod subframe;
@@ -599,6 +600,17 @@ fn read_metadata<R: Read>(reader: &mut R) -> Result<(StreamInfo, Vec<SeekPoint>)
     ))?;
     seektable.sort_by_key(|point| point.sample);
     Ok((info, seektable))
+}
+
+/// Parses a complete metadata-block chain without the native stream marker.
+pub(crate) fn parse_iamf_metadata(mut data: &[u8]) -> Result<StreamInfo, FlacError> {
+    let (info, _) = read_metadata(&mut data)?;
+    if !data.is_empty() {
+        return Err(FlacError::InvalidMetadata(
+            "trailing IAMF FLAC metadata bytes",
+        ));
+    }
+    Ok(info)
 }
 
 /// Discards exactly `length` bytes using a small stack buffer.

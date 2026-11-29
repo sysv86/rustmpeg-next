@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Bounded IAMF v2.0 OBU framing and LPCM substream dispatch.
+//! Bounded IAMF v2.0 OBU framing and lossless substream dispatch.
 //!
 //! IAMF v2.0.0 §§3.2, 3.4, 3.5, 3.10, 3.13.4, 8.1.1.
 //! This module parses individual OBUs without copying their bytes. It does
@@ -7,14 +7,14 @@
 //! or trim ordering, or render mix presentations.
 
 use super::IamfLpcmConfig;
-use crate::{PcmError, PcmFrame};
+use crate::{FlacError, PcmError, PcmFrame, StreamInfo};
 use thiserror::Error;
 
 /// Maximum complete OBU size accepted by this parser, including its header.
 /// This matches the 2 MiB limit for the new IAMF v2 profiles (§4).
 pub const MAX_OBU_BYTES: usize = 1 << 21;
 
-/// Local OBU framing or LPCM decoding failure.
+/// Local OBU framing or codec decoding failure.
 #[derive(Debug, Error)]
 pub enum ObuError {
     /// A required field or declared payload exceeds the available bytes.
@@ -26,7 +26,7 @@ pub enum ObuError {
     /// The complete OBU exceeds the parser's bound.
     #[error("IAMF OBU exceeds 2 MiB")]
     LimitExceeded,
-    /// This codec configuration cannot be dispatched to LPCM.
+    /// This codec configuration is unsupported by the requested decoder.
     #[error("unsupported IAMF codec identifier {0:?}")]
     UnsupportedCodec([u8; 4]),
     /// Audio element uses a feature outside the supported subset.
@@ -35,6 +35,9 @@ pub enum ObuError {
     /// Invalid LPCM configuration or samples.
     #[error(transparent)]
     Pcm(#[from] PcmError),
+    /// Invalid FLAC metadata or frame data.
+    #[error(transparent)]
+    Flac(#[from] FlacError),
 }
 
 /// Parses one unsigned IAMF LEB128 value, returning the remaining bytes.
@@ -263,12 +266,76 @@ impl<'a> Obu<'a> {
     /// typed unsupported-codec error, so a caller can skip that descriptor.
     /// Trailing unrecognized descriptor bytes are ignored (§3.2).
     pub fn lpcm_config(self) -> Result<LpcmCodecConfig, ObuError> {
+        let raw = self.codec_config_fields()?;
+        if raw.codec_id != *b"ipcm" {
+            return Err(ObuError::UnsupportedCodec(raw.codec_id));
+        }
+        if raw.roll != 0 {
+            return Err(ObuError::Malformed("LPCM audio roll distance must be zero"));
+        }
+        let mut data = raw.data;
+        let config = IamfLpcmConfig::parse(take(&mut data, 6, "LPCM decoder configuration")?)?;
+        Ok(LpcmCodecConfig {
+            id: raw.id,
+            samples_per_frame: raw.samples_per_frame,
+            config,
+        })
+    }
+
+    /// Parses a FLAC codec configuration descriptor (IAMF v2.0 §3.13.3).
+    /// Metadata must form a complete FLAC metadata chain without a stream marker.
+    pub fn flac_config(self) -> Result<FlacCodecConfig, ObuError> {
+        let raw = self.codec_config_fields()?;
+        if raw.codec_id != *b"fLaC" {
+            return Err(ObuError::UnsupportedCodec(raw.codec_id));
+        }
+        if raw.roll != 0 {
+            return Err(ObuError::Malformed("FLAC audio roll distance must be zero"));
+        }
+        let info = crate::flac::parse_iamf_metadata(raw.data)?;
+        if u32::from(info.min_block_size) != raw.samples_per_frame
+            || u32::from(info.max_block_size) != raw.samples_per_frame
+            || info.channels != 2
+            || !matches!(info.bits_per_sample, 16 | 24 | 32)
+            || !matches!(
+                info.sample_rate,
+                8000 | 16000
+                    | 22050
+                    | 24000
+                    | 32000
+                    | 44100
+                    | 48000
+                    | 88200
+                    | 96000
+                    | 176400
+                    | 192000
+            )
+        {
+            return Err(ObuError::Malformed("invalid IAMF FLAC STREAMINFO"));
+        }
+        Ok(FlacCodecConfig {
+            id: raw.id,
+            samples_per_frame: raw.samples_per_frame,
+            info,
+        })
+    }
+
+    /// Parses a supported lossless codec configuration.
+    pub fn lossless_config(self) -> Result<LosslessCodecConfig, ObuError> {
+        match self.codec_config_fields()?.codec_id {
+            id if id == *b"ipcm" => self.lpcm_config().map(LosslessCodecConfig::Lpcm),
+            id if id == *b"fLaC" => self.flac_config().map(LosslessCodecConfig::Flac),
+            id => Err(ObuError::UnsupportedCodec(id)),
+        }
+    }
+
+    fn codec_config_fields(self) -> Result<CodecConfigFields<'a>, ObuError> {
         if self.obu_type != ObuType::CodecConfig {
             return Err(ObuError::Malformed("expected codec configuration"));
         }
         let mut data = self.payload;
         let id = leb(&mut data)?;
-        let codec_id: [u8; 4] = take(&mut data, 4, "codec identifier")?
+        let codec_id = take(&mut data, 4, "codec identifier")?
             .try_into()
             .map_err(|_| ObuError::Truncated("codec identifier"))?;
         let samples_per_frame = leb(&mut data)?;
@@ -280,17 +347,12 @@ impl<'a> Obu<'a> {
         if roll > 0 {
             return Err(ObuError::Malformed("positive audio roll distance"));
         }
-        if codec_id != *b"ipcm" {
-            return Err(ObuError::UnsupportedCodec(codec_id));
-        }
-        if roll != 0 {
-            return Err(ObuError::Malformed("LPCM audio roll distance must be zero"));
-        }
-        let config = IamfLpcmConfig::parse(take(&mut data, 6, "LPCM decoder configuration")?)?;
-        Ok(LpcmCodecConfig {
+        Ok(CodecConfigFields {
             id,
+            codec_id,
             samples_per_frame,
-            config,
+            roll,
+            data,
         })
     }
 
@@ -328,6 +390,68 @@ pub struct SequenceHeader {
     pub primary_profile: u8,
     /// Additional profile identifier.
     pub additional_profile: u8,
+}
+
+struct CodecConfigFields<'a> {
+    id: u32,
+    codec_id: [u8; 4],
+    samples_per_frame: u32,
+    roll: i16,
+    data: &'a [u8],
+}
+
+/// Validated IAMF FLAC codec descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlacCodecConfig {
+    id: u32,
+    samples_per_frame: u32,
+    info: StreamInfo,
+}
+
+impl FlacCodecConfig {
+    /// Codec configuration identifier.
+    #[must_use]
+    pub const fn id(&self) -> u32 {
+        self.id
+    }
+    /// Coded samples per channel before trimming.
+    #[must_use]
+    pub const fn samples_per_frame(&self) -> u32 {
+        self.samples_per_frame
+    }
+    /// Validated metadata. The actual channel count comes from the element.
+    #[must_use]
+    pub const fn stream_info(&self) -> &StreamInfo {
+        &self.info
+    }
+}
+
+/// Supported lossless IAMF codec configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LosslessCodecConfig {
+    /// Uncompressed PCM.
+    Lpcm(LpcmCodecConfig),
+    /// Independently framed FLAC.
+    Flac(FlacCodecConfig),
+}
+
+impl LosslessCodecConfig {
+    /// Codec configuration identifier.
+    #[must_use]
+    pub const fn id(&self) -> u32 {
+        match self {
+            Self::Lpcm(c) => c.id(),
+            Self::Flac(c) => c.id(),
+        }
+    }
+    /// Coded samples per channel before trimming.
+    #[must_use]
+    pub const fn samples_per_frame(&self) -> u32 {
+        match self {
+            Self::Lpcm(c) => c.samples_per_frame(),
+            Self::Flac(c) => c.samples_per_frame(),
+        }
+    }
 }
 
 /// Validated LPCM codec descriptor (§3.5 and §3.13.4).
@@ -382,6 +506,41 @@ impl AudioFrame<'_> {
         channels: u8,
     ) -> Result<PcmFrame, ObuError> {
         let samples = descriptor.samples_per_frame;
+        self.validate_trim(samples)?;
+        let frame = descriptor
+            .config
+            .decode_frame(self.payload, channels, samples)?;
+        Ok(self.trim_frame(frame, samples))
+    }
+
+    /// Decodes one complete independent FLAC frame using the IAMF descriptor.
+    /// Header and frame CRCs, exact payload consumption, channel assignment,
+    /// sample rate, bit depth and block size are checked before trimming.
+    pub fn decode_flac(
+        self,
+        descriptor: &FlacCodecConfig,
+        channels: u8,
+    ) -> Result<PcmFrame, ObuError> {
+        let samples = descriptor.samples_per_frame;
+        self.validate_trim(samples)?;
+        let frame =
+            crate::flac::decode_iamf_frame(self.payload, &descriptor.info, channels, samples)?;
+        Ok(self.trim_frame(frame, samples))
+    }
+
+    /// Decodes a supported lossless payload and applies the OBU trimming.
+    pub fn decode_lossless(
+        self,
+        descriptor: &LosslessCodecConfig,
+        channels: u8,
+    ) -> Result<PcmFrame, ObuError> {
+        match descriptor {
+            LosslessCodecConfig::Lpcm(c) => self.decode_lpcm(*c, channels),
+            LosslessCodecConfig::Flac(c) => self.decode_flac(c, channels),
+        }
+    }
+
+    fn validate_trim(self, samples: u32) -> Result<(), ObuError> {
         if self
             .trim
             .start
@@ -390,9 +549,10 @@ impl AudioFrame<'_> {
         {
             return Err(ObuError::Malformed("audio trim exceeds samples per frame"));
         }
-        let mut frame = descriptor
-            .config
-            .decode_frame(self.payload, channels, samples)?;
+        Ok(())
+    }
+
+    fn trim_frame(self, mut frame: PcmFrame, samples: u32) -> PcmFrame {
         let start = self.trim.start as usize;
         let end = (samples - self.trim.end) as usize;
         for plane in &mut frame.planes {
@@ -400,6 +560,6 @@ impl AudioFrame<'_> {
             plane.truncate(end - start);
         }
         frame.sample_number = u64::from(self.trim.start);
-        Ok(frame)
+        frame
     }
 }

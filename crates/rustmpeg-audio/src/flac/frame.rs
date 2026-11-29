@@ -141,29 +141,7 @@ impl<R: Read> FlacDecoder<R> {
             }
         }
 
-        let mut subframes = Vec::with_capacity(usize::from(header.channels));
-        for channel in 0..header.channels {
-            let side = match header.assignment {
-                ChannelAssignment::LeftSide => channel == 1,
-                ChannelAssignment::RightSide => channel == 0,
-                ChannelAssignment::MidSide => channel == 1,
-                ChannelAssignment::Independent => false,
-            };
-            subframes.push(subframe::decode(
-                &mut self.reader,
-                header.block_size,
-                header.bits_per_sample,
-                side,
-            )?);
-        }
-        let planes = assemble_planes(header.assignment, subframes, header.bits_per_sample)?;
-
-        self.reader.align_zero()?;
-        let computed = self.reader.crc16();
-        let stored = self.reader.read_crc16()?;
-        if stored != computed {
-            return Err(FlacError::FrameCrcMismatch { stored, computed });
-        }
+        let planes = decode_frame_body(&mut self.reader, &header)?;
 
         let frame_size = self.reader.consumed() - frame_start;
         if self.info.max_frame_size != 0 && frame_size > u64::from(self.info.max_frame_size) {
@@ -211,6 +189,76 @@ impl<R: Read> FlacDecoder<R> {
             planes,
         }))
     }
+}
+
+/// Decodes one independently framed IAMF FLAC payload (IAMF v2.0 §3.13.3).
+/// The container supplies the timeline, so the coded FLAC number does not
+/// determine the returned sample or frame index.
+pub(crate) fn decode_iamf_frame(
+    payload: &[u8],
+    info: &StreamInfo,
+    channels: u8,
+    samples: u32,
+) -> Result<PcmFrame, FlacError> {
+    let mut reader = BitReader::new(payload);
+    reader.begin_frame(MAX_FRAME_BYTES);
+    let header = parse_header(&mut reader, info)?;
+    if !matches!(channels, 1 | 2)
+        || header.channels != channels
+        || header.assignment != ChannelAssignment::Independent
+        || header.block_size != samples
+        || header.sample_rate != info.sample_rate
+        || header.bits_per_sample != info.bits_per_sample
+    {
+        return Err(FlacError::InvalidFrame(
+            "IAMF FLAC frame does not match descriptors",
+        ));
+    }
+    let planes = decode_frame_body(&mut reader, &header)?;
+    if reader.consumed() != payload.len() as u64 {
+        return Err(FlacError::InvalidFrame(
+            "trailing data after IAMF FLAC frame",
+        ));
+    }
+    Ok(PcmFrame {
+        sample_rate: header.sample_rate,
+        channels,
+        bits_per_sample: header.bits_per_sample,
+        frame_number: 0,
+        sample_number: 0,
+        planes,
+    })
+}
+
+fn decode_frame_body<R: Read>(
+    reader: &mut BitReader<R>,
+    header: &FrameHeader,
+) -> Result<Vec<Vec<i32>>, FlacError> {
+    let mut subframes = Vec::with_capacity(usize::from(header.channels));
+    for channel in 0..header.channels {
+        let side = match header.assignment {
+            ChannelAssignment::LeftSide => channel == 1,
+            ChannelAssignment::RightSide => channel == 0,
+            ChannelAssignment::MidSide => channel == 1,
+            ChannelAssignment::Independent => false,
+        };
+        subframes.push(subframe::decode(
+            reader,
+            header.block_size,
+            header.bits_per_sample,
+            side,
+        )?);
+    }
+    let planes = assemble_planes(header.assignment, subframes, header.bits_per_sample)?;
+
+    reader.align_zero()?;
+    let computed = reader.crc16();
+    let stored = reader.read_crc16()?;
+    if stored != computed {
+        return Err(FlacError::FrameCrcMismatch { stored, computed });
+    }
+
+    Ok(planes)
 }
 
 /// Parses and validates a frame header, including both checksum fields.

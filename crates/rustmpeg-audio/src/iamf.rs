@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! IAMF LPCM codec payloads (IAMF specification, Section 3.13.4).
+//! IAMF lossless codec payloads (IAMF specification, Sections 3.13.3–4).
 //!
 //! This module handles the `ipcm` decoder configuration and frame payloads.
-//! The [`obu`] module handles OBU framing and the LPCM descriptor and frame
+//! The [`obu`] module handles OBU framing and the lossless descriptor and frame
 //! subset. [`element`] and [`sequence`] resolve the supported single-layer
-//! channel elements and their native LPCM substreams. Mix presentations and
+//! channel elements and their native lossless substreams. Mix presentations and
 //! spatial rendering are not implemented.
 
 pub mod element;

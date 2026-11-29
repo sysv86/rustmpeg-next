@@ -1,26 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Descriptor-linked LPCM substream decoding for a single IAMF sequence.
+//! Descriptor-linked lossless substream decoding for a single IAMF sequence.
 //!
 //! This is a demultiplexing and native PCM decoding layer, not a mix
 //! presentation renderer. Only the single-layer elements supported by
-//! `element` and LPCM codec configurations are accepted. Mix and parameter
+//! `element` and LPCM or FLAC codec configurations are accepted. Mix and parameter
 //! metadata do not affect the returned native substream samples.
 
 use std::collections::BTreeMap;
 
 use super::{
     element::AudioElement,
-    obu::{LpcmCodecConfig, Obu, ObuError, ObuType, SequenceHeader},
+    obu::{LosslessCodecConfig, Obu, ObuError, ObuType, SequenceHeader},
 };
 use crate::PcmFrame;
 
 // A local resource bound, not a profile conformance limit.
 const MAX_DESCRIPTORS: usize = 128;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Route {
     element_id: u32,
-    config: LpcmCodecConfig,
+    config: LosslessCodecConfig,
     channels: u8,
     frame_number: u64,
     sample_number: u64,
@@ -37,17 +37,17 @@ pub struct DecodedSubstream {
     pub frame: PcmFrame,
 }
 
-/// Stateful decoder for supported LPCM audio elements in one IA sequence.
+/// Stateful decoder for supported lossless audio elements in one IA sequence.
 #[derive(Debug, Default)]
-pub struct LpcmSequenceDecoder {
+pub struct LosslessSequenceDecoder {
     sequence: Option<SequenceHeader>,
-    configs: BTreeMap<u32, LpcmCodecConfig>,
+    configs: BTreeMap<u32, LosslessCodecConfig>,
     elements: BTreeMap<u32, AudioElement>,
     routes: BTreeMap<u32, Route>,
     audio_started: bool,
 }
 
-impl LpcmSequenceDecoder {
+impl LosslessSequenceDecoder {
     /// Creates an empty decoder. Feed a sequence header first.
     #[must_use]
     pub fn new() -> Self {
@@ -93,9 +93,9 @@ impl LpcmSequenceDecoder {
         }
         match obu.obu_type() {
             ObuType::CodecConfig => {
-                let config = obu.lpcm_config()?;
+                let config = obu.lossless_config()?;
                 if let Some(previous) = self.configs.get(&config.id()) {
-                    if !obu.redundant() || *previous != config {
+                    if !obu.redundant() || previous != &config {
                         return Err(ObuError::Malformed(
                             "duplicate or conflicting codec configuration",
                         ));
@@ -126,13 +126,13 @@ impl LpcmSequenceDecoder {
                 if self.elements.len() >= MAX_DESCRIPTORS {
                     return Err(ObuError::LimitExceeded);
                 }
-                let config =
-                    *self
-                        .configs
-                        .get(&element.codec_config_id)
-                        .ok_or(ObuError::Malformed(
-                            "unresolved audio element codec configuration",
-                        ))?;
+                let config = self
+                    .configs
+                    .get(&element.codec_config_id)
+                    .ok_or(ObuError::Malformed(
+                        "unresolved audio element codec configuration",
+                    ))?
+                    .clone();
                 if element
                     .substreams()
                     .iter()
@@ -147,7 +147,7 @@ impl LpcmSequenceDecoder {
                         stream.id,
                         Route {
                             element_id: element.id,
-                            config,
+                            config: config.clone(),
                             channels: stream.channels,
                             frame_number: 0,
                             sample_number: 0,
@@ -170,7 +170,7 @@ impl LpcmSequenceDecoder {
                     .frame_number
                     .checked_add(1)
                     .ok_or(ObuError::Malformed("substream frame counter overflow"))?;
-                let mut frame = audio.decode_lpcm(route.config, route.channels)?;
+                let mut frame = audio.decode_lossless(&route.config, route.channels)?;
                 frame.frame_number = route.frame_number;
                 frame.sample_number += route.sample_number;
                 route.sample_number = next_sample;
@@ -189,3 +189,6 @@ impl LpcmSequenceDecoder {
         Ok(None)
     }
 }
+
+/// Compatibility name for the native lossless sequence decoder.
+pub type LpcmSequenceDecoder = LosslessSequenceDecoder;

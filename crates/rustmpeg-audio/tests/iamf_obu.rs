@@ -632,3 +632,287 @@ fn ffmpeg_generated_iamf_pcm_matches_source_and_external_decoder() {
         cases * FRAMES
     );
 }
+
+fn flac_descriptor(id: u32, samples: u32, metadata: &[u8]) -> Vec<u8> {
+    let mut body = leb(id);
+    body.extend(b"fLaC");
+    body.extend(leb(samples));
+    body.extend([0, 0]);
+    body.extend(metadata);
+    obu(0, &body)
+}
+
+#[test]
+fn iamf_flac_independent_frames_validate_metadata_crc_and_trim() {
+    use rustmpeg_audio::iamf::sequence::LosslessSequenceDecoder;
+    use rustmpeg_audio::{FlacEncoderConfig, encode_flac_to_vec};
+
+    let samples = 480u32;
+    let plane: Vec<_> = (0..samples)
+        .map(|i| i.wrapping_mul(0x9e37_79b9) as i32)
+        .collect();
+    let cfg = FlacEncoderConfig {
+        channels: 1,
+        sample_rate: 48000,
+        bits_per_sample: 32,
+        block_size: samples,
+        compression_level: 1,
+    };
+    let (native, _) = encode_flac_to_vec(&cfg, std::slice::from_ref(&plane)).unwrap();
+    let mut end = 4;
+    loop {
+        let last = native[end] & 0x80 != 0;
+        let length =
+            u32::from_be_bytes([0, native[end + 1], native[end + 2], native[end + 3]]) as usize;
+        end += 4 + length;
+        if last {
+            break;
+        }
+    }
+    let mut metadata = native[4..42].to_vec();
+    metadata[0] = 0x80; // STREAMINFO is the sole metadata block.
+    metadata[16] = (metadata[16] & !0x0e) | 2; // IAMF declares stereo even for mono substreams.
+    let bytes = flac_descriptor(7, samples, &metadata);
+    let descriptor = Obu::parse(&bytes).unwrap().0.flac_config().unwrap();
+    assert_eq!(descriptor.stream_info().channels, 2);
+    assert_eq!(descriptor.stream_info().bits_per_sample, 32);
+    let payload = &native[end..];
+    let audio = AudioFrame {
+        substream_id: 0,
+        trim: Trim { start: 3, end: 2 },
+        payload,
+    };
+    assert_eq!(
+        audio.decode_flac(&descriptor, 1).unwrap().planes,
+        [plane[3..478].to_vec()]
+    );
+    assert!(audio.decode_flac(&descriptor, 2).is_err());
+    let mut damaged = payload.to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        AudioFrame {
+            payload: &damaged,
+            ..audio
+        }
+        .decode_flac(&descriptor, 1),
+        Err(ObuError::Flac(_))
+    ));
+    let mut trailing = payload.to_vec();
+    trailing.extend(payload);
+    assert!(
+        AudioFrame {
+            payload: &trailing,
+            ..audio
+        }
+        .decode_flac(&descriptor, 1)
+        .is_err()
+    );
+    for n in 0..payload.len() {
+        assert!(
+            AudioFrame {
+                payload: &payload[..n],
+                ..audio
+            }
+            .decode_flac(&descriptor, 1)
+            .is_err()
+        );
+    }
+    assert!(
+        AudioFrame {
+            trim: Trim {
+                start: u32::MAX,
+                end: 1
+            },
+            ..audio
+        }
+        .decode_flac(&descriptor, 1)
+        .is_err()
+    );
+    for n in 0..metadata.len() {
+        assert!(
+            Obu::parse(&flac_descriptor(7, samples, &metadata[..n]))
+                .unwrap()
+                .0
+                .flac_config()
+                .is_err()
+        );
+    }
+    assert!(
+        Obu::parse(&flac_descriptor(7, samples + 1, &metadata))
+            .unwrap()
+            .0
+            .flac_config()
+            .is_err()
+    );
+    let mut bad_channels = metadata.clone();
+    bad_channels[16] &= !0x0e;
+    assert!(
+        Obu::parse(&flac_descriptor(7, samples, &bad_channels))
+            .unwrap()
+            .0
+            .flac_config()
+            .is_err()
+    );
+
+    let mut sequence = LosslessSequenceDecoder::new();
+    let push = |s: &mut LosslessSequenceDecoder, bytes: &[u8]| s.push(Obu::parse(bytes).unwrap().0);
+    push(&mut sequence, &obu(0xf8, b"iamf\x00\x00")).unwrap();
+    push(&mut sequence, &bytes).unwrap();
+    push(&mut sequence, &element(1, 7, &[0], 0, 0)).unwrap();
+    let mut body = leb(2);
+    body.extend(leb(3));
+    body.extend(payload);
+    let trimmed = obu((6 << 3) | 2, &body);
+    assert!(push(&mut sequence, &obu(6 << 3, &damaged)).is_err());
+    for i in 0..3 {
+        let result = push(&mut sequence, &trimmed).unwrap().unwrap();
+        assert_eq!(result.frame.frame_number, i);
+        assert_eq!(result.frame.sample_number, i * u64::from(samples) + 3);
+        assert_eq!(result.frame.planes, [plane[3..478].to_vec()]);
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg with IAMF and experimental 32-bit FLAC support"]
+fn ffmpeg_generated_iamf_flac_matches_source_and_external_decoder() {
+    use rustmpeg_audio::iamf::sequence::LosslessSequenceDecoder;
+    use std::{
+        fs,
+        path::PathBuf,
+        process::Command,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("rustmpeg-iamf-flac-{}-{nonce}", std::process::id())),
+    );
+    fs::create_dir(&scratch.0).unwrap();
+    let source = scratch.0.join("source.raw");
+    let container = scratch.0.join("stream.iamf");
+    let decoded = scratch.0.join("decoded.raw");
+    let run = |args: &[&str]| {
+        let result = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "FFmpeg {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let mut cases = 0;
+    const SAMPLES: usize = 480;
+    const FRAMES: usize = 3;
+    for rate in [
+        8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000,
+    ] {
+        for depth in [16, 24, 32] {
+            for channels in [1u8, 2] {
+                let format = format!("s{depth}le");
+                let codec = format!("pcm_{format}");
+                let layout = if channels == 1 { "mono" } else { "stereo" };
+                let element = format!("type=iamf_audio_element:id=1:st=0,layer=ch_layout={layout}");
+                let mix = format!(
+                    "type=iamf_mix_presentation:id=2:stg=0:annotations=en-us=Main,submix=parameter_id=100:parameter_rate={rate}|element=stg=0:parameter_id=101:parameter_rate={rate}:annotations=en-us=Main|layout=sound_system=stereo"
+                );
+                let values: Vec<_> = (0..SAMPLES * FRAMES * usize::from(channels))
+                    .map(|i| (i as u32).wrapping_mul(0x9e37_79b9) as i32 >> (32 - depth))
+                    .collect();
+                let raw: Vec<_> = values
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes()[..depth / 8].to_vec())
+                    .collect();
+                fs::write(&source, &raw).unwrap();
+                run(&[
+                    "-f",
+                    &format,
+                    "-ar",
+                    &rate.to_string(),
+                    "-ac",
+                    &channels.to_string(),
+                    "-i",
+                    source.to_str().unwrap(),
+                    "-c:a",
+                    "flac",
+                    "-strict",
+                    "experimental",
+                    "-bits_per_raw_sample",
+                    &depth.to_string(),
+                    "-frame_size",
+                    "480",
+                    "-ch_mode",
+                    "indep",
+                    "-stream_group",
+                    &element,
+                    "-stream_group",
+                    &mix,
+                    "-f",
+                    "iamf",
+                    container.to_str().unwrap(),
+                ]);
+                run(&[
+                    "-i",
+                    container.to_str().unwrap(),
+                    "-map",
+                    "0:a:0",
+                    "-c:a",
+                    &codec,
+                    "-f",
+                    &format,
+                    decoded.to_str().unwrap(),
+                ]);
+                assert_eq!(
+                    fs::read(&decoded).unwrap(),
+                    raw,
+                    "external {rate} {depth} {channels}"
+                );
+                let stream = fs::read(&container).unwrap();
+                let mut bytes = stream.as_slice();
+                let mut decoder = LosslessSequenceDecoder::new();
+                let mut actual = Vec::new();
+                let mut frames = 0;
+                while !bytes.is_empty() {
+                    let (obu, remainder) = Obu::parse(bytes).unwrap();
+                    bytes = remainder;
+                    if let Some(result) = decoder
+                        .push(obu)
+                        .unwrap_or_else(|error| panic!("{rate} {depth} {channels}: {error}"))
+                    {
+                        let frame = result.frame;
+                        assert_eq!(
+                            (frame.sample_rate, frame.bits_per_sample, frame.channels),
+                            (rate, depth as u8, channels)
+                        );
+                        assert_eq!(frame.frame_number, frames);
+                        assert_eq!(frame.sample_number, frames * SAMPLES as u64);
+                        for i in 0..frame.block_size() {
+                            for plane in &frame.planes {
+                                actual.push(plane[i]);
+                            }
+                        }
+                        frames += 1;
+                    }
+                }
+                assert_eq!(frames, FRAMES as u64);
+                assert_eq!(actual, values, "Rust {rate} {depth} {channels}");
+                cases += 1;
+            }
+        }
+    }
+    println!(
+        "PASS {cases}/66 IAMF FLAC cases; {} exact frames",
+        cases * FRAMES
+    );
+}
