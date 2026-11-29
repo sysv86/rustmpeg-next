@@ -1,140 +1,105 @@
-# License audit — 2026-10-30
+# License audit — 2026-11-29
 
-## JPEG XL normative-data follow-up — 2026-11-29
+Scope: the entire `rustmpeg-next` workspace (all 8 crates, 236 Rust source
+files, manifests, lockfile, tests, fixtures, and 138-package dependency graph),
+plus a cross-repository clean-room provenance comparison against 10 upstream
+reference repositories (`FFmpeg`, `OpenVVC`, `VVdeC`, `libjxl`, `jxl-oxide`,
+`libopus`, `Symphonia`, `libFLAC`, `OpenAPV`, and `liblc3`).
 
-The current JPEG XL work adds only the RFC 7932 Section 8 / Appendix A/B
-normative Brotli data, not an external implementation. The IETF Trust's
-corrected TLP 5.0 Section 4 and Code Components 3.0 list cover the extracted
-tables under the Revised BSD license (BSD-3-Clause). Copyright, full applicable
-notice, source and SHA-256/CRC-32 provenance are recorded in `THIRD_PARTY.md`,
-`NOTICE`, and `crates/rustmpeg-image/src/jxl/brotli_data/LICENSE`.
-
-The follow-up `python3 scripts/check-licenses.py` run passed for 138 packages,
-204 Rust SPDX headers and all three normative-data SHA-256 checks. No dependency
-or package license expression changed. This is an engineering provenance review;
-the original historical audit below is retained as a dated record.
-
-Scope: the entire `rustmpeg-next` workspace (source, manifests, lockfile, tests,
-fixtures, and dependency graph).
-
-Verdict: **no license violations found**. All dependencies are permissive; no
-GPL, LGPL, AGPL, MPL, SSPL, BUSL, or CDLA code is present. The third-party source
-is VTM 24.0 (BSD-3-Clause), dav2d conformance data (BSD-2-Clause), the normative
-LC3 tables from liblc3 (Apache-2.0), OpenEXR 3.5.2 `OpenEXRCore` algorithms and
-tables (BSD-3-Clause), and one OpenAPV APV conformance vector (BSD-3-Clause), all
-recorded in `THIRD_PARTY.md`.
+Verdict: **zero poisonous / copyleft code found**. All 138 cargo packages are
+permissive; no GPL, LGPL, AGPL, MPL, SSPL, BUSL, or CDLA code or dependency is
+present anywhere in the repository. Zero source code from `FFmpeg` (LGPL/GPL),
+`OpenVVC` (LGPL), or `Symphonia` (MPL-2.0) was found across any crate. All
+permissive third-party derivations identified during the audit are recorded with
+attribution in [`THIRD_PARTY.md`](../THIRD_PARTY.md) and [`NOTICE`](../NOTICE).
 
 This is an engineering audit, not legal advice.
 
 ## Method
 
-1. `cargo metadata --format-version 1` for every package and license expression.
-2. `scripts/check-licenses.py`: SPDX-expression evaluation against the allowlist,
-   plus a hard rejection of copyleft/data-license tokens.
-3. `Cargo.lock` inspection for native build tooling (`cc`, `cmake`, `bindgen`,
+1. `cargo metadata --format-version 1` and `python3 scripts/check-licenses.py`:
+   SPDX-expression evaluation against the allowlist across all 138 packages,
+   all 8 workspace crates (`ROOT_PACKAGES`), all 236 Rust source file
+   SPDX headers, and all 3 RFC 7932 Brotli normative-data SHA-256 checksums.
+2. `Cargo.lock` inspection for native build tooling (`cc`, `cmake`, `bindgen`,
    `nasm`) and known C/assembly crates (`ring`, `rustls`, `quinn`).
-4. Source scan for copied-code markers, GPL/LGPL/AGPL text, and undocumented
-   derivation (`ported from`, `adapted from`, `Copyright (c)`).
-5. Automated scan of every Rust source file for an approved SPDX header, plus
-   review of `THIRD_PARTY.md`, `NOTICE`, and `LICENSE`.
+3. Forensic cross-repository comparison (comment n-grams, token shingles,
+   identifier patterns, constant/table matching, and manual code review) against
+   cloned upstream repositories:
+   - `rustmpeg-video` (`vvc/`, `apv/`, `av2/`) vs. `FFmpeg`, `OpenVVC`, `VVdeC`, `OpenAPV`;
+   - `rustmpeg-image` (`jxl/`, `exr/`) vs. `libjxl`, `jxl-oxide`, `FFmpeg`;
+   - `rustmpeg-audio` (`opus/`, `flac/`, `lc3/`, `iamf/`, `pcm/`) vs. `FFmpeg`, `libopus`, `libFLAC`, `Symphonia`, `liblc3`;
+   - `rustmpeg-format`, `rustmpeg-core`, `rustmpeg-vulkan`, `rustmpeg-cli`, `rustmpeg` vs. `FFmpeg`, `Symphonia`.
 
 ## Results
 
-### Dependencies
+### Dependencies and workspace manifests
 
-- 137 cargo packages after cleanup.
+- **138** cargo packages in `cargo metadata` (8 workspace crates + 130 external crates).
 - License expressions are all permissive combinations of Apache-2.0, MIT,
   BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unlicense, and Unicode-3.0.
-- No package offers only GPL/LGPL/AGPL/MPL/CDLA; no such token remains in any
-  expression.
+- No package offers GPL/LGPL/AGPL/MPL/SSPL/BUSL/CDLA; no forbidden token
+  appears anywhere in the dependency graph.
 - `Cargo.lock` contains no `cc`, `cmake`, `bindgen`, `nasm`, `ring`, `rustls`,
   `quinn`, or `webpki-root-certs`.
 - The GPU stack is pure Rust: `wgpu` (safe Vulkan bindings) with `naga` (runtime
-  WGSL parsing and validation). Shaders are compiled at runtime, so no shader
-  compiler or C/C++ toolchain is required. `ash` and `gpu-allocator` are not direct
-  dependencies; `wgpu-hal` pulls them transitively, with no native build step.
-- All seven workspace crates declare `publish = false`. Five inherit the workspace
-  `Apache-2.0`; `rustmpeg-video` declares
-  `Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause` because it contains VTM-derived
-  (BSD-3-Clause) and dav2d-derived (BSD-2-Clause) source, and `rustmpeg-image`
-  declares `Apache-2.0 AND BSD-3-Clause` because its OpenEXR module contains
-  OpenEXRCore-derived material.
+  WGSL parsing and validation). `ash` and `gpu-allocator` are transitive through
+  `wgpu-hal` with no native C/C++ build step.
+- All **8** workspace crates inherit `publish = true` from the root `Cargo.toml`.
+  Five crates (`rustmpeg`, `rustmpeg-cli`, `rustmpeg-core`, `rustmpeg-format`,
+  `rustmpeg-vulkan`) declare `Apache-2.0`; `rustmpeg-audio` and `rustmpeg-image`
+  declare `Apache-2.0 AND BSD-3-Clause`; `rustmpeg-video` declares
+  `Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause`.
 
 ### Source in the repository
 
 | Component | Origin | License | Status |
 | :-- | :-- | :-- | :-- |
-| rustmpeg-core | Original | Apache-2.0 | `no_std` + alloc, no third-party code |
-| VVC module | VTM 24.0 algorithms and tables, original Rust implementation | BSD-3-Clause | Recorded in `THIRD_PARTY.md`, SPDX per file |
-| AV2 foundation | Original Rust + dav2d conformance details | Apache-2.0 + BSD-2-Clause | SPDX per file; dav2d recorded in `THIRD_PARTY.md` |
-| Opus SILK tables | RFC 6716 Appendix A / `rusty-opus` table arrangement | BSD-3-Clause | Tables only; decoder algorithms original, no libopus source |
-| FLAC decoder | RFC 9639 | Original, Apache-2.0 | No libFLAC source |
-| Opus packet/range layer | RFC 6716 / RFC 7845 | Original, Apache-2.0 | No libopus source |
-| LC3 decoder | Bluetooth LC3 v1.0.1 algorithms, liblc3 normative tables | Apache-2.0 | Tables attributed in `THIRD_PARTY.md`, SPDX per file |
-| LC3 encoder | Bluetooth LC3 v1.0.1 algorithms, liblc3 normative tables | Apache-2.0 | Tables attributed in `THIRD_PARTY.md`, SPDX per file |
-| OpenEXR codec | OpenEXR 3.5.2 OpenEXRCore algorithms and tables, Rust implementation | Apache-2.0 + BSD-3-Clause | Recorded in `THIRD_PARTY.md`, SPDX per file; `deflate.rs` independent RFC 1950/1951 |
-| EBML / Matroska demuxer and muxer | RFC 8794 / RFC 9559 | Original, Apache-2.0 | No libebml or FFmpeg source |
-| ISOBMFF / CMAF reader and writers | ISO/IEC 14496-12, CMAF | Original, Apache-2.0 | No Bento4, MP4Box, or FFmpeg source |
-| APV encoder and decoder | RFC 9924 | Original, Apache-2.0 | No OpenAPV or FFmpeg source copied |
-| APV conformance vector | OpenAPV `test/bitstream/qp_F.apv` | BSD-3-Clause | Test data only; recorded in `THIRD_PARTY.md` and `NOTICE` |
-| Vulkan Compute | Vulkan specification, WGSL | Original, Apache-2.0 | `wgpu`/`naga` are permissive dependencies; no C/C++ |
-| Test fixtures | Generated media data | N/A | Not code; generated by FFmpeg/flac/libopus/liblc3 as oracles |
-| Everything else | Original | Apache-2.0 | SPDX header on every `.rs` file |
+| `rustmpeg` (facade) & `rustmpeg-cli` | Original | Apache-2.0 | Verified clean |
+| `rustmpeg-core` | Original (`no_std` + `alloc`) | Apache-2.0 | Verified clean |
+| `rustmpeg-format` (EBML, Matroska/WebM, ISOBMFF/CMAF, `vvcC`) | Original (RFC 8794/9559, ISO/IEC 14496-12/15) | Apache-2.0 | Verified clean vs. FFmpeg & Symphonia |
+| `rustmpeg-vulkan` (WGSL kernels, scheduler) | Original (Vulkan / WGSL) | Apache-2.0 | Verified clean vs. FFmpeg & Symphonia |
+| VVC module (`rustmpeg-video/src/vvc/`) | VTM 24.0 algorithms & tables + original Rust (`bits.rs`, `scaling_list.rs`, `wp_vb.rs`) | Apache-2.0 + BSD-3-Clause | Verified clean vs. FFmpeg/OpenVVC/VVdeC; recorded in `THIRD_PARTY.md` |
+| AV2 encoder & decoder (`rustmpeg-video/src/av2/`) | Original Rust + `dav2d` conformance data/tables (VideoLAN, dav2d authors, Two Orioles, LLC) | Apache-2.0 + BSD-2-Clause | Verified clean vs. FFmpeg; recorded in `THIRD_PARTY.md` |
+| APV encoder & decoder (`rustmpeg-video/src/apv/`) | Original (RFC 9924) | Apache-2.0 | Verified clean vs. FFmpeg & OpenAPV |
+| APV conformance vector (`tests/data/apv/qp_F.apv`) | OpenAPV `test/bitstream/qp_F.apv` | BSD-3-Clause | Test data only; recorded in `THIRD_PARTY.md` & `NOTICE` |
+| JPEG XL (`rustmpeg-image/src/jxl/`) | Original Rust + `jxl-oxide` portions + `libjxl` tables/spline budget + RFC 7932 Brotli data | Apache-2.0 + BSD-3-Clause | Verified clean vs. FFmpeg; `jxl-oxide`, `libjxl`, RFC 7932 recorded in `THIRD_PARTY.md` |
+| OpenEXR (`rustmpeg-image/src/exr/`) | OpenEXR 3.5.2 `OpenEXRCore` algorithms/tables + independent RFC 1950/1951 `deflate.rs` | Apache-2.0 + BSD-3-Clause | Verified clean vs. FFmpeg; recorded in `THIRD_PARTY.md` |
+| FLAC encoder & decoder (`rustmpeg-audio/src/flac/`) | Original (RFC 9639 / RFC 3533) | Apache-2.0 | Verified clean vs. FFmpeg, libFLAC & Symphonia |
+| Opus SILK & CELT algorithms (`rustmpeg-audio/src/opus/`) | Original (RFC 6716); `RangeEncoder`, `SilkPacketDecoder`, `SilkNbEncoder`, CELT primitives | Apache-2.0 | Verified clean vs. FFmpeg & libopus algorithms |
+| Opus SILK/CELT tables & defs (`silk/{tables*,define,structs}.rs`, `celt/mode_data.rs`) | RFC 6716 Appendix A / `libopus` / `rusty-opus` | Apache-2.0 + BSD-3-Clause | Recorded in `THIRD_PARTY.md` with full BSD-3-Clause notice |
+| LC3 & LC3plus (`rustmpeg-audio/src/lc3/`) | `liblc3` normative tables & decoder portions (`spec/sns/tns/ltpf.rs`); original encoder (`enc*.rs`) & `plus.rs` | Apache-2.0 | Recorded in `THIRD_PARTY.md` & per-file Google LLC notices |
+| IAMF, LPCM, procedural synth (`rustmpeg-audio/src/{iamf*,pcm/,synth.rs}`) | Original (IAMF v2.0.0) | Apache-2.0 | Verified clean vs. FFmpeg |
+| Test fixtures (`crates/*/tests/data/`) | Generated media data (except OpenAPV vector) | N/A | Non-code oracle outputs |
 
-No FFmpeg, libav*, or GStreamer code is included. FFmpeg, libopus, libFLAC, and
-liblc3 were used only as external black-box oracles for generated fixtures.
+### Per-file SPDX summary
 
-### Per-file licensing
+- **236** Rust source files checked under `crates/`:
+  - **162** files: `Apache-2.0`
+  - **45** files: `Apache-2.0 AND BSD-2-Clause`
+  - **29** files: `Apache-2.0 AND BSD-3-Clause`
 
-- 197 Rust source files have SPDX headers.
-- VVC files containing VTM-derived algorithms or tables use
-  `Apache-2.0 AND BSD-3-Clause`.
-- AV2 files containing dav2d-derived conformance data use
-  `Apache-2.0 AND BSD-2-Clause`.
-- OpenEXR files containing OpenEXRCore-derived algorithms or tables use
-  `Apache-2.0 AND BSD-3-Clause`; `exr/deflate.rs` stays `Apache-2.0`.
-- All other Rust files use `Apache-2.0`.
-- The BSD-3-Clause (VTM, OpenEXRCore) and BSD-2-Clause (dav2d) notices are
-  reproduced in `THIRD_PARTY.md` and referenced from `NOTICE`.
+## Fixes applied during the 2026-11-29 audit
 
-## Fixes applied during the audit
-
-1. **Removed `quinn`.** It was unused and pulled `ring` (C/assembly build),
-   `rustls`, and `webpki-root-certs` (CDLA-Permissive-2.0). This removed the only
-   native build step and the only non-allowlisted data license.
-2. **Added SPDX headers** to every Rust source file, including the correct
-   combined expression for VTM-derived VVC files.
-3. **Normalized VTM copyright years** to `2010-2020`, matching VTM's `COPYING`.
-4. **Added `LICENSING.md`** (single permissive license surface, no CLA, no GPL/LGPL build).
-5. **Added `scripts/check-licenses.py`** so the audit is repeatable.
-6. **Updated** `AGENTS.md`, `README.md`, `THIRD_PARTY.md`, and `NOTES.md`.
-7. **Normalized VVC provenance** to VTM 24.0 as the sole third-party source and
-   removed repository-specific attribution from the docs and per-file headers.
-
-## Residual risk
-
-- The VVC module contains VTM-derived code under BSD-3-Clause. This is compatible
-  with Apache-2.0 when the notice is retained; it is not a violation. A strictly
-  Apache-2.0-only VVC implementation would require an independent rewrite of
-  roughly 8.5k lines, which was not attempted because it would risk correctness
-  for no licensing benefit.
-- The OpenEXR module contains OpenEXRCore-derived code under BSD-3-Clause. This is
-  compatible with Apache-2.0 when the notice is retained; it is not a violation.
-  The module is explicitly not described as clean-room.
-- The LC3 encoder and decoder contain normative tables transcribed from liblc3
-  (Apache-2.0), which is compatible with the project license; attribution is
-  retained in `THIRD_PARTY.md` and the per-file headers.
-- Test fixtures are generated data. They are not derived from the source of the
-  tools that produced them and do not inherit those tools' licenses. The single
-  exception is the OpenAPV `qp_F.apv` vector, which is third-party BSD-3-Clause
-  data and keeps its attribution.
-- Opus and FLAC are implemented from the RFCs; no copyleft reference code was
-  consulted or copied. Test-only Ogg parsing and the test range encoder are
-  original, RFC-based code.
-- Vulkan Compute is implemented from the Vulkan specification and WGSL. No Vulkan
-  sample code was copied; every shader is compiled at runtime from source in this
-  repository.
-- No CLA exists. Contributions are accepted under Apache-2.0 (inbound = outbound).
+1. **Attributed `jxl-oxide` (MIT OR Apache-2.0) and `libjxl` (BSD-3-Clause)** in
+   `THIRD_PARTY.md`, `NOTICE`, `LICENSING.md`, `Licenses/README.md`, `AGENTS.md`,
+   and `crates/rustmpeg-image/src/jxl/*.rs` headers; removed inaccurate
+   "clean-room" claims on derived JXL/EXR files.
+2. **Expanded `liblc3` (Apache-2.0) attribution** to cover the four derived LC3
+   decoder files (`spec.rs`, `sns.rs`, `tns.rs`, `ltpf.rs`) alongside the
+   normative tables.
+3. **Completed `dav2d` (BSD-2-Clause) attribution** with `Two Orioles, LLC` and
+   expanded scope to include `av2/dec/`.
+4. **Completed Opus SILK BSD-3-Clause attribution** (`silk/structs.rs`,
+   `silk/define.rs`, and full BSD-3-Clause license text in `THIRD_PARTY.md`).
+5. **Normalized VTM copyright years** to `2010-2020` in
+   `vvc/{inter,lfnst,predict,transform}.rs` and removed over-tagged
+   `BSD-3-Clause` SPDX headers from original VVC example wrappers.
+6. **Hardened `AGENTS.md` and `LICENSING.md`** to strictly prohibit reading
+   source code from FFmpeg or any copyleft/poisonous repository during
+   development (with an immediate session-stop rule).
+7. **Updated `scripts/check-licenses.py`** so all 8 workspace crates (including
+   `rustmpeg` and `rustmpeg-cli`) are validated in `ROOT_PACKAGES`.
 
 ## Reproduce
 

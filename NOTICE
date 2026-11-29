@@ -17,25 +17,35 @@ Portions of the VVC implementation are derived from the VVC reference software
 VTM (https://vcgit.hhi.fraunhofer.de/jvet/VVCSoftware_VTM),
 Copyright (c) 2010-2020 ITU/ISO/IEC, BSD 3-Clause License.
 
-Portions of the AV2 encoder implementation are derived from dav2d
+Portions of the AV2 encoder and decoder implementation are derived from dav2d
 (https://code.videolan.org/videolan/dav2d),
-Copyright (c) 2018-2026, VideoLAN and dav2d authors, BSD 2-Clause License.
+Copyright (c) 2018-2026, VideoLAN and dav2d authors, and
+Copyright (c) 2018-2026, Two Orioles, LLC, BSD 2-Clause License.
 
-The SILK constant tables in the Opus decoder are normative data from RFC 6716
-Appendix A, cross-checked against the BSD-3-Clause `rusty-opus` implementation.
+The SILK constant tables and descriptor definitions in
+`crates/rustmpeg-audio/src/opus/silk/{tables.rs,tables_nlsf.rs,define.rs,structs.rs}`
+are derived from RFC 6716 Appendix A, `libopus`, and `rusty-opus`,
+Copyright (c) 2006-2011 Skype Limited, IETF Trust, and the Opus authors,
+BSD 3-Clause License.
 
 The CELT mode data in `crates/rustmpeg-audio/src/opus/celt/mode_data.rs`
 consists of isolated numeric tables from RFC 6716 Appendix A, under the
 BSD-3-Clause license. The original copyright and full license notice are
 retained in that file.
 
-The normative LC3 tables in the LC3 encoder and decoder are transcribed from
-liblc3 (https://github.com/google/liblc3), Copyright 2022 Google LLC,
+The normative LC3 tables (`tables.rs`, `enc_tables.rs`) and portions of the LC3
+decoder (`spec.rs`, `sns.rs`, `tns.rs`, `ltpf.rs`) are derived from liblc3
+(https://github.com/google/liblc3), Copyright 2022 Google LLC,
 Apache License 2.0.
 
 Portions of the OpenEXR codec are derived from OpenEXR 3.5.2 OpenEXRCore
 (https://github.com/AcademySoftwareFoundation/openexr),
 Copyright (c) Contributors to the OpenEXR Project, BSD 3-Clause License.
+
+Portions of the JPEG XL module (`crates/rustmpeg-image/src/jxl/`) are derived
+from jxl-oxide (https://github.com/tirr-c/jxl-oxide), Copyright (c) Wonwoo Choi,
+MIT OR Apache-2.0, and libjxl (https://github.com/libjxl/libjxl),
+Copyright (c) the JPEG XL Project Authors, BSD 3-Clause License.
 
 The APV decoder conformance vector
 `crates/rustmpeg-video/tests/data/apv/qp_F.apv` is from OpenAPV

@@ -17,20 +17,30 @@ Only permissive third-party code is included, and every component is recorded in
 
 - **VTM 24.0** (BSD-3-Clause, © 2010-2020 ITU/ISO/IEC) — VVC algorithms, transforms,
   LFNST tables, residual coding, and high-level syntax used by the VVC module.
-- **dav2d** (BSD-2-Clause, © 2018-2026 VideoLAN and dav2d authors) — AV2
-  conformance data, coefficient CDFs, quantiser and transform details used by the
-  AV2 encoder module.
-- **liblc3** (Apache-2.0, Copyright 2022 Google LLC) — the normative LC3 tables in
-  `tables.rs` and `enc_tables.rs`, transcribed into the LC3 encoder and decoder.
+- **dav2d** (BSD-2-Clause, © 2018-2026 VideoLAN, dav2d authors, and Two Orioles,
+  LLC) — AV2 conformance data, coefficient CDFs, GDF/Wiener tables, quantiser and
+  transform details used by the AV2 encoder and decoder modules.
+- **liblc3** (Apache-2.0, Copyright 2022 Google LLC) — normative LC3 tables in
+  `tables.rs` and `enc_tables.rs`, and portions of the LC3 decoder
+  (`spec.rs`, `sns.rs`, `tns.rs`, `ltpf.rs`).
 - **OpenEXR 3.5.2 OpenEXRCore** (BSD-3-Clause, © Contributors to the OpenEXR
   Project) — container/chunk layout, validation limits, DWA classification rules
   and perceptual tables, DCT constants, B44 conversion rules, PIZ/Huffman
   conventions, and the Zstd-EXR container used by `crates/rustmpeg-image/src/exr/`.
+- **jxl-oxide** (MIT OR Apache-2.0, Copyright Wonwoo Choi) — JPEG XL bitstream,
+  header, entropy, modular, VarDCT, and decoder helpers in
+  `crates/rustmpeg-image/src/jxl/`.
+- **libjxl** (BSD-3-Clause, © the JPEG XL Project Authors) — JPEG XL DCT/AFV
+  transform tables (`vardct.rs`) and spline area-budget validation (`decoder.rs`).
 - **RFC 7932** (BSD-3-Clause, Copyright 2016 IETF Trust and authors) — normative
   Brotli dictionary and transform data only; independently implemented decoder.
   See `THIRD_PARTY.md` for provenance, checksums, and the applicable license.
-- **RFC 6716 Appendix A** (BSD-3-Clause) — normative SILK and CELT numeric
-  tables only; see `THIRD_PARTY.md` and the retained CELT data notice.
+- **RFC 6716 Appendix A / `libopus` / `rusty-opus`** (BSD-3-Clause) — normative
+  SILK/CELT numeric tables and SILK constant/descriptor definitions
+  (`silk/{tables,tables_nlsf,define,structs}.rs`, `celt/mode_data.rs`); see
+  `THIRD_PARTY.md` and the retained CELT data notice.
+- **OpenAPV** (BSD-3-Clause, Copyright 2022 Samsung Electronics Co., Ltd.) —
+  single APV conformance test vector `crates/rustmpeg-video/tests/data/apv/qp_F.apv`.
 
 No FFmpeg, libav*, GStreamer, libopus, or libFLAC source is included. FFmpeg,
 libopus, libFLAC, and liblc3 are used only as external behavioral oracles for
@@ -47,7 +57,8 @@ because that package contains VTM-derived (BSD-3-Clause) source; its AV2 files
 that contain dav2d-derived data carry `Apache-2.0 AND BSD-2-Clause` SPDX headers.
 `crates/rustmpeg-image` declares `license = "Apache-2.0 AND BSD-3-Clause"`
 because its OpenEXR module contains OpenEXRCore-derived material and its JPEG XL
-metadata decoder includes RFC 7932 normative data (both BSD-3-Clause).
+module includes `libjxl`-derived tables/logic and RFC 7932 normative data
+(all BSD-3-Clause), alongside `jxl-oxide` portions (MIT OR Apache-2.0).
 `crates/rustmpeg-audio` declares `license = "Apache-2.0 AND BSD-3-Clause"`
 because it includes attributed RFC 6716 SILK and CELT normative tables.
 The BSD notices are reproduced in `THIRD_PARTY.md`. This is a description of the
@@ -78,8 +89,9 @@ C/assembly.
 
 1. Keep the SPDX header on every source file current.
 2. Record new third-party code in `THIRD_PARTY.md` before merging.
-3. Do not copy or transcribe code from copyleft or unlisted sources. Reading
-   FFmpeg source to understand behavior is allowed; copying is not.
+3. Do not read, inspect, copy, or transcribe source code from FFmpeg, libav*,
+   GStreamer, OpenVVC, Symphonia, or any other copyleft/poisonous source during
+   development (see `AGENTS.md`).
 4. Do not add a dependency without checking its license and build script.
 5. Run the audit before publishing:
 

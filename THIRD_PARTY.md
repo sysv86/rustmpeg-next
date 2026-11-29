@@ -1,12 +1,15 @@
 # Third-party code and licenses
 
-`rustmpeg-next` is licensed under Apache-2.0. Included third-party source is
-limited to the VTM 24.0 reference software (BSD-3-Clause), dav2d conformance data
-(BSD-2-Clause), the normative LC3 tables from liblc3 (Apache-2.0), OpenEXR 3.5.2
-`OpenEXRCore` algorithms and tables (BSD-3-Clause), one OpenAPV conformance
-test vector (BSD-3-Clause), and normative RFC 7932 Brotli dictionary data
-(BSD-3-Clause). Those portions remain under their
-original licenses; the project license does not override their terms.
+`rustmpeg-next` is licensed under Apache-2.0. Included third-party material is
+limited to the VTM 24.0 reference software (BSD-3-Clause), `dav2d` conformance
+data (BSD-2-Clause), `liblc3` normative tables and decoder portions
+(Apache-2.0), OpenEXR 3.5.2 `OpenEXRCore` algorithms and tables (BSD-3-Clause),
+`jxl-oxide` JPEG XL decoder portions (MIT OR Apache-2.0), `libjxl` transform
+tables and spline budget logic (BSD-3-Clause), normative RFC 7932 Brotli
+dictionary data (BSD-3-Clause), RFC 6716 Appendix A / `libopus` / `rusty-opus`
+Opus SILK and CELT normative tables and definitions (BSD-3-Clause), and one
+OpenAPV conformance test vector (BSD-3-Clause). Those portions remain under
+their original licenses; the project license does not override their terms.
 
 Standalone copies of the license texts are mirrored in [`Licenses/`](Licenses/).
 This file, [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`LICENSING.md`](LICENSING.md)
@@ -75,9 +78,10 @@ THE POSSIBILITY OF SUCH DAMAGE.
   codebooks and MPVQ offsets, TNS CDFs, LTPF coefficient tables) and
   `crates/rustmpeg-audio/src/lc3/enc_tables.rs` (the `ac_spec_bits`,
   `ac_tns_order_bits`, and `ac_tns_coef_bits` estimates and the LTPF resampler
-  tables) are transcribed from liblc3's `src/tables.c`. The encoder and decoder
-  algorithms in `crates/rustmpeg-audio/src/lc3/` are an independent Rust
-  implementation of Bluetooth LC3 v1.0.1 and do not copy liblc3 source code.
+  tables) are transcribed from liblc3's `src/tables.c`, and portions of the LC3
+  decoder (`crates/rustmpeg-audio/src/lc3/{spec,sns,tns,ltpf}.rs`) derive from
+  liblc3's `src/{spec,sns,tns,ltpf}.c`. The LC3 encoder (`enc*.rs`) and LC3plus
+  primitives (`plus.rs`) are independent Rust implementations.
   liblc3 is also used as a black-box oracle to generate the conformance fixtures
   under `crates/rustmpeg-audio/tests/data/lc3/` and to validate the encoder's
   output streams.
@@ -115,16 +119,17 @@ tools. The exception is `crates/rustmpeg-video/tests/data/apv/qp_F.apv`, which i
 conformance test vector copied from OpenAPV and stays under BSD-3-Clause with the
 notice below.
 
-## Opus SILK normative tables
+## Opus SILK normative tables and definitions
 
-- Sources: RFC 6716 Appendix A (normative tables), cross-checked against the
-  `rusty-opus` pure-Rust implementation for table arrangement.
-- Copyright: IETF Trust and the Opus authors; `rusty-opus` contributors.
+- Sources: RFC 6716 Appendix A (normative tables), `libopus` (`silk/define.h`,
+  `silk/pitch_est_defines.h`, `silk/structs.h`), and `rusty-opus` table layout.
+- Copyright: Copyright (c) 2006-2011 Skype Limited, IETF Trust, the Opus authors,
+  and `rusty-opus` contributors.
 - License: BSD 3-Clause
-- Scope: the SILK constant tables in
-  `crates/rustmpeg-audio/src/opus/silk/tables*.rs` and `define.rs` are normative
-  RFC 6716 data. The decoder algorithms are original Rust code implemented from
-  the RFC; no libopus C source is copied or linked.
+- Scope: the SILK constant tables and descriptor definitions in
+  `crates/rustmpeg-audio/src/opus/silk/{tables.rs,tables_nlsf.rs,define.rs,structs.rs}`.
+  The SILK decoder and encoder algorithms are independent Rust code implemented
+  from RFC 6716; no `libopus` algorithm C source is copied or linked.
 
 ## Opus CELT normative mode data
 
@@ -137,6 +142,91 @@ notice below.
   means, time-frequency selections and mode allocation caps. No reference
   algorithm code is included. Newly written arithmetic and synthesis code
   is independently implemented in Rust.
+
+```text
+Copyright 1994-2011 IETF Trust, Xiph.Org, Skype Limited, Octasic,
+                    Jean-Marc Valin, Timothy B. Terriberry,
+                    CSIRO, Gregory Maxwell, Mark Borgerding,
+                    Erik de Castro Lopo
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+  notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+  notice, this list of conditions and the following disclaimer in the
+  documentation and/or other materials provided with the distribution.
+
+- Neither the name of Internet Society, IETF or IETF Trust, nor the
+  names of specific contributors, may be used to endorse or promote
+  products derived from this software without specific prior written
+  permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## jxl-oxide — Pure-Rust JPEG XL decoder
+
+- Source: <https://github.com/tirr-c/jxl-oxide>
+- Copyright (c) Wonwoo Choi
+- License: MIT OR Apache-2.0 (used under Apache-2.0; full text in [`LICENSE`](LICENSE))
+- Scope: portions of `crates/rustmpeg-image/src/jxl/{bits.rs,headers.rs,entropy.rs,modular.rs,vardct.rs,decoder.rs}`
+  (bitstream helpers, ICC header prediction, two-level prefix and rANS alias-table
+  builders, `SelfCorrectingPredictor`, `Squeeze` defaults, VarDCT transform/dequant
+  helpers, EPF/Bradford constants, and `XorShift128Plus`).
+
+## libjxl — JPEG XL reference implementation
+
+- Source: <https://github.com/libjxl/libjxl>
+- Copyright (c) the JPEG XL Project Authors
+- License: BSD 3-Clause
+- Scope: DCT/AFV transform basis tables (`SEC_HALF_*`, `AFV_BASIS`) in
+  `crates/rustmpeg-image/src/jxl/vardct.rs` and spline area-budget DoS validation
+  in `crates/rustmpeg-image/src/jxl/decoder.rs`.
+
+```text
+Copyright (c) the JPEG XL Project Authors. All rights reserved.
+
+Use of this source code is governed by a BSD-style license:
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## Brotli normative dictionary data
 
@@ -246,16 +336,17 @@ POSSIBILITY OF SUCH DAMAGE.
 ## dav2d — AV2 reference decoder
 
 - Source: <https://code.videolan.org/videolan/dav2d>
-- Copyright (c) 2018-2026, VideoLAN and dav2d authors
+- Copyright (c) 2018-2026, VideoLAN and dav2d authors; Copyright (c) 2018-2026, Two Orioles, LLC
 - License: BSD 2-Clause
-- Scope: the AV2 encoder conformance work in `crates/rustmpeg-video/src/av2/`
-  reuses coefficient CDF values, entropy/coefficient syntax details,
+- Scope: the AV2 encoder and decoder conformance work in
+  `crates/rustmpeg-video/src/av2/` (including `av2/dec/`) reuses coefficient CDF
+  values, GDF/Wiener tables, entropy/coefficient syntax details,
   quantiser/dequantiser tables, transform restrictions, and block/header ordering
-  documented by dav2d. The encoder remains an independent Rust implementation; no
-  C source is compiled or linked.
+  documented by dav2d. No C source is compiled or linked.
 
 ```text
 Copyright © 2018-2026, VideoLAN and dav2d authors
+Copyright © 2018-2026, Two Orioles, LLC
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -282,16 +373,19 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## External oracles (not included)
 
-- **FFmpeg** — behavioral oracle for codec validation; no source included.
-- **libopus / opus-tools** — Opus fixtures and packet-boundary checks; no source
-  included.
+- **FFmpeg** — external black-box behavioral oracle for codec and container
+  validation (including APV, FLAC, Matroska, ISOBMFF, IAMF); no source included.
+- **VTM 24.0 / VVdeC 3.3** — external VVC decoder oracles (`DecoderApp`, `vvdecapp`).
+- **dav2d / AVM (`avmenc`)** — external AV2 decoder/encoder oracles.
+- **libjxl (`cjxl` / `djxl`) & `brotli`** — external JPEG XL / Brotli black-box oracles.
+- **OpenEXR 3.5.2 (`exrinfo` / `OpenEXRCore`)** — external OpenEXR validation oracle.
+- **libopus / opus-tools** — Opus fixtures and SILK final-range / packet checks;
+  no algorithm source included.
 - **flac / libFLAC** — FLAC fixtures and reference PCM; no source included.
-- **liblc3 / elc3 / dlc3** — LC3 conformance fixtures and reference PCM; only the
-  normative tables are transcribed (see above), no source is compiled or linked.
+- **liblc3 / `elc3` / `dlc3`** — LC3 conformance fixtures and reference PCM; no C
+  source is compiled or linked.
 - **OpenAPV** — APV decoder conformance vectors; one committed vector (see above),
   no source compiled or linked.
-- **FFmpeg APV decoder** — bit-exactness oracle for the in-tree decoder; no source
-  included.
 
 These tools are not linked or vendored. Their output is test data, not code.
 
