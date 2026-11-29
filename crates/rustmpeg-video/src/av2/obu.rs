@@ -282,7 +282,8 @@ pub fn write_seq_hdr(hdr: &SequenceHeader, pb: &mut PutBits) {
     };
     pb.put_vlc(layout_idx);
 
-    // AV2 Spec Table 6.4: bit_depth_idc = 0 (10-bit, hbd=1), 1 (8-bit, hbd=0), 2 (12-bit, hbd=2)
+    // AV2 v1.0.0 Table 6.3: bit_depth_idc 0 = 10-bit, 1 = 8-bit.
+    // Value 2 is retained only for the existing experimental draft 12-bit path.
     let coded_hbd = if hdr.hbd < 2 { hdr.hbd ^ 1 } else { hdr.hbd };
     pb.put_vlc(coded_hbd as u32);
 
@@ -680,9 +681,11 @@ fn write_wienerns_frame_filter(
     } else {
         (18, 3)
     };
-    // One class. Group 0 (zeros, no reference filter) is not the predicted
-    // group, so one group bit selects it.
-    pb.put_bit(1);
+    // With no reference filters, chroma has only group 0. Luma can also
+    // select a translated PC Wiener filter, so it signals the alternate.
+    if plane == 0 {
+        pb.put_bit(1);
+    }
     // exact_match_mask = 0.
     pb.put_bit(0);
     let mut subset = 0usize;
@@ -690,9 +693,11 @@ fn write_wienerns_frame_filter(
         pb.put_bit(1);
         subset = s + 1;
     }
-    // dav2d's frame-filter parser does not consume `wiener_ns_uv_sym`
-    // (src/obu.c, "FIXME read sym bit"); it always codes every present
-    // coefficient, so the encoder does the same.
+    // §5.20.10.6: chroma subsets above zero signal symmetry. Code all
+    // present coefficients independently (wiener_ns_uv_sym = 0).
+    if plane > 0 && subset > 0 {
+        pb.put_bit(0);
+    }
     let present: &[bool] = if plane == 0 {
         &WIENER_NS_TAPS_PRESENT_Y[subset]
     } else {
@@ -1228,10 +1233,8 @@ pub fn write_frame_hdr(
                                 };
                                 pb.put_bits(n, ns.refidx as u32);
                             }
-                        } else {
-                            // dav2d reads `num_filter_classes_idx` for chroma as
-                            // well even though AVM `max_num_classes` is 1 there;
-                            // signalling it keeps the dav2d oracle in sync.
+                        } else if p == 0 {
+                            // §5.18.7.11: only luma signals the class count.
                             pb.put_bits(3, ns.num_classes_idx as u32);
                         }
                     }
@@ -1420,9 +1423,13 @@ pub fn build_default_sequence_header(
 ) -> SequenceHeader {
     let mut seq = SequenceHeader::default();
     seq.id = 0;
+    // AV2 v1.0.0 Annex A.2, Table A.1. Single-layer streams use the
+    // smallest defined profile permitting their chroma format.
     seq.profile = match (layout, bitdepth) {
         (PixelLayout::I420 | PixelLayout::I400, 8 | 10) => 0,
-        (PixelLayout::I444, 8 | 10) => 1,
+        (PixelLayout::I422, 8 | 10) => 3,
+        (PixelLayout::I444, 8 | 10) => 4,
+        // Legacy experimental 12-bit syntax; v1.0.0 reserves bit_depth_idc > 1.
         _ => 2,
     };
     seq.reduced_still_picture_header = false;

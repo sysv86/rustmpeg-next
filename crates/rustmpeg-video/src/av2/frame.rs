@@ -1078,45 +1078,19 @@ impl<'a, BD: BitDepth> TileEncodeState<'a, BD> {
         }
     }
 
-    /// `WarpMvCount` from §7.11.4 `scan_point_warp_ctx`, used as the `is_warp`
-    /// CDF context (§9.3 `TileIsWarpCdf[WarpMvCount]`).
+    /// `WarpMvCount` from §7.11.4 for the single reference signalled below.
     fn warp_mv_count(&self, bx4: usize, by4: usize, bw4: usize, bh4: usize) -> usize {
-        let sb_h4 = self.sb_step4.max(1);
-        let is_sb_border = by4.is_multiple_of(sb_h4);
-        let mut count = 0usize;
-        let mut scan = |delta_row: isize, delta_col: isize| {
-            let mut dcol = delta_col;
-            if delta_row < 0 && is_sb_border {
-                dcol -= (bx4 & 1) as isize;
-            }
-            let row = by4 as isize + delta_row;
-            let col = bx4 as isize + dcol;
-            if row < 0 || col < 0 {
-                return;
-            }
-            let (row, col) = (row as usize, col as usize);
-            if row >= self.f_bh4 || col >= self.f_bw4 {
-                return;
-            }
-            let info = self.mi_map[row * self.f_bw4 + col];
-            if info.written && info.inter && info.ref0 == 0 && info.motion_mode >= 2 {
-                count += 1;
-            }
-        };
-        scan(bh4 as isize - 1, -1);
-        scan(
-            -1,
-            if is_sb_border {
-                (bw4 as isize - 2).max(0)
-            } else {
-                bw4 as isize - 1
-            },
-        );
-        scan(0, -1);
-        if bw4 >= if is_sb_border { 4 } else { 2 } {
-            scan(-1, 0);
-        }
-        count.min(4)
+        crate::av2::warp::count_warp_neighbors(
+            &self.mi_map,
+            self.f_bw4,
+            self.f_bh4,
+            self.sb_step4,
+            bx4,
+            by4,
+            bw4,
+            bh4,
+            0,
+        )
     }
 
     /// Runs the normative `find_mv_stack` for the current block (§7.12.2).
@@ -1669,20 +1643,29 @@ impl<'a, BD: BitDepth> TileEncodeState<'a, BD> {
     /// Starts a superblock: selects the per-superblock quantizer and queues the
     /// `read_delta_qindex()` symbol for the first coded block.
     fn begin_superblock(&mut self, bx4: usize, by4: usize) {
-        // The warp and reference-MV banks are per superblock row in the
-        // reference decoder (`dav2d_refmvs_tile_sbrow_init` clears them and
-        // `dav2d_refmvs_warp_add` / `bank_update` stop at the hit limit), and
-        // the encoder matches that here so both sides derive the same
-        // `WarpParamStack` / `RefStackMv` bank candidates.
+        // Clear row-local banks at the start of the superblock row (§6.19.2.1).
         if by4 != self.warp_bank_row {
             self.warp_bank_row = by4;
-            self.warp_bank_hits = 0;
             for b in self.warp_bank.iter_mut() {
                 b.clear();
             }
             self.refmv_bank.clear();
             self.refmv_hits = RefMvBankHits::default();
         }
+        // §5.20.2.2: reset warp access hits for each SB and seed from the
+        // preceding row before deriving the first block's warp candidates.
+        self.warp_bank_hits = if !self.frame_hdr.is_key_or_intra() && by4 > self.tile_row_start4 {
+            crate::av2::warp::seed_warp_bank_from_above(
+                &self.mi_map,
+                self.f_bw4,
+                by4,
+                bx4,
+                (bx4 + self.sb_step4).min(self.tile_col_end4),
+                &mut self.warp_bank,
+            ) as u32
+        } else {
+            0
+        };
         if self.frame_hdr.delta.q.present == 0 {
             return;
         }

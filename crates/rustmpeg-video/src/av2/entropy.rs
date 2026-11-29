@@ -381,7 +381,7 @@ pub fn build_custom_dir_mode_list(a_mode: u8, l_mode: u8) -> [u8; 5] {
 
 /// Builds the `get_intra_y_mode_set` directional ordering for a block with the
 /// given above/left neighbour joint mode indices (`0xFF` when absent) and
-/// 4x4-unit dimensions (`bw4`, `bh4`), per AV2 Spec v1.0.0 §5.20.7.15.
+/// 4x4-unit dimensions (`bw4`, `bh4`), per AV2 Spec v1.0.0 §5.20.5.5.
 ///
 /// The neighbour entries are the *left* joint mode first, then the above one,
 /// followed by the `+/-1..4` angle neighbours of each and finally the remaining
@@ -391,7 +391,9 @@ pub fn build_intra_y_mode_order(a_midx: u8, l_midx: u8, bw4: i32, bh4: i32) -> (
     let mut ordered = [0u8; 56];
     let mut out_len = 0usize;
 
-    if bw4 >= 2 && bh4 >= 2 {
+    // The normative enum condition MiSize >= BLOCK_8X8 includes extended
+    // rectangular blocks such as BLOCK_4X16 and BLOCK_16X4.
+    if bw4 * bh4 >= 4 {
         let mut nb_dirs = [0u8; 2];
         let mut nb_count = 0usize;
         for nb_midx in [l_midx, a_midx] {
@@ -1777,6 +1779,22 @@ impl InterNeighborCtx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intra_mode_order_includes_neighbors_for_thin_rectangles() {
+        for (w, h) in [(1, 4), (4, 1), (2, 2)] {
+            let (order, len) = build_intra_y_mode_order(3, 45, w, h);
+            assert_eq!(len, 56);
+            assert_eq!(&order[..2], &[45, 3]);
+        }
+        for (w, h) in [(1, 1), (1, 2), (2, 1)] {
+            let (order, len) = build_intra_y_mode_order(3, 45, w, h);
+            assert_eq!(len, 56);
+            assert_eq!(order, DEFAULT_MODE_LIST_Y);
+        }
+        let (order, _) = build_intra_y_mode_order(3, 45, 1, 8);
+        assert_eq!(&order[..6], &[45, 3, 44, 46, 2, 4]);
+    }
 
     fn tx(w4: u8, h4: u8) -> TxfmInfo {
         // Locate the rectangular transform size matching the requested extent.

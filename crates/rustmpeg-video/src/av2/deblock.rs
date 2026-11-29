@@ -465,6 +465,10 @@ pub fn filter_choice<P: Pixel>(
     q_thr: i32,
     side_thr: i32,
 ) -> usize {
+    // AV2 v1.0.0 §7.17.7.2: either zero threshold disables filtering.
+    if q_thr == 0 || side_thr == 0 {
+        return 0;
+    }
     let mut second_deriv = [0i32; 4];
     for dist in -2..=1 {
         let s_prev = get_sample(data, s_off, dist - 1, stride_b);
@@ -749,12 +753,6 @@ fn deblock_plane_normative<BD: BitDepth>(
                     edge_side_thr >>= 3;
                 }
 
-                // The reference decoder does not early-terminate when `qThr`
-                // or `side` is zero; it lets `filter_choice` decide and the
-                // clamp below then yields a zero delta. Match that behaviour
-                // so the dav2d comparison is byte-exact (AV2 Spec v1.0.0
-                // §7.17.7.2 describes the early return, but real 10/12-bit
-                // streams at low qindex otherwise diverge by 1-3 LSB).
                 let can_filter =
                     (is_tx_edge || sub_pu_edge) && (is_block_edge || !skip || sub_pu_edge);
 
@@ -863,7 +861,6 @@ fn deblock_plane_normative<BD: BitDepth>(
                     edge_side_thr >>= 3;
                 }
 
-                // Same zero-threshold behaviour as the vertical pass above.
                 let can_filter =
                     (is_tx_edge || sub_pu_edge) && (is_block_edge || !skip || sub_pu_edge);
 
@@ -1113,6 +1110,14 @@ mod tests {
     }
 
     #[test]
+    fn zero_deblocking_threshold_disables_filter() {
+        let mut data = [552u16; 32];
+        data[16..].fill(550);
+        assert_eq!(filter_choice(&data, 16, 16, 1, 4, 4, 1, 0), 0);
+        assert_eq!(filter_choice(&data, 16, 16, 1, 4, 4, 0, 10), 0);
+    }
+
+    #[test]
     fn test_filter_edge_segment_smoothing() {
         let mut plane = Plane::<u8>::new(32, 32, 0, 0, 8);
         // Put a small step at x = 16: left = 120, right = 136
@@ -1232,8 +1237,8 @@ mod tests {
     fn test_deblock_filters_step_edge_at_multiple_levels() {
         // A vertical step at x = 16 crosses a transform/block edge. The
         // normative qThr is zero at QP 20 (no filtering) and grows with the
-        // quantizer index, so QP 100 and QP 140 must both change samples and
-        // the higher quantizer must produce the stronger threshold.
+        // quantizer index. A zero side threshold also disables filtering;
+        // at higher indices both thresholds permit the controlled step.
         for bd_val in [8u8, 10, 12] {
             let q20 = deblock_quant_thr(20, bd_val);
             assert_eq!(q20, 0, "{bd_val}-bit QP 20 qThr must be zero");
@@ -1252,7 +1257,7 @@ mod tests {
                 let bd = $bd;
                 let bd_val: u8 = bd.bitdepth();
                 let mut changed = 0usize;
-                for qidx in [100u16, 140] {
+                for qidx in [100u16, 140, 200] {
                     let mut frame = Frame::<$p>::new(32, 32, bd_val, PixelLayout::I420, 0);
                     for (pi, plane) in frame.planes.iter_mut().enumerate() {
                         let (w, h) = (plane.width, plane.height);
@@ -1331,7 +1336,13 @@ mod tests {
                         .zip(frame.planes[0].data.iter())
                         .filter(|(a, b)| a != b)
                         .count();
-                    assert!(diff > 0, "{bd_val}-bit q{qidx}: deblock changed no samples");
+                    if deblock_quant_thr(i32::from(qidx), bd_val) == 0
+                        || deblock_side_thr(i32::from(qidx), bd_val) == 0
+                    {
+                        assert_eq!(diff, 0, "{bd_val}-bit q{qidx}: zero threshold");
+                    } else {
+                        assert!(diff > 0, "{bd_val}-bit q{qidx}: deblock changed no samples");
+                    }
                     changed += diff;
                 }
                 assert!(changed > 0);

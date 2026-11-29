@@ -1,5 +1,120 @@
 # H.266 / VVC Implementation Status (`rustmpeg-video::vvc`)
 
+## Video stabilization wave 4 (2026-11-29)
+
+The general coding-tree decoder now records the intra CU origin and caps the
+luma deblocking filter length next to subblock-predicted CUs at a CU boundary
+(H.266 §8.8.3.4, Eq. 1229–1230 and 1240–1241). Textured RA10 is exact
+against both VTM 24.0 and VVdeC 3.3.0-dev in all five pictures (245,760 bytes,
+SHA-256 `ae4f3e3d6453b8825650f1fe99fb8b0a5c0b8db1d904f9df89aa6f01fd4571fe`).
+
+The native-depth DPB retains references named in both complete short-term
+RPLs, including inactive entries, instead of evicting the oldest picture.
+Non-reference pictures are not inserted; capacity and POC overflow are
+reported explicitly. POC derivation excludes non-reference and leading
+pictures from the previous temporal-ID-zero anchor (§8.3.1, §8.3.3).
+Long-term marking and complete CRA/GDR recovery semantics remain open.
+
+The default legacy decoder now propagates the SPS BDPCM enable flag, and
+the SPS and GCI signal compatible constraints. The three-picture `t8_bdpcm`
+probe is exact against both oracles without explicitly enabling options.
+Nonzero BDPCM modes in the legacy path still return Unsupported.
+The previously recorded 125-file subset was rechecked with the marking and
+BDPCM changes: 123 dual-oracle exact and two VTM-only 12-bit aliases.
+
+All nine independently generated VTM 10-bit inter probes pass, including
+the new 17-picture flat RA, LD and LDP streams. The integrated matrix passes
+21/24 VVC cases, including the VTM-only 12-bit row. Complex RA10/LD10/LDP10
+still reject CABAC termination; candidate AMVR/BCW changes without proven
+reconstruction equality were not retained. General chroma/CTU geometry
+remains limited. Stable beta is not established.
+
+## Historical video stabilization wave 3 (2026-11-29)
+
+The general decoder retains MMVD base, step and direction and derives the
+refined motion vector, including signed temporal scaling with ties toward
+zero (H.266 Eq. 567–568 and 577–578). CIIP reads the regular merge index
+(§7.3.11.7), excludes SBT (§7.3.11.5), and maps its inter contribution
+before blending (Eq. 997–998). Inter luma is forward-mapped for LMCS
+before residual reconstruction (Eq. 1213). MMVD excludes DMVR.
+
+The independent textured RA10 probe now differs by 106 of 245,760 bytes
+against VTM 24.0 and VVdeC 3.3.0-dev, down from 97,937 differing bytes.
+The five output pictures have 0, 63, 25, 18 and 0 differing bytes.
+All five flat native-depth inter probes and `d_ra8` remain exact.
+The integrated smoke matrix passes 16/20 VVC cases (12-bit VTM-only);
+the three complex RA10/LD10/LDP10 cases still reject CABAC termination,
+and textured RA10 is still non-exact. The combined AV2/VVC result is 32/36.
+
+`scripts/generate-vvc-oracle-fixtures.py` reproduces the six deterministic
+128x128 I420 10-bit five-picture probes using stock VTM 24.0 configurations.
+All six regenerated stream digests match the original probes. The smoke
+runner's `--vvc-manifest` validates their SHA-256 and decoded byte counts.
+The legacy `t8_bdpcm` probe rejects with the default decoder but decodes
+all three pictures (18,432 bytes) exactly against both external decoders
+when `SliceCodingOptions.enable_bdpcm` is explicitly enabled. The default
+legacy path does not propagate the SPS BDPCM flag into effective options.
+Automatic flag propagation and actual nonzero BDPCM modes are not fixed
+by this probe. General chroma/CTU geometry and complete DPB marking remain open.
+This is not a stable-beta designation or full conformance claim.
+
+## Historical video stabilization wave 2 (2026-11-29)
+
+The five-picture independent `d_ra8` stream is now **byte-exact** against
+VTM 24.0 and VVdeC 3.3.0-dev (122,880 bytes, SHA-256
+`a809058b0f96d5313b39f3904a4ed2a82b2d243a7e9f517e8d6c8da9c77dcf23`).
+GPM uses one rounding of the internal-precision weighted prediction;
+SBT handles residual-free chroma transform regions; DMVR clips chroma
+interpolation taps to the original motion-vector reference region. SAO
+diagonal-neighbour bounds and ALF fixed-filter set/class indexing (Table 48)
+were corrected after reproducing two panics on a valid 10-bit 4:2:2 stream.
+
+The general coding-tree path now stores native-depth reference planes in a
+private DPB and resolves active short-term RPL entries cumulatively by POC
+(H.266 §8.3.2). No downconversion to 8-bit or public RefFrame API change.
+Five flat VTM 10-bit inter probes (RA, LD and LDP with and without AUD) are
+byte-exact against both oracles, five pictures each. A textured RA10 probe
+outputs five pictures but differs by 97,937 bytes. More complex RA10, LD10
+and LDP10 advance past missing references but fail CABAC termination.
+The example access-unit splitter now recognizes embedded picture headers in
+consecutive VCL NAL units, fixing no-AUD LD/LDP frame counts. Both previously
+truncated streams decode all five pictures and match VTM and VVdeC.
+
+Independent matrix before the typed-DPB change: 138 file runs representing
+113 unique streams; 99 unique dual-oracle exact, one VTM-only 12-bit exact,
+13 rejected. The existing 125-file subset retains its 122 dual-oracle exact,
+two VTM-only exact (one duplicated 12-bit stream), and one BDPCM rejection
+with the typed DPB. The 246 malformed-input sweep found zero panics, signals
+or timeouts; 146 rejected and 100 accepted, not evidence that accepted
+mutations are valid. The expanded smoke runner passes all 11 VVC cases,
+including `d_ra8`; its 12-bit row is VTM-only. Full VVC remains blocked by
+CABAC, partition/geometry restrictions, and non-exact textured inter.
+No stable-beta claim or new third-party implementation-source reuse.
+
+## Historical wave 1 (2026-11-29)
+
+Independent VTM 24.0 and VVdeC 3.3.0-dev outputs for `d_ra8` match each other.
+The decoder now uses sample-indexed chroma CU modes, joint-tree intra/CIIP
+boundary strength, joint residual flags and residual-free chroma TU boundaries
+(H.266 V4 §8.8.3.5), and joint chroma QP selection and averaging (§8.8.3.6.4,
+Eq. 1343). The five decoded pictures have the following differing sample counts:
+
+| POC | Before (Y/Cb/Cr) | After (Y/Cb/Cr) |
+| --- | --- | --- |
+| 0 | 0/0/0 | 0/0/0 |
+| 1 | 0/215/230 | 0/83/90 |
+| 2 | 0/123/177 | 0/2/3 |
+| 3 | 0/396/445 | 0/246/232 |
+| 4 | 0/13/11 | 0/1/2 |
+
+ALF selects the CTU's actual luma APS and returns a typed bitstream error for
+missing APS or invalid filter indices. A mutated `d_ra8` input (byte 294 XOR
+0x80) previously panicked and now returns a missing-APS error; a unit regression
+covers missing and invalid luma APS. The focused VVC suite passed 174 tests.
+The new differential smoke matrix passed all ten generated VVC cases (12-bit
+against VTM only); the independent random-access stream remains non-exact.
+Stable beta remains blocked. No third-party implementation code was added.
+
 ## Decoder expansion wave (2026-11-29, verified at commit `25824ee`)
 
 Three patches from `rustmpeg-vvc-h266-patches (1).zip` were applied on top of

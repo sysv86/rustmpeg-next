@@ -364,6 +364,25 @@ impl<W: Write> Y4mWriter<W> {
 
     /// Writes a single uncompressed frame to the Y4M stream.
     pub fn write_frame<P: Pixel>(&mut self, frame: &RawFrame<P>) -> Result<()> {
+        if (frame.width, frame.height) != (self.header.width, self.header.height) {
+            return Err(Av2Error::InvalidDimension {
+                width: frame.width,
+                height: frame.height,
+            });
+        }
+        if frame.layout != self.header.layout || frame.bit_depth != self.header.bit_depth {
+            return Err(Av2Error::InvalidInput(
+                "Y4M frame format differs from stream header".into(),
+            ));
+        }
+        for (plane, samples) in [&frame.y, &frame.u, &frame.v].into_iter().enumerate() {
+            let (w, h) = self.header.plane_dimensions(plane);
+            if w.checked_mul(h) != Some(samples.len()) {
+                return Err(Av2Error::InvalidInput(
+                    "Y4M plane length differs from stream header".into(),
+                ));
+            }
+        }
         self.writer
             .write_all(b"FRAME\n")
             .map_err(|e| Av2Error::IoError(e.to_string()))?;
@@ -543,5 +562,27 @@ impl<R: Read> IvfReader<R> {
             .read_exact(&mut data)
             .map_err(|e| Av2Error::IoError(e.to_string()))?;
         Ok(Some(IvfPacket { pts, data }))
+    }
+}
+
+#[cfg(test)]
+mod y4m_writer_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_incompatible_frames_before_writing_payload() {
+        let header = Y4mHeader::default();
+        let mut writer = Y4mWriter::new(Vec::new(), header.clone()).unwrap();
+        let header_len = writer.writer.len();
+        let mut frame = RawFrame::<u8>::new(32, 64, 8, PixelLayout::I420);
+        assert!(writer.write_frame(&frame).is_err());
+        assert_eq!(writer.writer.len(), header_len);
+        frame = RawFrame::new(64, 64, 8, PixelLayout::I420);
+        frame.u.pop();
+        assert!(writer.write_frame(&frame).is_err());
+        assert_eq!(writer.writer.len(), header_len);
+        frame.u.push(128);
+        writer.write_frame(&frame).unwrap();
+        assert_eq!(writer.writer.len(), header_len + 6 + 64 * 64 * 3 / 2);
     }
 }

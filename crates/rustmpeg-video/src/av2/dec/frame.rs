@@ -75,11 +75,10 @@ use crate::av2::tables::{
 };
 use crate::av2::transform::inv_txfm_add;
 use crate::av2::warp::{
-    DEFAULT_WARP_PARAMS, MAX_WARP_REF_CANDIDATES, MAX_WARP_SB_HITS, MV_BORDER, MV_LOW, MV_UPP,
-    WARPEDMODEL_PREC_BITS, WarpMiInfo, block_warp, extend_warp_params, find_warp_samples,
-    get_warp_translation, reduce_warp_model, round2_signed, setup_shear, warp_bank_insert,
-    warp_estimation, warp_has_ref_neighbour, warp_local_context, warp_mode_context,
-    warp_motion_vector, warp_mv_at, warp_sub_mv,
+    DEFAULT_WARP_PARAMS, MAX_WARP_REF_CANDIDATES, MAX_WARP_SB_HITS, WarpMiInfo, block_warp,
+    extend_warp_params, extended_block_warp, find_warp_samples, get_warp_translation,
+    reduce_warp_model, setup_shear, warp_bank_insert, warp_estimation, warp_has_ref_neighbour,
+    warp_local_context, warp_mode_context, warp_motion_vector, warp_mv_at, warp_sub_mv,
 };
 use crate::av2::wedge::{
     WEDGE_ANGLE_DIST_TO_IDX, WEDGE_TABLES, compute_diff_wtd_mask_intermediate,
@@ -90,6 +89,12 @@ const MAX_TX_AREA: usize = 32 * 32;
 /// Return value of [`decode_frame`]: the reconstructed picture, the saved
 /// segment map, and the current frame's `CcsoBlks` map for `sb_reuse_ccso`.
 type DecodedFrameParts<P> = (Frame<P>, SegmentMap, [Vec<bool>; 3]);
+type DecodedFrameContext<P> = (
+    Frame<P>,
+    SegmentMap,
+    [Vec<bool>; 3],
+    std::sync::Arc<CdfContext>,
+);
 
 /// `Wedge_Bits[MiSize]` (AV2 Spec v1.0.0 §9.2): non-zero exactly for blocks
 /// whose width and height are in `8..=64` samples, i.e. where the wedge
@@ -237,7 +242,57 @@ pub fn decode_frame<BD: BitDepth>(
     n_cols: usize,
     prev_segmap: Option<&SegmentMap>,
 ) -> Result<DecodedFrameParts<BD::Pixel>> {
+    let (rec, seg_map, ccso_map, _) =
+        decode_frame_with_context(bd, seq, fh, tiles, dpb, n_cols, prev_segmap, (None, None))?;
+    Ok((rec, seg_map, ccso_map))
+}
+
+/// Decodes a frame using the saved reference CDF and returns the selected tile's final CDF.
+pub(super) fn decode_frame_with_context<BD: BitDepth>(
+    bd: BD,
+    seq: &SequenceHeader,
+    fh: &FrameHeader,
+    tiles: &[&[u8]],
+    dpb: &ReferenceDpb<BD::Pixel>,
+    n_cols: usize,
+    prev_segmap: Option<&SegmentMap>,
+    ref_cdfs: (Option<&CdfContext>, Option<&CdfContext>),
+) -> Result<DecodedFrameContext<BD::Pixel>> {
     validate_tools(seq, fh)?;
+    let inherits_cdf = fh.primary_ref_frame != crate::av2::headers::PRIMARY_REF_NONE
+        && fh.no_cross_frame_context == 0;
+    let initial_cdf = if inherits_cdf {
+        let mut initial = ref_cdfs
+            .0
+            .copied()
+            .ok_or_else(|| Av2Error::BitstreamError("missing primary reference CDF".to_string()))?;
+        // §5.18.3 set_primary_ref_frame_and_ctx: TIP output and inactive BRU
+        // frames do not reach this ordinary tile decoder.
+        if seq.avg_cdf
+            && seq.avg_cdf_type == 0
+            && fh.secondary_ref_frame != crate::av2::headers::PRIMARY_REF_NONE
+        {
+            let secondary = ref_cdfs.1.ok_or_else(|| {
+                Av2Error::BitstreamError("missing secondary reference CDF".to_string())
+            })?;
+            update_frame_cdf(&mut initial, Some(secondary));
+        }
+        initial
+    } else {
+        CdfContext::new(fh.quant.yac)
+    };
+    if seq.avg_cdf && seq.avg_cdf_type != 0 && tiles.len() > 1 {
+        return Err(Av2Error::Unsupported(
+            "multi-tile CDF averaging".to_string(),
+        ));
+    }
+    let update_tile = fh.tiling.update as usize;
+    if update_tile >= tiles.len() {
+        return Err(Av2Error::BitstreamError(
+            "context update tile out of range".to_string(),
+        ));
+    }
+    let mut saved_cdf = None;
     if fh.width <= 0 || fh.height <= 0 || fh.width > 16384 || fh.height > 16384 {
         return Err(Av2Error::BitstreamError(format!(
             "frame dimensions {}x{} are outside the supported range",
@@ -508,7 +563,7 @@ pub fn decode_frame<BD: BitDepth>(
             max_q,
             root_bs,
             msac: MsacDecoder::new(tile_data, fh.disable_cdf_update == 0),
-            cdf: CdfContext::new(fh.quant.yac),
+            cdf: initial_cdf,
             a_cols: Vec::new(),
             l_ctx: BlockContext::default(),
             dq_y: [0i32; MAX_TX_AREA],
@@ -536,6 +591,7 @@ pub fn decode_frame<BD: BitDepth>(
             lr_cols,
             lr_rows,
             warp_mi: vec![WarpMiInfo::default(); f_bw4 * f_bh4],
+            mi_interp_filters: vec![0; f_bw4 * f_bh4],
             warp_bank: (0..8).map(|_| Vec::with_capacity(4)).collect(),
             warp_bank_hits: 0,
             refmv_bank: RefMvBank::default(),
@@ -558,6 +614,10 @@ pub fn decode_frame<BD: BitDepth>(
             sb_decoded_rows: [0u32; 32],
         };
         decoder.decode_tile(root_bs, sb_step4)?;
+        if idx == update_tile {
+            decay_frame_cdf(&mut decoder.cdf);
+            saved_cdf = Some(std::sync::Arc::new(decoder.cdf));
+        }
     }
 
     if fh.deblock.level_y != [0, 0] || fh.deblock.level_u != 0 || fh.deblock.level_v != 0 {
@@ -664,7 +724,281 @@ pub fn decode_frame<BD: BitDepth>(
     // `save_ccso_params`: return the current frame's CCSO block map so the
     // caller can store it in the refreshed reference slots for a later
     // `sb_reuse_ccso` frame (AV2 Spec v1.0.0 §7.23).
-    Ok((rec, seg_map, ccso_blks))
+    let saved_cdf = saved_cdf.ok_or_else(|| {
+        Av2Error::BitstreamError("context update tile was not decoded".to_string())
+    })?;
+    Ok((rec, seg_map, ccso_blks, saved_cdf))
+}
+
+// §7.5 decay or §6.17.2 blend each CDF row. Mode and motion-vector rows
+// store the count separately; coefficient rows can pack the adaptation word.
+trait CdfRows {
+    fn update_rows(&mut self, secondary: Option<&Self>);
+}
+
+impl<const N: usize> CdfRows for [u16; N] {
+    fn update_rows(&mut self, secondary: Option<&Self>) {
+        if let Some(other) = secondary {
+            crate::av2::cdf::blend_cdf_row(self, other);
+        } else {
+            self[N - 1] = (3 * self[N - 1]) >> 2;
+        }
+    }
+}
+
+impl<T: CdfRows, const N: usize> CdfRows for [T; N] {
+    fn update_rows(&mut self, secondary: Option<&Self>) {
+        for (i, row) in self.iter_mut().enumerate() {
+            row.update_rows(secondary.map(|other| &other[i]));
+        }
+    }
+}
+
+fn decay_frame_cdf(cdf: &mut CdfContext) {
+    update_frame_cdf(cdf, None);
+}
+
+fn update_frame_cdf(cdf: &mut CdfContext, secondary: Option<&CdfContext>) {
+    use crate::av2::cdf::{CdfModeContext, CdfMvContext};
+    macro_rules! update_fields {
+        ($kind:ident, $obj:expr, $secondary:expr, $($field:ident),+ $(,)?) => {{
+            let $kind { $($field),+ } = $obj;
+            let other = $secondary;
+            $($field.update_rows(other.map(|other| &other.$field));)+
+        }};
+    }
+    update_fields!(
+        CdfModeContext,
+        &mut cdf.m,
+        secondary.map(|other| &other.m),
+        y_mode_set,
+        y_mode_index,
+        y_mode_offset,
+        txtp_long32_dct,
+        txtp_inter_dct_idtx,
+        txtp_intra_short_1d,
+        uv_mode_cfl_not_allowed,
+        is_cfl,
+        cfl_alpha,
+        cfl_signs,
+        cfl_index,
+        cfl_mhccp,
+        cfl_mh_dir,
+        mrl_idx,
+        mrl_sec_idx,
+        use_dip,
+        dip_mode,
+        morph_pred,
+        region_type,
+        do_split,
+        do_square_split,
+        rect_type,
+        do_ext_partition,
+        do_uneven_4way_partition,
+        skip,
+        skip_mode,
+        intra,
+        use_dpcm_y,
+        dpcm_mode_y,
+        use_dpcm_uv,
+        dpcm_mode_uv,
+        comp,
+        comp_type,
+        comp_group_idx,
+        single_mode,
+        compound_mode_non_joint,
+        compound_mode_same_refs,
+        is_joint,
+        drl_mode,
+        skip_drl_mode,
+        tip_mode,
+        tip_pred_mode,
+        tip_drl_mode,
+        single_ref,
+        comp_ref0,
+        comp_ref1,
+        interp_filter,
+        inter_intra,
+        inter_intra_mode,
+        warp_inter_intra,
+        wedge_inter_intra,
+        wedge_angle,
+        wedge_quad,
+        wedge_dist1,
+        wedge_dist2,
+        seg_id,
+        seg_id_ext_flag,
+        seg_id_ext,
+        seg_id_predicted,
+        tx_do_partition,
+        tx_partition_type,
+        tx_partition_type_reduced,
+        tx_2or3_partition_type,
+        lossless_tx_size,
+        lossless_inter_tx_type,
+        intra_tx_type_set1,
+        intra_tx_type_set2,
+        intra_tx_type_long,
+        inter_tx_type_set1,
+        inter_tx_type_set2,
+        inter_tx_type_set3,
+        inter_tx_type_set4,
+        inter_tx_type_long,
+        inter_tx_type_index_set1,
+        inter_tx_type_index_set2,
+        inter_tx_type_offset_set1,
+        inter_tx_type_offset_set2,
+        is_long_side_dct,
+        sec_tx_type,
+        most_probable_stx_set,
+        most_probable_stx_set_adst,
+        intrabc,
+        intrabc_mode,
+        intrabc_precision,
+        palette_y_mode,
+        palette_y_size,
+        identity_row_y,
+        palette_size_2_y_color,
+        palette_size_3_y_color,
+        palette_size_4_y_color,
+        palette_size_5_y_color,
+        palette_size_6_y_color,
+        palette_size_7_y_color,
+        palette_size_8_y_color,
+        delta_q,
+        cdef_index0,
+        cdef_index_minus1_with3,
+        cdef_index_minus1_with4,
+        cdef_index_minus1_with5,
+        cdef_index_minus1_with6,
+        cdef_index_minus1_with7,
+        cdef_index_minus1_with8,
+        ccso_blk,
+        use_gdf,
+        bru_mode,
+        cctx_type,
+        flex_restoration_type,
+        use_wiener_ns,
+        wiener_ns_length,
+        wiener_ns_uv_sym,
+        wiener_ns_base,
+        use_pc_wiener,
+        is_warp,
+        warp_mv,
+        warp_idx,
+        warp_with_mvd,
+        warp_precision,
+        warp_delta_param_low,
+        warp_delta_param_high,
+        warp_delta_param_sign,
+        use_local_warp,
+        use_extend_warp,
+        use_optflow,
+        use_refinemv,
+        use_bawp,
+        use_bawp_chroma,
+        explicit_bawp,
+        explicit_bawp_scale,
+        cwp_idx,
+        fsc_mode
+    );
+    for (mv, other_mv) in [
+        (&mut cdf.mv, secondary.map(|other| &other.mv)),
+        (&mut cdf.dmv, secondary.map(|other| &other.dmv)),
+    ] {
+        update_fields!(
+            CdfMvContext,
+            mv,
+            other_mv,
+            use_most_probable_precision,
+            pb_mv_precision,
+            use_amvd,
+            mv_joint_adaptive,
+            amvd_indices,
+            jmvd_scale_mode,
+            jmvd_adaptive_scale_mode,
+            joint_shell_set,
+            joint_shell0_class0,
+            joint_shell0_class1,
+            joint_shell1_class0,
+            joint_shell1_class1,
+            joint_shell3_class0,
+            joint_shell3_class1,
+            joint_shell4_class0,
+            joint_shell4_class1,
+            joint_shell5_class0,
+            joint_shell5_class1,
+            joint_shell6_class0,
+            joint_shell6_class1,
+            joint_shell_last_two_classes,
+            shell_offset_low_class,
+            shell_offset_class2,
+            shell_offset_other_class,
+            col_mv_greater,
+            col_mv_index
+        );
+    }
+    // (start, end, storage stride, number of cumulative probabilities).
+    // The offsets follow CdfCoefContext's accessors, not the padding words.
+    for (start, end, stride, n) in [
+        (0, 200, 2, 1),
+        (200, 224, 8, 4),
+        (224, 248, 8, 5),
+        (248, 272, 8, 6),
+        (272, 368, 8, 7),
+        (368, 370, 2, 1),
+        (372, 452, 4, 2),
+        (452, 1280, 4, 3),
+        (1280, 1440, 8, 4),
+        (1440, 4080, 8, 5),
+        (4080, 4136, 4, 3),
+        (4136, 4160, 2, 1),
+        (4160, 4196, 4, 2),
+        (4196, 4364, 4, 3),
+        (4364, 4444, 2, 1),
+        (4444, 4460, 4, 2),
+        (4460, 4528, 4, 3),
+        (4528, 4560, 8, 4),
+        (4560, 4656, 8, 5),
+        (4656, 4676, 4, 3),
+    ] {
+        for (i, row) in cdf.coef.data[start..end]
+            .chunks_exact_mut(stride)
+            .enumerate()
+        {
+            let other =
+                secondary.map(|s| &s.coef.data[start + i * stride..start + (i + 1) * stride]);
+            update_coef_row(row, other, n);
+        }
+    }
+}
+
+fn update_coef_row(row: &mut [u16], secondary: Option<&[u16]>, n: usize) {
+    // Match the representation selected by the entropy decoder. A packed row
+    // stores the parameter in the upper byte and the count in the lower byte.
+    let separate = row.len() >= n + 2 && row[n] <= 124;
+    let count = if separate { row[n + 1] } else { row[n] & 0xff };
+    let count = if let Some(other) = secondary {
+        let other_count = if other.len() >= n + 2 && other[n] <= 124 {
+            other[n + 1]
+        } else {
+            other[n] & 0xff
+        };
+        // §6.17.2: blend probabilities in inverse form before rounding.
+        for (primary, saved) in row[..n].iter_mut().zip(&other[..n]) {
+            let inv = 32768 - u32::from(*primary);
+            let saved_inv = 32768 - u32::from(*saved);
+            *primary = (32768 - ((7 * inv + saved_inv + 4) >> 3)) as u16;
+        }
+        (7 * count + other_count + 4) >> 3
+    } else {
+        (3 * count) >> 2
+    };
+    if separate {
+        row[n + 1] = count;
+    } else {
+        row[n] = (row[n] & 0xff00) | count;
+    }
 }
 
 fn validate_tools(seq: &SequenceHeader, fh: &FrameHeader) -> Result<()> {
@@ -807,6 +1141,8 @@ struct TileDecoder<'a, BD: BitDepth> {
     lr_rows: [usize; 3],
     /// Per-4x4 candidate map for `find_mv_stack` (§7.12.2).
     warp_mi: Vec<WarpMiInfo>,
+    /// `InterpFilters` per luma MI, for shared chroma prediction (§5.20.7.23).
+    mi_interp_filters: Vec<u8>,
     /// Per-reference warp parameter bank (§7.12.3 `update_warp_param_bank`).
     warp_bank: Vec<Vec<[i32; 6]>>,
     /// `RefMvBankParams` (§7.12.3), indexed by `get_rmb_list_index()`.
@@ -1139,11 +1475,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
         while by4 < self.tile_row_end4 {
             reset_context(&mut self.l_ctx, self.fh.is_key_or_intra(), false);
             self.seg_pred_l = [0u8; 32];
-            // The reference decoder clears the warp and reference-MV banks at
-            // the start of every superblock row
-            // (`dav2d_refmvs_tile_sbrow_init`), so the encoder and decoder
-            // derive the same bank candidates from the same stream.
-            self.warp_bank_hits = 0;
+            // §6.19.2.1 clear_left_context: clear banks at the start of a row.
             for bank in self.warp_bank.iter_mut() {
                 bank.clear();
             }
@@ -1151,6 +1483,20 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
             self.refmv_hits = RefMvBankHits::default();
             let mut bx4 = self.tile_col_start4;
             while bx4 < self.tile_col_end4 {
+                // §5.20.2.2 resets the access counter before every SB and
+                // seeds the warp bank from the already decoded row above.
+                self.warp_bank_hits = if !self.fh.is_key_or_intra() && by4 > self.tile_row_start4 {
+                    crate::av2::warp::seed_warp_bank_from_above(
+                        &self.warp_mi,
+                        self.frame_mi_w,
+                        by4,
+                        bx4,
+                        (bx4 + sb_step4).min(self.tile_col_end4),
+                        &mut self.warp_bank,
+                    )
+                } else {
+                    0
+                };
                 self.sb_decoded_rows = [0u32; 32];
                 self.decode_lr(bx4, by4)?;
                 let root_chroma = ChromaBlockCtx {
@@ -2845,6 +3191,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
 
         let has_chroma = chroma.has_chroma && self.seq.layout != PixelLayout::I400;
         let chroma_bs = if has_chroma { chroma.bs } else { bs };
+        let shared_chroma = has_chroma && chroma_bs != bs;
         let chroma_bx4 = if has_chroma { chroma.bx4 } else { bx4 };
         let chroma_by4 = if has_chroma { chroma.by4 } else { by4 };
         let chroma_bw4 = BLOCK_DIMENSIONS[chroma_bs as usize][0] as usize;
@@ -2981,7 +3328,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                     None,
                 );
             }
-            if has_chroma {
+            if has_chroma && !shared_chroma {
                 let c_area = cw * ch;
                 for pl in 1..=2 {
                     let rp0 = &r0.planes[pl];
@@ -3094,7 +3441,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
             let mut inter_intra_wedge: Option<u8> = None;
             if !forced_globalmv {
                 if warp_signalled {
-                    let ctx = self.warp_mv_count(bx4, by4, bw4, bh4);
+                    let ctx = self.warp_mv_count(bx4, by4, bw4, bh4, ref_idx as i8);
                     is_warp = self.msac.decode_bool_adapt(&mut self.cdf.m.is_warp[ctx])? != 0;
                 }
                 if is_warp {
@@ -3254,7 +3601,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
             let cands = self.mv_stack(bx4, by4, bw4, bh4, [ref_idx as i8, -1]);
             let pred_mv = cands.get(drl_idx);
 
-            let mut warp_model: Option<([i32; 6], [i32; 4])> = None;
+            let mut warp_model: Option<([i32; 6], Option<[i32; 4]>)> = None;
             let mv;
             let flt;
             if is_warp {
@@ -3262,7 +3609,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 let params = stack.warp[ref_warp_idx.min(MAX_WARP_REF_CANDIDATES - 1)];
                 let block_mv = {
                     let mut m = if warp_mv {
-                        self.warp_mv_precision(&params, bw4, bh4, bx4, by4, !warpmv_with_mvd)
+                        self.warp_mv_precision(&params, bw4, bh4, bx4, by4, warpmv_with_mvd)
                     } else {
                         pred_mv
                     };
@@ -3379,9 +3726,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                         }
                     }
                 }
-                let abcd = setup_shear(&matrix).ok_or_else(|| {
-                    Av2Error::BitstreamError("invalid warped-motion model".to_string())
-                })?;
+                let abcd = setup_shear(&matrix);
                 warp_model = Some((matrix, abcd));
                 if !all_zero {
                     let (p, full) = self.decode_tx_partition(bs, 0, 1, all_zero, seg_lossless)?;
@@ -3408,12 +3753,12 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                             if bw4.min(bh4) >= 2 && gm.affine != 0 {
                                 warp_model = Some((
                                     gm.matrix,
-                                    [
+                                    Some([
                                         gm.abcd[0] as i32,
                                         gm.abcd[1] as i32,
                                         gm.abcd[2] as i32,
                                         gm.abcd[3] as i32,
-                                    ],
+                                    ]),
                                 ));
                                 block_warp_params = gm.matrix;
                             }
@@ -3488,7 +3833,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                     have_top,
                     inter_intra_mode,
                 );
-                if has_chroma {
+                if has_chroma && !shared_chroma {
                     let iu = self.save_interintra_pred(
                         1,
                         cpx_x,
@@ -3518,11 +3863,14 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
             };
 
             if let Some((matrix, abcd)) = warp_model {
+                if ref_frame.width != self.rec.width || ref_frame.height != self.rec.height {
+                    return Err(Av2Error::Unsupported("scaled warped motion".to_string()));
+                }
                 {
                     let rp = &ref_frame.planes[0];
                     let dp = &mut self.rec.planes[0];
                     let off = dp.offset(px_x, px_y);
-                    block_warp(
+                    predict_unscaled_warp(
                         self.bd,
                         &mut dp.data,
                         off,
@@ -3535,15 +3883,15 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                         0,
                         0,
                         &matrix,
-                        &abcd,
+                        abcd.as_ref(),
                     );
                 }
-                if has_chroma {
+                if has_chroma && !shared_chroma {
                     for pl_idx in 1..=2 {
                         let rp = &ref_frame.planes[pl_idx];
                         let dp = &mut self.rec.planes[pl_idx];
                         let off = dp.offset(cpx_x, cpx_y);
-                        block_warp(
+                        predict_unscaled_warp(
                             self.bd,
                             &mut dp.data,
                             off,
@@ -3556,7 +3904,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                             ss_x as usize,
                             ss_y as usize,
                             &matrix,
-                            &abcd,
+                            abcd.as_ref(),
                         );
                     }
                 }
@@ -3595,7 +3943,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                     );
                 }
 
-                if has_chroma {
+                if has_chroma && !shared_chroma {
                     for pl_idx in 1..=2 {
                         let rp = &ref_frame.planes[pl_idx];
                         let dp = &mut self.rec.planes[pl_idx];
@@ -4225,7 +4573,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 }
             }
 
-            if has_chroma {
+            if has_chroma && !shared_chroma {
                 let c_area = cw * ch;
                 for pl in 1..=2 {
                     let rp0 = &r0.planes[pl];
@@ -4359,6 +4707,43 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
             mv0 = cmv0;
             mv1 = cmv1;
             filter = flt;
+        }
+
+        // Record the decoded inter mode for `generate_points_from_corners`
+        // (§7.12.2.3) and the compound motion-vector stack before the next
+        // block can use it.
+        let (map_refs, map_mvs, map_cwp) = if r1_idx >= 0 {
+            (
+                [r0_idx, r1_idx],
+                [mv0, mv1],
+                if comp_type_idx == 3 { cwp_map } else { 8 },
+            )
+        } else {
+            ([r0_idx, -1], [mv0, MvXY::default()], 8)
+        };
+        self.mark_mi_inter(
+            bs,
+            bx4,
+            by4,
+            block_motion_mode,
+            block_warp_params,
+            map_refs,
+            map_mvs,
+            map_cwp,
+            filter as u8,
+        );
+
+        if shared_chroma {
+            predict_shared_chroma(
+                self.bd,
+                self.rec,
+                &self.ref_frames,
+                &self.warp_mi,
+                &self.mi_interp_filters,
+                self.frame_mi_w,
+                self.frame_mi_h,
+                chroma,
+            )?;
         }
 
         let mut y_res = crate::av2::dec::syntax::CoefDecodeResult {
@@ -4775,29 +5160,6 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
             }
         }
 
-        // Record the decoded inter mode for `generate_points_from_corners`
-        // (§7.12.2.3) and the compound motion-vector stack before the next
-        // block can use it.
-        let (map_refs, map_mvs, map_cwp) = if r1_idx >= 0 {
-            (
-                [r0_idx, r1_idx],
-                [mv0, mv1],
-                if comp_type_idx == 3 { cwp_map } else { 8 },
-            )
-        } else {
-            ([r0_idx, -1], [mv0, MvXY::default()], 8)
-        };
-        self.mark_mi_inter(
-            bs,
-            bx4,
-            by4,
-            block_motion_mode,
-            block_warp_params,
-            map_refs,
-            map_mvs,
-            map_cwp,
-        );
-
         Ok(())
     }
 
@@ -4855,6 +5217,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
         refs: [i8; 2],
         mvs: [MvXY; 2],
         cwp: u8,
+        interp_filter: u8,
     ) {
         let b_dim = BLOCK_DIMENSIONS[bs as usize];
         let bw4 = b_dim[0] as usize;
@@ -4891,48 +5254,31 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 }
                 info.sub_mv1 = mvs[1];
                 self.warp_mi[row * self.frame_mi_w + col] = info;
+                self.mi_interp_filters[row * self.frame_mi_w + col] = interp_filter;
             }
         }
     }
 
-    /// `WarpMvCount` (§7.11.4 `scan_point_warp_ctx`) for the `is_warp` context.
-    fn warp_mv_count(&self, bx4: usize, by4: usize, bw4: usize, bh4: usize) -> usize {
-        let sb_h4 = self.sb_step4.max(1);
-        let is_sb_border = by4.is_multiple_of(sb_h4);
-        let mut count = 0usize;
-        let mut scan = |delta_row: isize, delta_col: isize| {
-            let mut dcol = delta_col;
-            if delta_row < 0 && is_sb_border {
-                dcol -= (bx4 & 1) as isize;
-            }
-            let row = by4 as isize + delta_row;
-            let col = bx4 as isize + dcol;
-            if row < 0 || col < 0 {
-                return;
-            }
-            let (row, col) = (row as usize, col as usize);
-            if row >= self.frame_mi_h || col >= self.frame_mi_w {
-                return;
-            }
-            let info = self.warp_mi[row * self.frame_mi_w + col];
-            if info.written && info.inter && info.ref0 == 0 && info.motion_mode >= 2 {
-                count += 1;
-            }
-        };
-        scan(bh4 as isize - 1, -1);
-        scan(
-            -1,
-            if is_sb_border {
-                (bw4 as isize - 2).max(0)
-            } else {
-                bw4 as isize - 1
-            },
-        );
-        scan(0, -1);
-        if bw4 >= if is_sb_border { 4 } else { 2 } {
-            scan(-1, 0);
-        }
-        count.min(4)
+    /// `WarpMvCount` (§7.11.4) uses the current block's selected reference.
+    fn warp_mv_count(
+        &self,
+        bx4: usize,
+        by4: usize,
+        bw4: usize,
+        bh4: usize,
+        reference: i8,
+    ) -> usize {
+        crate::av2::warp::count_warp_neighbors(
+            &self.warp_mi,
+            self.frame_mi_w,
+            self.frame_mi_h,
+            self.sb_step4,
+            bx4,
+            by4,
+            bw4,
+            bh4,
+            reference,
+        )
     }
 
     /// Runs the normative `find_mv_stack` for the current block (§7.12.2).
@@ -4973,8 +5319,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
         })
     }
 
-    /// `get_warp_motion_vector` (§7.12.2.2) for an arbitrary precision; only
-    /// the eighth-pel and frame-precision variants are used by AV2 syntax.
+    /// `assign_mv` (§5.20.7.13) uses the frame precision only when a WARPMV MVD is coded.
     #[allow(clippy::too_many_arguments)]
     fn warp_mv_precision(
         &self,
@@ -4983,40 +5328,19 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
         bh4: usize,
         bx4: usize,
         by4: usize,
-        eighth_pel: bool,
+        with_mvd: bool,
     ) -> MvXY {
-        if eighth_pel {
-            return warp_motion_vector(
-                params,
-                bw4,
-                bh4,
-                bx4,
-                by4,
-                self.frame_mi_w,
-                self.frame_mi_h,
-            );
-        }
-        let bw = (bw4 * 4) as i64;
-        let bh = (bh4 * 4) as i64;
-        let x = bx4 as i64 * 4 + bw / 2 - 1;
-        let y = by4 as i64 * 4 + bh / 2 - 1;
-        let unary = 1i64 << WARPEDMODEL_PREC_BITS;
-        let xc = (params[2] as i64 - unary) * x + params[3] as i64 * y + params[0] as i64;
-        let yc = params[4] as i64 * x + (params[5] as i64 - unary) * y + params[1] as i64;
-        let mut mv_y = (round2_signed(yc, WARPEDMODEL_PREC_BITS - 2) * 2)
-            .clamp(MV_LOW as i64 + 1, MV_UPP as i64 - 1) as i32;
-        let mut mv_x = (round2_signed(xc, WARPEDMODEL_PREC_BITS - 2) * 2)
-            .clamp(MV_LOW as i64 + 1, MV_UPP as i64 - 1) as i32;
-        let low = -(((by4 + bh4) * 4 * 8) as i32) - MV_BORDER;
-        let high = ((self.frame_mi_h - by4) * 4 * 8) as i32 + MV_BORDER;
-        mv_y = mv_y.clamp(low, high);
-        let low = -(((bx4 + bw4) * 4 * 8) as i32) - MV_BORDER;
-        let high = ((self.frame_mi_w - bx4) * 4 * 8) as i32 + MV_BORDER;
-        mv_x = mv_x.clamp(low, high);
-        MvXY {
-            x: mv_x as i16,
-            y: mv_y as i16,
-        }
+        crate::av2::warp::warpmv_predictor(
+            params,
+            bw4,
+            bh4,
+            bx4,
+            by4,
+            self.frame_mi_w,
+            self.frame_mi_h,
+            self.fh.mv_precision,
+            with_mvd,
+        )
     }
 
     /// `read_warp_delta_param()` (§5.20.7.7).
@@ -5882,6 +6206,124 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
     }
 }
 
+/// Reconstruct a shared chroma prediction from the constituent luma leaves.
+/// AV2 v1.0.0 §5.20.7.23 walks the leaf origins in the chroma region and
+/// §7.13.3.1 disables compound prediction when `sub8x8Inter` is set.
+#[allow(clippy::too_many_arguments)]
+fn predict_shared_chroma<BD: BitDepth>(
+    bd: BD,
+    rec: &mut Frame<BD::Pixel>,
+    refs: &[Option<&Frame<BD::Pixel>>; 7],
+    mi: &[WarpMiInfo],
+    filters: &[u8],
+    mi_w: usize,
+    mi_h: usize,
+    chroma: ChromaBlockCtx,
+) -> Result<()> {
+    let dims = BLOCK_DIMENSIONS[chroma.bs as usize];
+    let end_x = (chroma.bx4 + dims[0] as usize).min(mi_w);
+    let end_y = (chroma.by4 + dims[1] as usize).min(mi_h);
+    let ss_x = rec.planes[1].ss_x as usize;
+    let ss_y = rec.planes[1].ss_y as usize;
+    for row in chroma.by4..end_y {
+        for col in chroma.bx4..end_x {
+            let idx = row * mi_w + col;
+            let info = mi[idx];
+            if !info.written || !info.inter {
+                return Err(Av2Error::BitstreamError(
+                    "shared chroma region contains an unavailable inter leaf".into(),
+                ));
+            }
+            if usize::from(info.origin_x4) != col || usize::from(info.origin_y4) != row {
+                continue;
+            }
+            let reference = refs
+                .get(info.ref0 as usize)
+                .and_then(|r| *r)
+                .ok_or_else(|| {
+                    Av2Error::BitstreamError("shared chroma leaf references a missing frame".into())
+                })?;
+            let x = (col * 4) >> ss_x;
+            let y = (row * 4) >> ss_y;
+            let w = (usize::from(info.w4) * 4) >> ss_x;
+            let h = (usize::from(info.h4) * 4) >> ss_y;
+            for pl in 1..=2 {
+                let rp = &reference.planes[pl];
+                let dp = &mut rec.planes[pl];
+                let off = dp.offset(x, y);
+                if info.motion_mode >= 2 {
+                    if reference.width != rec.width || reference.height != rec.height {
+                        return Err(Av2Error::Unsupported("scaled shared chroma warp".into()));
+                    }
+                    let shear = setup_shear(&info.warp);
+                    predict_unscaled_warp(
+                        bd,
+                        &mut dp.data,
+                        off,
+                        dp.stride,
+                        rp,
+                        x,
+                        y,
+                        w,
+                        h,
+                        ss_x,
+                        ss_y,
+                        &info.warp,
+                        shear.as_ref(),
+                    );
+                } else {
+                    mc_predict_block(
+                        bd,
+                        &mut dp.data,
+                        off,
+                        dp.stride,
+                        &rp.data,
+                        rp.stride,
+                        rp.coded_width as i32,
+                        rp.coded_height as i32,
+                        x as i32,
+                        y as i32,
+                        w,
+                        h,
+                        (i32::from(info.mv.y) * 2) >> ss_y,
+                        (i32::from(info.mv.x) * 2) >> ss_x,
+                        usize::from(filters[idx]),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// §7.13.3.14: invalid shear selects extended warp rather than rejecting the model.
+#[allow(clippy::too_many_arguments)]
+fn predict_unscaled_warp<BD: BitDepth>(
+    bd: BD,
+    dst: &mut [BD::Pixel],
+    dst_off: usize,
+    dst_stride: usize,
+    reference: &crate::av2::frame::Plane<BD::Pixel>,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    sub_x: usize,
+    sub_y: usize,
+    params: &[i32; 6],
+    shear: Option<&[i32; 4]>,
+) {
+    if let Some(shear) = shear {
+        block_warp(
+            bd, dst, dst_off, dst_stride, reference, x, y, w, h, sub_x, sub_y, params, shear,
+        );
+    } else {
+        extended_block_warp(
+            bd, dst, dst_off, dst_stride, reference, x, y, w, h, sub_x, sub_y, params,
+        );
+    }
+}
+
 fn filter_intra_mode(mode: u8) -> FilterIntraMode {
     match mode {
         1 => FilterIntraMode::Vertical,
@@ -5889,5 +6331,156 @@ fn filter_intra_mode(mode: u8) -> FilterIntraMode {
         3 => FilterIntraMode::Diagonal,
         4 => FilterIntraMode::Paeth,
         _ => FilterIntraMode::Dc,
+    }
+}
+
+#[cfg(test)]
+mod shared_chroma_tests {
+    use super::*;
+    use crate::av2::pixel::BitDepth8;
+
+    #[test]
+    fn frame_cdf_count_decay_preserves_probabilities_and_rates() {
+        let mut cdf = CdfContext::new(100);
+        cdf.m.y_mode_set = [1000, 10000, 20000, 93, 32];
+        cdf.m.do_split[1][63] = [12345, 31, 17];
+        cdf.mv.joint_shell_set = [22000, 25, 19];
+        cdf.dmv.joint_shell_set = [11000, 25, 1];
+        cdf.coef
+            .skip(0, 0, 0)
+            .copy_from_slice(&[10000, (31 << 8) | 17]);
+        cdf.coef
+            .eob_bin_16(0)
+            .copy_from_slice(&[100, 1000, 10000, 20000, (93 << 8) | 32, 0, 0, 0]);
+        cdf.coef
+            .eob_base_y_tok_hf(0, 0)
+            .copy_from_slice(&[100, 20000, 0, 19]);
+        decay_frame_cdf(&mut cdf);
+        assert_eq!(cdf.m.y_mode_set, [1000, 10000, 20000, 93, 24]);
+        assert_eq!(cdf.m.do_split[1][63], [12345, 31, 12]);
+        assert_eq!(cdf.mv.joint_shell_set, [22000, 25, 14]);
+        assert_eq!(cdf.dmv.joint_shell_set, [11000, 25, 0]);
+        assert_eq!(cdf.coef.skip(0, 0, 0), &[10000, (31 << 8) | 12]);
+        assert_eq!(
+            cdf.coef.eob_bin_16(0),
+            &[100, 1000, 10000, 20000, (93 << 8) | 24, 0, 0, 0]
+        );
+        assert_eq!(cdf.coef.eob_base_y_tok_hf(0, 0), &[100, 20000, 0, 14]);
+    }
+
+    #[test]
+    fn reference_cdf_blending_preserves_primary_rates_and_coefficient_padding() {
+        let mut primary = CdfContext::new(100);
+        let mut secondary = CdfContext::new(140);
+        primary.m.y_mode_set = [1000, 10000, 20000, 93, 32];
+        secondary.m.y_mode_set = [1004, 14000, 24000, 31, 0];
+        primary.mv.joint_shell_set = [22000, 25, 19];
+        secondary.mv.joint_shell_set = [14000, 31, 3];
+        primary.dmv.joint_shell_set = [11000, 25, 1];
+        secondary.dmv.joint_shell_set = [19000, 31, 9];
+        primary
+            .coef
+            .skip(0, 0, 0)
+            .copy_from_slice(&[10000, (31 << 8) | 17]);
+        secondary
+            .coef
+            .skip(0, 0, 0)
+            .copy_from_slice(&[18000, (93 << 8) | 1]);
+        primary.coef.eob_bin_16(0).copy_from_slice(&[
+            100,
+            1000,
+            10000,
+            20000,
+            (93 << 8) | 32,
+            0,
+            0,
+            0,
+        ]);
+        secondary
+            .coef
+            .eob_bin_16(0)
+            .copy_from_slice(&[500, 1800, 18000, 28000, 31, 0, 0, 0]);
+        primary
+            .coef
+            .eob_base_y_tok_hf(0, 0)
+            .copy_from_slice(&[100, 20000, 0, 19]);
+        secondary
+            .coef
+            .eob_base_y_tok_hf(0, 0)
+            .copy_from_slice(&[900, 28000, (31 << 8) | 3, 0]);
+        update_frame_cdf(&mut primary, Some(&secondary));
+        // A half-probability tie rounds down; a half-count tie rounds up.
+        assert_eq!(primary.m.y_mode_set, [1000, 10500, 20500, 93, 28]);
+        assert_eq!(primary.mv.joint_shell_set, [21000, 25, 17]);
+        assert_eq!(primary.dmv.joint_shell_set, [12000, 25, 2]);
+        assert_eq!(primary.coef.skip(0, 0, 0), &[11000, (31 << 8) | 15]);
+        assert_eq!(
+            primary.coef.eob_bin_16(0),
+            &[150, 1100, 11000, 21000, (93 << 8) | 28, 0, 0, 0]
+        );
+        assert_eq!(primary.coef.eob_base_y_tok_hf(0, 0), &[200, 21000, 0, 17]);
+    }
+
+    #[test]
+    fn shared_chroma_uses_each_leaf_reference_and_motion_vector() {
+        let mut reference0 = Frame::<u8>::new(16, 16, 8, PixelLayout::I420, 0);
+        let mut reference1 = Frame::<u8>::new(16, 16, 8, PixelLayout::I420, 0);
+        for pl in 1..=2 {
+            let ramp: Vec<u8> = (0..8)
+                .flat_map(|y| (0..8).map(move |x| 10 * y + x))
+                .collect();
+            reference0.planes[pl].copy_from_raw(&ramp);
+            reference1.planes[pl].copy_from_raw(&ramp.iter().map(|v| v + 100).collect::<Vec<_>>());
+        }
+        let mut rec = Frame::<u8>::new(16, 16, 8, PixelLayout::I420, 1);
+        let mut mi = [WarpMiInfo::default(); 16];
+        let mut left = WarpMiInfo::block(0, 0, 1, 2);
+        left.inter = true;
+        left.ref0 = 0;
+        let mut right = WarpMiInfo::block(1, 0, 1, 2);
+        right.inter = true;
+        right.ref0 = 1;
+        right.ref1 = 0; // shared chroma uses only list zero
+        right.mv = MvXY { x: 16, y: 0 };
+        mi[0] = left;
+        mi[4] = left;
+        mi[1] = right;
+        mi[5] = right;
+        predict_shared_chroma(
+            BitDepth8,
+            &mut rec,
+            &[
+                Some(&reference0),
+                Some(&reference1),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            &mi,
+            &[0; 16],
+            4,
+            4,
+            ChromaBlockCtx {
+                has_chroma: true,
+                chroma_offset: true,
+                bx4: 0,
+                by4: 0,
+                bs: BlockSize::Bs8x8,
+            },
+        )
+        .unwrap();
+        for pl in 1..=2 {
+            let plane = &rec.planes[pl];
+            for y in 0..4 {
+                let base = (10 * y) as u8;
+                assert_eq!(
+                    &plane.data[plane.offset(0, y)..plane.offset(0, y) + 4],
+                    &[base, base + 1, base + 103, base + 104]
+                );
+                assert_eq!(plane.data[plane.offset(4, y)], 0);
+            }
+        }
     }
 }

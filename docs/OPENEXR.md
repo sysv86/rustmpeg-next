@@ -112,6 +112,8 @@ Verified against the external `$ORACLE`/`openexr-kit` conformance corpus (config
 
 `HTJ2K256` (`10`) and `HTJ2K32` (`11`) are implemented in `crates/rustmpeg-image/src/exr/htj2k.rs` and `htj2k_tables.rs` (ITU-T T.814 lossless HT cleanup pass, 5/3 reversible DWT, RCT, NLT Type 3 sign-magnitude mapping, strict permutation channel-map validation) and verified 0 ULP bidirectionally against OpenEXR 3.5.4 (`scripts/check-exr-oracle.py`). Only lossy JPEG 2000 (`LJ2K = 12`, irreversible 9/7 DWT + OpenEXR 3.5 LUT) returns `ExrError::UnsupportedCompression`.
 
+Malformed MagSgn values that exceed the decoder's integer representation are rejected as corrupt chunks before shifting or converting the sample magnitude. The existing scanline/tiled adversarial mutation regression covers the previously observed debug-build panic.
+
 ## 5. Provenance and Licensing
 
 This module is **not clean-room**. The Rust code is written for this project, but

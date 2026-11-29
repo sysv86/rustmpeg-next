@@ -1407,6 +1407,9 @@ impl<'a> MagSgnReader<'a> {
     }
 
     fn decode_value(&mut self, mn: u32, i_n: u32) -> Result<u64, ExrError> {
+        if mn >= u64::BITS {
+            return Err(ExrError::CorruptChunk("HTJ2K MagSgn value exceeds 64 bits"));
+        }
         let mut val = 0u64;
         for i in 0..mn {
             let b = u64::from(self.import_bit()?);
@@ -1806,7 +1809,9 @@ fn decode_ht_cleanup(w: usize, h: usize, dcup: &[u8]) -> Result<Vec<i64>, ExrErr
                         0
                     };
                     let sign = (v_n & 1) != 0;
-                    let sample = if sign { -(mu as i64) } else { mu as i64 };
+                    let magnitude = i64::try_from(mu)
+                        .map_err(|_| ExrError::CorruptChunk("HTJ2K sample magnitude overflow"))?;
+                    let sample = if sign { -magnitude } else { magnitude };
                     let sx = qcol * 2 + (j >> 1);
                     let sy = qy * 2 + (j & 1);
                     if sx < w && sy < h {

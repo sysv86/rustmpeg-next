@@ -131,27 +131,10 @@ pub static DR_INTERP_FILTER: [DrFilter4Tap; 32] = [
     },
 ];
 
-/// Remaps nominal angle for rectangular blocks according to AV2 wide-angle intra prediction.
+/// Remaps the prediction angle using AV2 v1.0.0 `wide_angle_mapping`.
 #[inline]
 pub fn wide_angle_remap(angle: i32, w: usize, h: usize) -> i32 {
-    if w == h {
-        return angle;
-    }
-    let ratio = if w > h { w / h } else { h / w };
-    let delta = match ratio {
-        2 => 5,
-        4 => 10,
-        8 => 14,
-        16 => 16,
-        _ => 0,
-    };
-    if w > h && angle > 180 {
-        angle + delta
-    } else if h > w && angle < 90 {
-        angle - delta
-    } else {
-        angle
-    }
+    crate::av2::transform::wide_angle_mapping(0, w, h, angle).1
 }
 
 /// Computes the above-right and below-left reference availability for intra
@@ -255,7 +238,8 @@ pub fn prepare_intra_edges_mrl<BD: BitDepth>(
         }
         let last_top = edge[tl_idx + w];
         let tr_avail = if have_top_right && px_x + w < rec_w {
-            (max_wh - w).min(rec_w - (px_x + w))
+            // §5.20.7.24 count_top_right_avail scans at most one block width.
+            (max_wh - w).min(w).min(rec_w - (px_x + w))
         } else {
             0
         };
@@ -285,7 +269,8 @@ pub fn prepare_intra_edges_mrl<BD: BitDepth>(
             edge[tl_idx - 1 - y] = rec[row * stride + left_col];
         }
         let bl_avail = if have_bottom_left && px_y + h < rec_h {
-            (max_wh - h).min(rec_h - (px_y + h))
+            // count_bottom_left_avail scans at most one block height.
+            (max_wh - h).min(h).min(rec_h - (px_y + h))
         } else {
             0
         };
@@ -1337,5 +1322,79 @@ pub fn blend_interintra<BD: BitDepth>(
             let v = (m * pred0 + (64 - m) * pred1 + 32) >> 6;
             dst[dst_off + y * dst_stride + x] = bd.clip_pixel(v);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::av2::pixel::BitDepth8;
+
+    #[test]
+    fn rectangular_intra_reference_corners_repeat_at_normative_limit() {
+        let rec: Vec<u8> = (0..16)
+            .flat_map(|y| (0..16).map(move |x| (y * 16 + x) as u8))
+            .collect();
+        let mut edge = [0u8; 512];
+        prepare_intra_edges(
+            BitDepth8,
+            &mut edge,
+            256,
+            &rec,
+            4 * 16 + 4,
+            16,
+            true,
+            true,
+            true,
+            true,
+            8,
+            4,
+            16,
+            16,
+        );
+        assert_eq!(
+            (0..12).map(|i| edge[255 - i]).collect::<Vec<_>>(),
+            vec![67, 83, 99, 115, 131, 147, 163, 179, 179, 179, 179, 179]
+        );
+        prepare_intra_edges(
+            BitDepth8,
+            &mut edge,
+            256,
+            &rec,
+            4 * 16 + 4,
+            16,
+            true,
+            true,
+            true,
+            true,
+            4,
+            8,
+            16,
+            16,
+        );
+        assert_eq!(
+            &edge[257..269],
+            &[52, 53, 54, 55, 56, 57, 58, 59, 59, 59, 59, 59]
+        );
+    }
+
+    #[test]
+    fn wide_angle_prediction_switches_reference_side() {
+        // AV2 v1.0.0 §5.20.7.29 and §7.13.2.7: a 4x8 block at 51 degrees
+        // maps to 231 degrees, and an 8x4 block at 212 maps to 32 degrees.
+        let mut edge = [40u8; 512];
+        edge[..256].fill(200);
+        let mut tall = [0u8; 32];
+        predict_intra_block(
+            BitDepth8, &mut tall, 0, 4, &edge, 256, 3, 2, 4, 8, true, true, 0, 0,
+        );
+        assert_eq!(tall, [200; 32]);
+        let mut wide = [0u8; 32];
+        predict_intra_block(
+            BitDepth8, &mut wide, 0, 8, &edge, 256, 7, 3, 8, 4, true, true, 0, 0,
+        );
+        assert_eq!(wide, [40; 32]);
+        assert_eq!(wide_angle_remap(61, 4, 8), 61);
+        assert_eq!(wide_angle_remap(209, 8, 4), 209);
     }
 }

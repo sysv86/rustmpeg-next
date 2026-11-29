@@ -469,12 +469,12 @@ struct Gen<'a> {
     pred_u: Plane16,
     pred_v: Plane16,
     /// Active reference pictures of the slice, in list order.
-    refs_l0: Vec<super::inter::RefFrame>,
-    refs_l1: Vec<super::inter::RefFrame>,
+    refs_l0: Vec<super::inter::GeneralRef>,
+    refs_l1: Vec<super::inter::GeneralRef>,
     /// `PicOrderCntVal` of the picture being decoded.
     poc: i32,
     /// Collocated picture for TMVP, with its per-4x4 MV grid and reference POCs.
-    collocated: Option<super::inter::RefFrame>,
+    collocated: Option<super::inter::GeneralRef>,
     /// `m_checkLdc`: every active reference POC is not in the future.
     check_ldc: bool,
     /// Symmetric MVD reference indices (`getSymRefIdx`, DecLib.cpp:3510-3580).
@@ -495,6 +495,8 @@ struct Gen<'a> {
     tu_cbf_y: Vec<bool>,
     tu_cbf_u: Vec<bool>,
     tu_cbf_v: Vec<bool>,
+    /// Whether TuCResMode is 2 for each chroma transform-grid cell.
+    tu_joint_c: Vec<bool>,
     tu_u: Vec<u32>,
     tu_v: Vec<u32>,
     tu_y_w: usize,
@@ -607,6 +609,8 @@ impl<'a> Gen<'a> {
                     mip,
                     split64,
                     isp,
+                    cu_x: x as u16,
+                    cu_y: y as u16,
                     ..LumaCell::default()
                 };
             }
@@ -904,8 +908,8 @@ pub(crate) fn decode_general_picture(
     qp_joint: i32,
     num_ref_idx: [u8; 2],
     bidir_pred: bool,
-    refs_l0: Vec<super::inter::RefFrame>,
-    refs_l1: Vec<super::inter::RefFrame>,
+    refs_l0: Vec<super::inter::GeneralRef>,
+    refs_l1: Vec<super::inter::GeneralRef>,
     poc: i32,
 ) -> Result<GeneralPicture, VvcError> {
     if sps.info.chroma_format_idc != 1 || !matches!(sps.info.bit_depth_luma, 8 | 10 | 12) {
@@ -990,7 +994,7 @@ pub(crate) fn decode_general_picture(
     // `DecLib.cpp:3510-3580`: nearest forward POC in L0 and nearest backward
     // POC in L1 (with the mirrored fallback) are the symmetric references.
     let mut sym_ref = [-1i8; 2];
-    let nearest = |refs: &[super::inter::RefFrame], forward: bool| -> Option<(i32, i8)> {
+    let nearest = |refs: &[super::inter::GeneralRef], forward: bool| -> Option<(i32, i8)> {
         let mut best: Option<(i32, i8)> = None;
         for (i, r) in refs.iter().enumerate() {
             let side = if forward { r.poc < poc } else { r.poc > poc };
@@ -1074,6 +1078,7 @@ pub(crate) fn decode_general_picture(
         tu_cbf_y: vec![false; lgrid_w * lgrid_h],
         tu_cbf_u: vec![false; cgrid_w * cgrid_h],
         tu_cbf_v: vec![false; cgrid_w * cgrid_h],
+        tu_joint_c: vec![false; cgrid_w.div_ceil(2) * cgrid_h.div_ceil(2)],
         tu_u: vec![u32::MAX; cgrid_w.div_ceil(2) * cgrid_h.div_ceil(2)],
         tu_v: vec![u32::MAX; cgrid_w.div_ceil(2) * cgrid_h.div_ceil(2)],
         tu_wy: vec![0; lgrid_w * lgrid_h],
@@ -1241,7 +1246,7 @@ pub(crate) fn decode_general_picture(
         apply_sao(&mut g);
     }
     if g.sps.alf_enabled && sh.alf_enabled && !no_alf {
-        apply_alf(&mut g);
+        apply_alf(&mut g)?;
     }
     let mut mv_grid = super::inter::MotionFieldGrid::new(pic_w, pic_h);
     for gy in 0..g.tu_y_h {
@@ -1644,6 +1649,8 @@ struct InterCu {
     /// `cu_affine_type_flag` (6-parameter affine model).
     affine_6param: bool,
     mmvd: bool,
+    mmvd_step: u8,
+    mmvd_direction: u8,
     ciip: bool,
     geo: bool,
     /// `geoSplitDir` for a geometric-partitioning merge.
@@ -1675,6 +1682,8 @@ impl Default for InterCu {
             affine: false,
             affine_6param: false,
             mmvd: false,
+            mmvd_step: 0,
+            mmvd_direction: 0,
             ciip: false,
             geo: false,
             geo_split_dir: 0,
@@ -1688,6 +1697,56 @@ impl Default for InterCu {
             smvd: 0,
             imv: 0,
             bcw: 2,
+        }
+    }
+}
+
+impl InterCu {
+    /// Regular merge and CIIP signal a merge index. MMVD instead signals
+    /// the base index plus a refinement distance and direction.
+    fn read_merge_payload(
+        &mut self,
+        dec: &mut BinDecoder<'_>,
+        ctx: &mut CtxStore,
+        max_merge_cand: u8,
+    ) {
+        if self.mmvd {
+            (self.merge_idx, self.mmvd_step, self.mmvd_direction) =
+                mmvd_merge_idx(dec, ctx, max_merge_cand);
+        } else {
+            self.merge_idx = unary_index(dec, ctx, ctx::MERGE_IDX, usize::from(max_merge_cand));
+        }
+    }
+
+    fn has_sbt_syntax(&self, root_cbf: bool) -> bool {
+        root_cbf && !self.skip && !self.ciip
+    }
+
+    fn regular_merge_candidate(
+        &self,
+        list: &[super::inter::InterMergeCand],
+        fullpel: bool,
+        poc: i32,
+        ref_poc: impl Fn(usize, i8) -> Option<i32>,
+    ) -> Result<super::inter::InterMergeCand, VvcError> {
+        let base = list
+            .get(usize::from(self.merge_idx))
+            .copied()
+            .ok_or_else(|| VvcError::Bitstream("merge candidate index out of range".into()))?;
+        if self.mmvd {
+            // H.266 §7.4.12.7 and §8.5.2.7, Eq. (488)–(491).
+            Ok(super::inter::derive_mmvd_candidate(
+                list,
+                usize::from(self.merge_idx),
+                self.mmvd_step,
+                self.mmvd_direction,
+                fullpel,
+                poc,
+                ref_poc(0, base.mv_field[0].ref_idx),
+                ref_poc(1, base.mv_field[1].ref_idx),
+            ))
+        } else {
+            Ok(base)
         }
     }
 }
@@ -2436,18 +2495,6 @@ fn decode_inter_cu(
             };
             if regular {
                 cu.mmvd = g.sps.mmvd_enabled && bit_is_on(dec, ctx, ctx::MMVD_FLAG);
-                if cu.mmvd {
-                    let (base_idx, step, position) =
-                        mmvd_merge_idx(dec, ctx, g.sps.max_num_merge_cand);
-                    let _ = (base_idx, step, position);
-                } else {
-                    cu.merge_idx = unary_index(
-                        dec,
-                        ctx,
-                        ctx::MERGE_IDX,
-                        usize::from(g.sps.max_num_merge_cand),
-                    );
-                }
             } else if ciip_avail && geo_avail {
                 cu.ciip = bit_is_on(dec, ctx, ctx::CIIP_FLAG);
                 cu.geo = !cu.ciip;
@@ -2455,6 +2502,10 @@ fn decode_inter_cu(
                 cu.ciip = true;
             } else {
                 cu.geo = true;
+            }
+            // H.266 §7.3.11.7: CIIP also signals the regular merge index.
+            if regular || cu.ciip {
+                cu.read_merge_payload(dec, ctx, g.sps.max_num_merge_cand);
             }
             if cu.geo {
                 // `merge_idx()` for a geometric-partitioning merge: the split
@@ -2641,7 +2692,8 @@ fn decode_inter_cu(
 
     // `sbt_mode()`
     let mut sbt = 0u8;
-    if root_cbf {
+    // H.266 §7.3.11.5: CIIP excludes subblock-transform syntax.
+    if cu.has_sbt_syntax(root_cbf) {
         sbt = decode_sbt_mode(g, dec, ctx, &node, cu.affine)?;
     }
 
@@ -2732,20 +2784,22 @@ fn apply_prediction(g: &mut Gen<'_>, node: &Node) {
     // A residual-free inter CU still has transform blocks spanning the whole
     // CU. VTM marks them before deblocking so its TU boundaries are visible;
     // without this, the filter silently skips those edges.
-    mark_tu(
-        g,
-        &TuData {
-            x: node.x,
-            y: node.y,
-            w: node.w,
-            h: node.h,
-            component: 0,
-            levels: Vec::new(),
-            cbf: false,
-            ts: false,
-            joint: 0,
-        },
-    );
+    for component in 0..3 {
+        mark_tu(
+            g,
+            &TuData {
+                x: node.x,
+                y: node.y,
+                w: node.w,
+                h: node.h,
+                component,
+                levels: Vec::new(),
+                cbf: false,
+                ts: false,
+                joint: 0,
+            },
+        );
+    }
     let (w, h) = (node.w, node.h);
     let (cw, ch) = (w / 2, h / 2);
     for j in 0..h {
@@ -2786,97 +2840,122 @@ fn mc_block(
     bdof: bool,
     dmvr: bool,
 ) -> Result<CuPrediction, VvcError> {
-    let r0: Vec<&super::inter::RefFrame> = g.refs_l0.iter().collect();
-    let r1: Vec<&super::inter::RefFrame> = g.refs_l1.iter().collect();
-    if (cand.inter_dir & 1) != 0
-        && cand.mv_field[0].ref_idx >= 0
-        && cand.mv_field[0].ref_idx as usize >= r0.len()
-    {
-        return Err(VvcError::Bitstream(
-            "missing L0 reference picture".to_string(),
-        ));
-    }
-    if (cand.inter_dir & 2) != 0
-        && cand.mv_field[1].ref_idx >= 0
-        && cand.mv_field[1].ref_idx as usize >= r1.len()
-    {
-        return Err(VvcError::Bitstream(
-            "missing L1 reference picture".to_string(),
-        ));
-    }
-    // All motion vectors in the inter reconstruction state are kept in the
-    // internal 1/16-pel precision expected by the interpolation kernels; AMVR
-    // conversion happens once when the coded MVD is added to the predictor.
+    let reference = |list: usize| -> Result<Option<&super::inter::GeneralRefFrame>, VvcError> {
+        if cand.inter_dir & (1 << list) == 0 {
+            return Ok(None);
+        }
+        let refs = if list == 0 { &g.refs_l0 } else { &g.refs_l1 };
+        let index = usize::try_from(cand.mv_field[list].ref_idx)
+            .map_err(|_| VvcError::Bitstream("negative active reference index".into()))?;
+        let frame = refs
+            .get(index)
+            .ok_or_else(|| VvcError::Bitstream(format!("missing L{list} reference picture")))?;
+        if frame.y.bit_depth != g.bit_depth
+            || frame.u.bit_depth != g.bit_depth
+            || frame.v.bit_depth != g.bit_depth
+        {
+            return Err(VvcError::Unsupported("mixed reference bit depths"));
+        }
+        Ok(Some(frame.as_ref()))
+    };
+    let r0 = reference(0)?;
+    let r1 = reference(1)?;
     let active_wp =
         g.sh.pred_weight_table
             .as_ref()
             .or(g.ph.pred_weight_table.as_ref());
-    if g.bit_depth > 8 || active_wp.is_some() {
-        let lift = |p: &super::predict::Plane, bd: u8| -> Plane16 {
-            let mut out = Plane16::new(p.width, p.height, bd);
-            for (dst, &src) in out.data.iter_mut().zip(p.data.iter()) {
-                *dst = u16::from(src);
-            }
-            out
-        };
-        let (r0_y, r0_u, r0_v, r0_poc) =
-            if (cand.inter_dir & 1) != 0 && cand.mv_field[0].ref_idx >= 0 {
-                let rf = r0[cand.mv_field[0].ref_idx as usize];
-                (
-                    Some(lift(&rf.y, g.bit_depth)),
-                    Some(lift(&rf.u, g.bit_depth)),
-                    Some(lift(&rf.v, g.bit_depth)),
-                    rf.poc,
-                )
-            } else {
-                (None, None, None, g.poc)
-            };
-        let (r1_y, r1_u, r1_v, r1_poc) =
-            if (cand.inter_dir & 2) != 0 && cand.mv_field[1].ref_idx >= 0 {
-                let rf = r1[cand.mv_field[1].ref_idx as usize];
-                (
-                    Some(lift(&rf.y, g.bit_depth)),
-                    Some(lift(&rf.u, g.bit_depth)),
-                    Some(lift(&rf.v, g.bit_depth)),
-                    rf.poc,
-                )
-            } else {
-                (None, None, None, g.poc)
-            };
-        let (py, pcb, pcr) = super::inter::predict_inter_pu_16(
-            cand,
-            r0_y.as_ref(),
-            r0_u.as_ref(),
-            r0_v.as_ref(),
-            r1_y.as_ref(),
-            r1_u.as_ref(),
-            r1_v.as_ref(),
-            g.poc,
-            r0_poc,
-            r1_poc,
-            node.x,
-            node.y,
-            node.w,
-            node.h,
-            g.bit_depth,
-            super::predict::ChromaFormatIdc::Chroma420,
-            active_wp,
-            bdof,
-            dmvr,
-        );
-        return Ok((
-            py.into_iter().map(i32::from).collect(),
-            pcb.into_iter().map(i32::from).collect(),
-            pcr.into_iter().map(i32::from).collect(),
-        ));
-    }
-    Ok(super::inter::predict_inter_pu(
-        cand, &r0, &r1, g.poc, node.x, node.y, node.w, node.h, bdof, dmvr,
+    let short_term = r0.is_none_or(|r| !r.is_long_term) && r1.is_none_or(|r| !r.is_long_term);
+    let (py, pcb, pcr) = super::inter::predict_inter_pu_16(
+        cand,
+        r0.map(|r| &r.y),
+        r0.map(|r| &r.u),
+        r0.map(|r| &r.v),
+        r1.map(|r| &r.y),
+        r1.map(|r| &r.u),
+        r1.map(|r| &r.v),
+        g.poc,
+        r0.map_or(g.poc, |r| r.poc),
+        r1.map_or(g.poc, |r| r.poc),
+        node.x,
+        node.y,
+        node.w,
+        node.h,
+        g.bit_depth,
+        super::predict::ChromaFormatIdc::Chroma420,
+        active_wp,
+        bdof && short_term,
+        dmvr && short_term,
+    );
+    Ok((
+        py.into_iter().map(i32::from).collect(),
+        pcb.into_iter().map(i32::from).collect(),
+        pcr.into_iter().map(i32::from).collect(),
     ))
 }
 
-/// Store the prediction of the current coding unit in the `pred_*` planes.
-fn write_prediction(g: &mut Gen<'_>, node: &Node, py: &[i32], pcb: &[i32], pcr: &[i32]) {
+/// GPM uses unrounded, centered internal-precision samples from each
+/// uni-prediction, as required by H.266 §8.5.7.1–2.
+fn mc_gpm(
+    g: &Gen<'_>,
+    node: &Node,
+    cand: &super::inter::InterMergeCand,
+) -> Result<CuPrediction, VvcError> {
+    use super::inter::{interpolate_chroma_block_format_16, interpolate_luma_block_16};
+    let list = match cand.inter_dir {
+        1 => &g.refs_l0,
+        2 => &g.refs_l1,
+        _ => {
+            return Err(VvcError::Bitstream(
+                "invalid GPM uni-prediction candidate".into(),
+            ));
+        }
+    };
+    let field = cand.mv_field[usize::from(cand.inter_dir == 2)];
+    let r = list
+        .get(field.ref_idx as usize)
+        .ok_or_else(|| VvcError::Bitstream("missing GPM reference picture".into()))?;
+    let (x, y, w, h) = (node.x as isize, node.y as isize, node.w, node.h);
+    let (cx, cy, cw, ch) = (x / 2, y / 2, w / 2, h / 2);
+    if r.y.bit_depth != g.bit_depth || r.u.bit_depth != g.bit_depth || r.v.bit_depth != g.bit_depth
+    {
+        return Err(VvcError::Unsupported("mixed reference bit depths"));
+    }
+    let chroma = |p| {
+        interpolate_chroma_block_format_16(
+            p,
+            cx,
+            cy,
+            cw,
+            ch,
+            field.mv,
+            true,
+            super::predict::ChromaFormatIdc::Chroma420,
+        )
+    };
+    Ok((
+        interpolate_luma_block_16(&r.y, x, y, w, h, field.mv, true, false, false),
+        chroma(&r.u),
+        chroma(&r.v),
+    ))
+}
+
+/// Forward-map inter luma before adding residuals (H.266 Eq. 1213).
+fn map_inter_luma(reshaper: Option<&LmcsReshaper16>, sample: i32) -> i32 {
+    reshaper.map_or(sample, |r| {
+        i32::from(r.fwd_lut[sample.clamp(0, (1 << r.bit_depth) - 1) as usize])
+    })
+}
+
+/// Store the prediction in the reconstruction domain. CIIP has already
+/// mapped its inter contribution before blending (H.266 Eq. 997–998).
+fn write_prediction(
+    g: &mut Gen<'_>,
+    node: &Node,
+    py: &[i32],
+    pcb: &[i32],
+    pcr: &[i32],
+    ciip: bool,
+) {
     let max = (1i32 << g.bit_depth) - 1;
     let (cw, ch) = (node.w / 2, node.h / 2);
     for j in 0..node.h {
@@ -2884,7 +2963,12 @@ fn write_prediction(g: &mut Gen<'_>, node: &Node, py: &[i32], pcb: &[i32], pcr: 
             g.pred_y.set(
                 node.x + i,
                 node.y + j,
-                py[j * node.w + i].clamp(0, max) as u16,
+                if ciip {
+                    py[j * node.w + i]
+                } else {
+                    map_inter_luma(g.lmcs.as_ref(), py[j * node.w + i])
+                }
+                .clamp(0, max) as u16,
             );
         }
     }
@@ -3542,7 +3626,7 @@ fn reconstruct_inter_cu(
                     use_alt_hpel_if: false,
                 };
                 let (py, pcb, pcr) = mc_block(g, &sub, &cand, false, false)?;
-                write_prediction(g, &sub, &py, &pcb, &pcr);
+                write_prediction(g, &sub, &py, &pcb, &pcr, false);
             }
         }
         for gy in (node.y / 4)..((node.y + node.h).div_ceil(4)).min(g.tu_y_h) {
@@ -3587,15 +3671,12 @@ fn reconstruct_inter_cu(
         let hmvp = g.hmvp.clone();
         let col = merge_tmvp(g, node, is_b_ciip);
         let list = derive_merge_list(g, node, &hmvp, col, is_b_ciip);
-        let cand = list
-            .get(usize::from(cu.merge_idx))
-            .copied()
-            .unwrap_or_else(|| {
-                *list
-                    .first()
-                    .unwrap_or(&super::inter::InterMergeCand::default())
-            });
-        let (iy, icb, icr) = mc_block(g, node, &cand, false, false)?;
+        let cand =
+            cu.regular_merge_candidate(&list, g.ph.fpel_mmvd, g.poc, |l, r| g.ref_poc(l, r))?;
+        let (mut iy, icb, icr) = mc_block(g, node, &cand, false, false)?;
+        for sample in &mut iy {
+            *sample = map_inter_luma(g.lmcs.as_ref(), *sample);
+        }
         let intra_plan = CuPlan {
             intra: true,
             mode: 0,
@@ -3622,7 +3703,7 @@ fn reconstruct_inter_cu(
         } else {
             (icb, icr)
         };
-        write_prediction(g, node, &py, &pcb, &pcr);
+        write_prediction(g, node, &py, &pcb, &pcr, true);
         g.set_lcell_inter(
             node.x,
             node.y,
@@ -3662,15 +3743,41 @@ fn reconstruct_inter_cu(
             .get(usize::from(cu.geo_cand[1]))
             .copied()
             .unwrap_or_else(fallback);
-        let (y0, u0, v0) = mc_block(g, node, &c0, false, false)?;
-        let (y1, u1, v1) = mc_block(g, node, &c1, false, false)?;
+        let (y0, u0, v0) = mc_gpm(g, node, &c0)?;
+        let (y1, u1, v1) = mc_gpm(g, node, &c1)?;
         let (cw, ch) = (node.w / 2, node.h / 2);
-        let py =
-            super::inter::predict_gpm_block(&y0, &y1, node.w, node.h, cu.geo_split_dir, true, 0, 0);
-        let pcb = super::inter::predict_gpm_block(&u0, &u1, cw, ch, cu.geo_split_dir, false, 1, 1);
-        let pcr = super::inter::predict_gpm_block(&v0, &v1, cw, ch, cu.geo_split_dir, false, 1, 1);
+        let py = super::inter::predict_gpm_internal(
+            &y0,
+            &y1,
+            node.w,
+            node.h,
+            cu.geo_split_dir,
+            0,
+            0,
+            g.bit_depth,
+        );
+        let pcb = super::inter::predict_gpm_internal(
+            &u0,
+            &u1,
+            cw,
+            ch,
+            cu.geo_split_dir,
+            1,
+            1,
+            g.bit_depth,
+        );
+        let pcr = super::inter::predict_gpm_internal(
+            &v0,
+            &v1,
+            cw,
+            ch,
+            cu.geo_split_dir,
+            1,
+            1,
+            g.bit_depth,
+        );
         let cand = c0;
-        write_prediction(g, node, &py, &pcb, &pcr);
+        write_prediction(g, node, &py, &pcb, &pcr, false);
         g.set_lcell_inter(
             node.x,
             node.y,
@@ -3711,13 +3818,7 @@ fn reconstruct_inter_cu(
         let hmvp = g.hmvp.clone();
         let col = merge_tmvp(g, node, is_b);
         let list = derive_merge_list(g, node, &hmvp, col, is_b);
-        list.get(usize::from(cu.merge_idx))
-            .copied()
-            .unwrap_or_else(|| {
-                *list
-                    .first()
-                    .unwrap_or(&super::inter::InterMergeCand::default())
-            })
+        cu.regular_merge_candidate(&list, g.ph.fpel_mmvd, g.poc, |l, r| g.ref_poc(l, r))?
     } else {
         let mut c = super::inter::InterMergeCand {
             inter_dir: cu.inter_dir,
@@ -3810,9 +3911,9 @@ fn reconstruct_inter_cu(
         && !cu.affine
         && !cu.ciip
         && !cu.mmvd;
-    let dmvr = g.sps.dmvr_enabled && !g.ph.dmvr_disabled && cu.merge;
+    let dmvr = g.sps.dmvr_enabled && !g.ph.dmvr_disabled && cu.merge && !cu.mmvd;
     let (py, pcb, pcr) = mc_block(g, node, &cand, bdof, dmvr)?;
-    write_prediction(g, node, &py, &pcb, &pcr);
+    write_prediction(g, node, &py, &pcb, &pcr, false);
 
     g.set_lcell_inter(
         node.x,
@@ -4534,6 +4635,22 @@ fn max_tu_tiles(w: usize, h: usize, nx: usize, ny: usize) -> Vec<(usize, usize, 
     out
 }
 
+fn append_zero_residual_tus(tus: &mut Vec<TuData>, node: &Node, joint: bool) {
+    for component in 0..if joint { 3 } else { 1 } {
+        tus.push(TuData {
+            x: node.x,
+            y: node.y,
+            w: node.w,
+            h: node.h,
+            component,
+            levels: Vec::new(),
+            cbf: false,
+            ts: false,
+            joint: 0,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn transform_unit(
     g: &mut Gen<'_>,
@@ -4556,19 +4673,10 @@ fn transform_unit(
     let mut cbf = [false; 3];
     let mut jccr = 0u8;
     if no_residual {
-        // A subblock-transform tile without residual infers every cbf to 0 and
-        // codes no coefficient syntax (`TransformUnit::checkTuNoResidual`).
-        tus.push(TuData {
-            x: node.x,
-            y: node.y,
-            w: lw,
-            h: lh,
-            component: 0,
-            levels: Vec::new(),
-            cbf: false,
-            ts: false,
-            joint: 0,
-        });
+        // H.266 §7.4.12.7: all coded block flags are inferred zero on
+        // the residual-free SBT partition. Reconstruction still writes
+        // the predictions and records transform boundaries for every component.
+        append_zero_residual_tus(tus, node, joint);
         return Ok(());
     }
     if chroma_tree || (joint && !isp) {
@@ -5926,7 +6034,12 @@ fn mark_tu(g: &mut Gen<'_>, t: &TuData) {
         };
         for yy in (y / 2)..((y + h).div_ceil(2)).min(g.cgrid_h) {
             for xx in (x / 2)..((x + w).div_ceil(2)).min(g.cgrid_w) {
-                cbf_map[yy * g.cgrid_w + xx] = t.cbf;
+                // H.266 §8.8.3.5 counts the joint residual flag for both
+                // chroma components, even when only one carries coefficients.
+                cbf_map[yy * g.cgrid_w + xx] = t.cbf || t.joint != 0;
+                if yy < g.tu_c_h && xx < g.tu_c_w {
+                    g.tu_joint_c[yy * g.tu_c_w + xx] = t.joint == 3;
+                }
             }
         }
         for yy in y..(y + h).min(g.cgrid_h) {
@@ -5949,6 +6062,37 @@ fn luma_lens(size_p: u16, size_q: u16) -> (usize, usize) {
     }
     let side = |v: u16| if v >= 32 { 7 } else { 3 };
     (side(size_p), side(size_q))
+}
+
+/// H.266 §8.8.3.4, Eq. 1229–1230 and 1240–1241: limit filter
+/// lengths next to a coding-block edge with subblock prediction.
+fn subblock_boundary_lens(
+    (lp, lq): (usize, usize),
+    p: Option<LumaCell>,
+    q: Option<LumaCell>,
+    x: usize,
+    y: usize,
+    vertical: bool,
+) -> (usize, usize) {
+    let Some(q) = q else { return (lp, lq) };
+    let (pos, origin) = if vertical {
+        (x, usize::from(q.cu_x))
+    } else {
+        (y, usize::from(q.cu_y))
+    };
+    if pos != origin {
+        return (lp, lq);
+    }
+    // A length greater than five implies a transform dimension of at least
+    // 32, hence more than one subblock along this axis.
+    (
+        if p.is_some_and(|c| c.affine) {
+            lp.min(5)
+        } else {
+            lp
+        },
+        if q.affine { lq.min(5) } else { lq },
+    )
 }
 
 /// `maxFilterLengthP`/`maxFilterLengthQ` of a chroma block edge (H.266 §8.8.3.3).
@@ -6073,18 +6217,15 @@ fn derive_bipred_deblock_bs(
 /// Chroma boundary strength (`xGetBoundaryStrengthSingle`, COMPONENT_Cb/Cr):
 /// 2 for intra, 1 for a coded chroma residual, otherwise 0.
 fn deblock_bs_chroma(g: &Gen<'_>, x: usize, y: usize, vertical: bool, comp: usize) -> u8 {
-    let (pc, qc) = if vertical {
-        (
-            g.cgrid.get((y / 2) * g.cgrid_w + x / 2 - 1),
-            g.cgrid.get((y / 2) * g.cgrid_w + x / 2),
-        )
-    } else {
-        (
-            g.cgrid.get((y / 2 - 1) * g.cgrid_w + x / 2),
-            g.cgrid.get((y / 2) * g.cgrid_w + x / 2),
-        )
+    // H.266 §8.8.3.5: chroma CU mode is taken from the coding block
+    // containing the actual sample, not from the transform-block grid.
+    // Joint-tree CUs store their mode in the co-located luma cell.
+    let intra_or_ciip = |cx, cy| {
+        g.ccell(cx, cy).is_some_and(|c| c.intra)
+            || g.lcell(cx * 2, cy * 2).is_some_and(|c| c.intra || c.ciip)
     };
-    if pc.is_some_and(|c| c.intra) || qc.is_some_and(|c| c.intra) {
+    let p = if vertical { (x - 1, y) } else { (x, y - 1) };
+    if intra_or_ciip(p.0, p.1) || intra_or_ciip(x, y) {
         return 2;
     }
     let cbf = if comp == 1 { &g.tu_cbf_u } else { &g.tu_cbf_v };
@@ -6095,6 +6236,20 @@ fn deblock_bs_chroma(g: &Gen<'_>, x: usize, y: usize, vertical: bool, comp: usiz
         (at(x / 2, y / 2 - 1), at(x / 2, y / 2))
     };
     u8::from(pcbf || qcbf)
+}
+
+/// H.266 §8.8.3.6.4, Eq. 1343: average the QPs of the two chroma TUs,
+/// selecting QpCbCr instead of the component QP for TuCResMode equal to 2.
+fn deblock_chroma_qp(g: &Gen<'_>, p: usize, q: usize, comp: usize) -> i32 {
+    let component_qp = if comp == 1 { g.qp_cb } else { g.qp_cr };
+    let qp = |cell| {
+        if g.tu_joint_c[cell] {
+            g.qp_joint
+        } else {
+            component_qp
+        }
+    };
+    (qp(p) + qp(q) + 1) >> 1
 }
 
 fn apply_deblock(g: &mut Gen<'_>) {
@@ -6120,7 +6275,14 @@ fn apply_deblock(g: &mut Gen<'_>) {
             let lc = ((y / 4) * g.tu_y_w) + (x / 4 - 1);
             let rc = (y / 4) * g.tu_y_w + x / 4;
             if g.tu_y[lc] != u32::MAX && g.tu_y[rc] != u32::MAX && g.tu_y[lc] != g.tu_y[rc] {
-                let (lp, lq) = luma_lens(g.tu_wy[lc], g.tu_wy[rc]);
+                let (lp, lq) = subblock_boundary_lens(
+                    luma_lens(g.tu_wy[lc], g.tu_wy[rc]),
+                    g.lcell(x - 1, y),
+                    g.lcell(x, y),
+                    x,
+                    y,
+                    true,
+                );
                 let mut lines = [[0i32; 16]; 4];
                 for (i, line) in lines.iter_mut().enumerate() {
                     let yy = (y + i).min(h - 1);
@@ -6171,7 +6333,14 @@ fn apply_deblock(g: &mut Gen<'_>) {
                 && g.tu_y[bc] != u32::MAX
                 && g.tu_y[tc_cell] != g.tu_y[bc]
             {
-                let (lp, lq) = luma_lens(g.tu_hy[tc_cell], g.tu_hy[bc]);
+                let (lp, lq) = subblock_boundary_lens(
+                    luma_lens(g.tu_hy[tc_cell], g.tu_hy[bc]),
+                    g.lcell(x, y - 1),
+                    g.lcell(x, y),
+                    x,
+                    y,
+                    false,
+                );
                 let mut lines = [[0i32; 16]; 4];
                 for (i, line) in lines.iter_mut().enumerate() {
                     let xx = (x + i).min(w - 1);
@@ -6208,8 +6377,6 @@ fn apply_deblock(g: &mut Gen<'_>) {
     let cvis_w = g.vis_w.div_ceil(2);
     let cvis_h = g.vis_h.div_ceil(2);
     for comp in 1..3usize {
-        let qp = if comp == 1 { g.qp_cb } else { g.qp_cr };
-        let qp = qp.clamp(0, 63) as u8;
         let (beta_c, tc_c) = if comp == 1 {
             (g.sh.cb_beta_offset_div2 as i8, g.sh.cb_tc_offset_div2 as i8)
         } else {
@@ -6242,6 +6409,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                 let rc = (y / 2) * tuw + x / 2;
                 if cmap[lc] != u32::MAX && cmap[rc] != u32::MAX && cmap[lc] != cmap[rc] {
                     let bs = deblock_bs_chroma(g, x, y, true, comp);
+                    let qp = deblock_chroma_qp(g, lc, rc, comp);
                     let plane = if comp == 1 { &mut g.u } else { &mut g.v };
                     let (lp, lq) = chroma_lens(wmap[lc], wmap[rc], false);
                     let mut lines = [[0i32; 8]; 2];
@@ -6253,16 +6421,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                             *v = i32::from(plane.get(xx, yy));
                         }
                     }
-                    filter::deblock_chroma_edge(
-                        &mut lines,
-                        i32::from(qp),
-                        bs,
-                        beta_c,
-                        tc_c,
-                        lp,
-                        lq,
-                        bd,
-                    );
+                    filter::deblock_chroma_edge(&mut lines, qp, bs, beta_c, tc_c, lp, lq, bd);
                     for (i, line) in lines.iter().enumerate() {
                         let yy = (y + i).min(ch - 1);
                         for k in 0..8 {
@@ -6288,6 +6447,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                 let bc = (y / 2) * tuw + x / 2;
                 if cmap[tc_cell] != u32::MAX && cmap[bc] != u32::MAX && cmap[tc_cell] != cmap[bc] {
                     let bs = deblock_bs_chroma(g, x, y, false, comp);
+                    let qp = deblock_chroma_qp(g, tc_cell, bc, comp);
                     let plane = if comp == 1 { &mut g.u } else { &mut g.v };
                     let (lp, lq) =
                         chroma_lens(hmap[tc_cell], hmap[bc], y.is_multiple_of(g.ctu / 2));
@@ -6300,16 +6460,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                             *v = i32::from(plane.get(xx, yy));
                         }
                     }
-                    filter::deblock_chroma_edge(
-                        &mut lines,
-                        i32::from(qp),
-                        bs,
-                        beta_c,
-                        tc_c,
-                        lp,
-                        lq,
-                        bd,
-                    );
+                    filter::deblock_chroma_edge(&mut lines, qp, bs, beta_c, tc_c, lp, lq, bd);
                     for (i, line) in lines.iter().enumerate() {
                         let xx = (x + i).min(cw - 1);
                         for k in 0..8 {
@@ -6363,7 +6514,7 @@ fn apply_sao(g: &mut Gen<'_>) {
     }
 }
 
-fn apply_alf(g: &mut Gen<'_>) {
+fn apply_alf(g: &mut Gen<'_>) -> Result<(), VvcError> {
     let src_y = g.y.clone();
     let src_u = g.u.clone();
     let src_v = g.v.clone();
@@ -6378,10 +6529,17 @@ fn apply_alf(g: &mut Gen<'_>) {
             let w = ctu.min(g.vis_w - x0);
             let h = ctu.min(g.vis_h - y0);
             if let Some(mode) = g.alf_luma[idx] {
-                let aps =
-                    g.sh.alf_aps_ids_luma
-                        .first()
-                        .and_then(|&id| g.aps.alf[usize::from(id & 7)].as_ref());
+                // The CTU selects an entry of the slice's luma APS list.
+                // Fixed filters do not refer to an APS.
+                let aps = match mode {
+                    AlfLumaMode::Fixed(_) => None,
+                    AlfLumaMode::Aps(k) => {
+                        g.sh.alf_aps_ids_luma
+                            .get(k)
+                            .and_then(|&id| g.aps.alf.get(usize::from(id)))
+                            .and_then(Option::as_ref)
+                    }
+                };
                 alf_luma_block(
                     &src_y,
                     &mut g.y,
@@ -6396,7 +6554,7 @@ fn apply_alf(g: &mut Gen<'_>) {
                     mode,
                     aps,
                     g.bit_depth,
-                );
+                )?;
             }
             for comp in 1..3usize {
                 let alt = if comp == 1 {
@@ -6481,6 +6639,7 @@ fn apply_alf(g: &mut Gen<'_>) {
             }
         }
     }
+    Ok(())
 }
 
 /// Cross-component ALF for one chroma CTU (`AdaptiveLoopFilter.cpp:1333-1448`,
@@ -6563,7 +6722,7 @@ fn alf_luma_block(
     mode: AlfLumaMode,
     aps: Option<&super::hls::VvcAlfAps>,
     bit_depth: u8,
-) {
+) -> Result<(), VvcError> {
     let bd = bit_depth.clamp(8, 12);
     let max_val = dst.max_sample();
     let clip_table = if bd >= 12 {
@@ -6602,18 +6761,19 @@ fn alf_luma_block(
                     c.copy_from_slice(&filter::ALF_FIXED_FILTER_COEFF[fi][..12]);
                     (c, [0u8; 12])
                 }
-                AlfLumaMode::Aps(k) => {
-                    let aps = aps.expect("ALF APS");
-                    let fi = usize::from(aps.filter_coeff_delta_idx[class_idx.min(24)])
-                        .min(aps.luma_filters.len().saturating_sub(1));
-                    let c = aps.luma_filters[fi];
+                AlfLumaMode::Aps(_) => {
+                    let aps =
+                        aps.ok_or_else(|| VvcError::Bitstream("missing luma ALF APS".into()))?;
+                    let fi = usize::from(aps.filter_coeff_delta_idx[class_idx.min(24)]);
+                    let c = *aps.luma_filters.get(fi).ok_or_else(|| {
+                        VvcError::Bitstream("invalid luma ALF filter index".into())
+                    })?;
                     let mut cl = [0u8; 12];
                     if aps.luma_clip {
                         if let Some(x) = aps.luma_clip_idx.get(fi) {
                             cl = *x;
                         }
                     }
-                    let _ = k;
                     (c, cl)
                 }
             };
@@ -6703,6 +6863,7 @@ fn alf_luma_block(
         }
         by += 4;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6874,6 +7035,206 @@ fn split_cabac_entry_points<'a>(cabac: &'a [u8], offsets: &[u32]) -> Vec<&'a [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subblock_prediction_caps_deblock_lengths_at_cu_edges() {
+        let predicted = LumaCell {
+            affine: true,
+            cu_x: 32,
+            cu_y: 0,
+            ..Default::default()
+        };
+        let intra = LumaCell {
+            intra: true,
+            cu_x: 0,
+            cu_y: 64,
+            ..Default::default()
+        };
+        assert_eq!(
+            subblock_boundary_lens((7, 7), Some(predicted), Some(intra), 40, 64, false),
+            (5, 7)
+        );
+        assert_eq!(
+            subblock_boundary_lens((7, 7), Some(intra), Some(predicted), 32, 24, true),
+            (7, 5)
+        );
+        assert_eq!(
+            subblock_boundary_lens((7, 7), Some(predicted), Some(predicted), 40, 24, true),
+            (7, 7)
+        );
+        assert_eq!(
+            subblock_boundary_lens((3, 1), Some(predicted), Some(intra), 40, 64, false),
+            (3, 1)
+        );
+    }
+
+    #[test]
+    fn regular_merge_payload_retains_mmvd_and_ciip_indices() {
+        use super::super::cabac::BinEncoder;
+        use super::super::inter::{InterMergeCand, Mv, MvField};
+
+        // MMVD base=1, distance index=4, direction=+x. A following CIIP
+        // merge index of 2 must consume its own regular merge bins.
+        let mut enc = BinEncoder::new();
+        let mut enc_ctx = CtxStore::new_b_slice(26);
+        enc.encode_bin(true, &mut enc_ctx.models[ctx::MMVD_MERGE_IDX]);
+        enc.encode_bin(true, &mut enc_ctx.models[ctx::MMVD_STEP_MVP_IDX]);
+        for _ in 0..3 {
+            enc.encode_bin_ep(true);
+        }
+        enc.encode_bin_ep(false);
+        enc.encode_bin_ep(false);
+        enc.encode_bin_ep(false);
+        enc.encode_bin(true, &mut enc_ctx.models[ctx::MERGE_IDX]);
+        enc.encode_bin_ep(true);
+        enc.encode_bin_ep(false);
+        enc.encode_bin_trm(true);
+        let bytes = enc.finish_and_align();
+        let mut dec = BinDecoder::new(&bytes).unwrap();
+        let mut dec_ctx = CtxStore::new_b_slice(26);
+        let mut mmvd = InterCu {
+            merge: true,
+            mmvd: true,
+            ..Default::default()
+        };
+        mmvd.read_merge_payload(&mut dec, &mut dec_ctx, 6);
+        assert_eq!(
+            (mmvd.merge_idx, mmvd.mmvd_step, mmvd.mmvd_direction),
+            (1, 4, 0)
+        );
+        let base = InterMergeCand {
+            inter_dir: 3,
+            mv_field: [
+                MvField::new(Mv::new(16, 0), 0),
+                MvField::new(Mv::new(-16, 0), 0),
+            ],
+            bcw_idx: 2,
+            use_alt_hpel_if: false,
+        };
+        let list = [
+            InterMergeCand::uni_l0(0, Mv::ZERO),
+            base,
+            InterMergeCand::uni_l0(0, Mv::new(9, -3)),
+        ];
+        let refined = mmvd
+            .regular_merge_candidate(&list, false, 4, |l, _| Some(if l == 0 { 0 } else { 8 }))
+            .unwrap();
+        assert_eq!(refined.mv_field[0].mv, Mv::new(80, 0));
+        assert_eq!(refined.mv_field[1].mv, Mv::new(-80, 0));
+        assert!(mmvd.has_sbt_syntax(true));
+        let mut ciip = InterCu {
+            merge: true,
+            ciip: true,
+            ..Default::default()
+        };
+        ciip.read_merge_payload(&mut dec, &mut dec_ctx, 6);
+        assert_eq!(ciip.merge_idx, 2);
+        assert_eq!(
+            ciip.regular_merge_candidate(&list, false, 4, |_, _| Some(0))
+                .unwrap(),
+            list[2]
+        );
+        assert!(!ciip.has_sbt_syntax(true));
+        assert!(dec.end_of_slice().is_ok());
+    }
+
+    #[test]
+    fn lmcs_inter_mapping_precedes_residual_and_ciip_blend() {
+        // OrgCW=64 at ten bits. A nonidentity first bin of width 80
+        // maps 32 to 40 exactly; CIIP maps before the weighted blend.
+        let mut deltas = [0i16; 16];
+        deltas[0] = 16;
+        deltas[1] = -17;
+        let aps = super::super::hls::VvcLmcsAps {
+            min_bin_idx: 0,
+            max_bin_idx: 15,
+            bin_cw_delta: deltas,
+            chroma_res_scaling_offset: 0,
+        };
+        let lmcs = LmcsReshaper16::from_aps(&aps, 10);
+        assert_eq!(map_inter_luma(None, 32), 32);
+        assert_eq!(map_inter_luma(Some(&lmcs), 32), 40);
+        assert_eq!(map_inter_luma(Some(&lmcs), 32) + 8, 48);
+        assert_eq!(
+            ciip_blend_samples(&[map_inter_luma(Some(&lmcs), 32)], &[80], 1),
+            [50]
+        );
+    }
+
+    #[test]
+    fn sbt_zero_residual_partition_retains_all_joint_tree_components() {
+        // A 16x16 CU with a 1/4-width residual on its right leaves a
+        // 12x16 prediction-only partition (H.266 Eq. 1083–1088).
+        let (x, y, w, h) = sbt_tu_tiles(16, 16, 6)[0];
+        assert!(sbt_tile_has_no_residual(6, 0));
+        assert_eq!((w, h), (12, 16));
+        let node = Node {
+            x,
+            y,
+            w,
+            h,
+            qt_depth: 0,
+            mtt_depth: 0,
+            bt_depth: 0,
+            part_idx: 0,
+            last_split: Split::None,
+            implicit_bt_depth: 0,
+            checkd_implicit: false,
+            implicit_split: Split::None,
+            tree: TreeType::Joint,
+            mode_type: ModeType::All,
+            series: [0; 8],
+            series_len: 0,
+        };
+        let mut tus = Vec::new();
+        append_zero_residual_tus(&mut tus, &node, true);
+        assert_eq!(tus.len(), 3);
+        for (component, tu) in tus.iter().enumerate() {
+            assert_eq!((tu.x, tu.y, tu.w, tu.h), (x, y, w, h));
+            assert_eq!(tu.component, component);
+            assert!(!tu.cbf && !tu.ts && tu.joint == 0 && tu.levels.is_empty());
+        }
+        tus.clear();
+        append_zero_residual_tus(&mut tus, &node, false);
+        assert_eq!(tus.len(), 1);
+        assert_eq!(tus[0].component, 0);
+    }
+
+    #[test]
+    fn luma_alf_rejects_missing_or_invalid_aps() {
+        let src = Plane16::new(8, 8, 8);
+        let mut dst = src.clone();
+        let empty = super::super::hls::VvcAlfAps {
+            luma_clip: false,
+            luma_filters: Vec::new(),
+            luma_clip_idx: Vec::new(),
+            filter_coeff_delta_idx: [0; 25],
+            chroma_clip: false,
+            chroma_filters: Vec::new(),
+            chroma_clip_idx: Vec::new(),
+            cc_cb_filters: Vec::new(),
+            cc_cr_filters: Vec::new(),
+        };
+        for aps in [None, Some(&empty)] {
+            let result = alf_luma_block(
+                &src,
+                &mut dst,
+                0,
+                0,
+                8,
+                8,
+                8,
+                8,
+                32,
+                28,
+                AlfLumaMode::Aps(0),
+                aps,
+                8,
+            );
+            assert!(matches!(result, Err(VvcError::Bitstream(_))));
+            assert_eq!(dst.data, src.data);
+        }
+    }
 
     fn plan(mode: u8, isp: predict::IspMode, w: usize, h: usize) -> CuPlan {
         CuPlan {

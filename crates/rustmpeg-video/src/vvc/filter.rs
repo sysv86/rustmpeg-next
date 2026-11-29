@@ -1924,64 +1924,10 @@ pub fn apply_sao_region_16(
     h: usize,
     sao: SaoType,
 ) {
-    let bd = src.bit_depth.clamp(8, 12);
-    let max_val = src.max_sample();
-    let band_shift = bd - 5;
-    let w_lim = (bx + w).min(src.width);
-    let h_lim = (by + h).min(src.height);
-
-    match sao {
-        SaoType::Off => {}
-        SaoType::BandOffset { band_pos, offsets } => {
-            for y in by..h_lim {
-                for x in bx..w_lim {
-                    let s = i32::from(src.get(x, y));
-                    let band = ((s >> band_shift) as u8).wrapping_sub(band_pos) & 31;
-                    if band < 4 {
-                        // `sao_offset_abs` is signalled with
-                        // `Min(BitDepth, 10) - 5` bits, so the value is already
-                        // expressed in sample units and is not rescaled
-                        // (`H.266 §7.4.9.3`, `SampleAdaptiveOffset.cpp:159-167`).
-                        let off = i32::from(offsets[band as usize]);
-                        dst.set(x, y, (s + off).clamp(0, max_val) as u16);
-                    }
-                }
-            }
-        }
-        SaoType::EdgeOffset { eo_class, offsets } => {
-            let (dx, dy): (isize, isize) = match eo_class & 3 {
-                0 => (1, 0),
-                1 => (0, 1),
-                2 => (1, 1),
-                _ => (1, -1),
-            };
-            for y in by..h_lim {
-                for x in bx..w_lim {
-                    let ix = x as isize;
-                    let iy = y as isize;
-                    if ix - dx < 0
-                        || ix + dx >= src.width as isize
-                        || iy - dy < 0
-                        || iy + dy >= src.height as isize
-                    {
-                        continue;
-                    }
-                    let c = i32::from(src.get(x, y));
-                    let a = i32::from(src.get((ix - dx) as usize, (iy - dy) as usize));
-                    let b = i32::from(src.get((ix + dx) as usize, (iy + dy) as usize));
-                    let edge_idx = 2 + (c - a).signum() + (c - b).signum();
-                    let off = match edge_idx {
-                        0 => i32::from(offsets[0]),
-                        1 => i32::from(offsets[1]),
-                        3 => i32::from(offsets[2]),
-                        4 => i32::from(offsets[3]),
-                        _ => 0,
-                    };
-                    dst.set(x, y, (c + off).clamp(0, max_val) as u16);
-                }
-            }
-        }
-    }
+    // The full-picture region is the same operation as the visible-bounds
+    // variant. In particular, both neighbours must be available for every
+    // edge orientation (H.266 §8.8.4.2), including the negative diagonal.
+    apply_sao_region_bounded_16(src, dst, bx, by, w, h, src.width, src.height, sao);
 }
 
 /// Apply one SAO type over a region of a 16-bit picture whose visible extent is
@@ -2108,7 +2054,9 @@ pub fn apply_alf_luma_plane_16(plane: &mut Plane16, aps: &VvcAlfAps) {
             let base_coeffs: [i16; 12] = if !aps.luma_filters.is_empty() {
                 aps.luma_filters[filt_idx]
             } else {
-                let fixed = ALF_CLASS_TO_FILTER_MAPPING[class_idx][0] as usize;
+                // The mapping is indexed by fixed filter set, then class
+                // (H.266 §8.8.5.2, Table 48). This fallback uses set zero.
+                let fixed = ALF_CLASS_TO_FILTER_MAPPING[0][class_idx] as usize;
                 let mut arr = [0i16; 12];
                 arr.copy_from_slice(&ALF_FIXED_FILTER_COEFF[fixed][..12]);
                 arr
@@ -3054,6 +3002,52 @@ pub struct SaoBlkParams {
 #[cfg(test)]
 mod sao_region_parity {
     use super::*;
+
+    #[test]
+    fn alf_fixed_set_zero_accepts_high_activity_directional_classes() {
+        let samples: Vec<u16> = (0..64)
+            .map(|i| if i % 8 % 2 == 0 { 0 } else { 1023 })
+            .collect();
+        let mut plane = Plane16::from_slice(8, 8, 10, &samples).unwrap();
+        let (class_idx, _) = classify_alf_4x4_16(&plane, 0, 0);
+        assert!(class_idx >= 16);
+        let aps = VvcAlfAps {
+            luma_clip: false,
+            luma_filters: Vec::new(),
+            luma_clip_idx: Vec::new(),
+            filter_coeff_delta_idx: [0; 25],
+            chroma_clip: false,
+            chroma_filters: Vec::new(),
+            chroma_clip_idx: Vec::new(),
+            cc_cb_filters: Vec::new(),
+            cc_cr_filters: Vec::new(),
+        };
+        apply_alf_luma_plane_16(&mut plane, &aps);
+        assert!(plane.data.iter().all(|&sample| sample <= 1023));
+    }
+
+    #[test]
+    fn sao_negative_diagonal_skips_unavailable_picture_neighbours() {
+        for bit_depth in [8, 10, 12] {
+            let samples = [64, 64, 64, 64, 96, 64, 64, 64, 64];
+            let src = Plane16::from_slice(3, 3, bit_depth, &samples).unwrap();
+            let mut dst = src.clone();
+            apply_sao_region_16(
+                &src,
+                &mut dst,
+                0,
+                0,
+                3,
+                3,
+                SaoType::EdgeOffset {
+                    eo_class: 3,
+                    offsets: [2, 1, -1, -2],
+                },
+            );
+            // Only the interior sample has both diagonal neighbours.
+            assert_eq!(dst.data, [64, 64, 64, 64, 94, 64, 64, 64, 64]);
+        }
+    }
     /// `apply_sao_region_bounded_16` at 8-bit must reproduce
     /// `apply_sao_region_bounded` sample for sample, including the visible
     /// boundary rule of the edge-offset classes.

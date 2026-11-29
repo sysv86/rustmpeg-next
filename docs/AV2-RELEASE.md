@@ -1,5 +1,136 @@
 # AV2 release close-out (units 1–13)
 
+## Stabilization wave 4 (2026-11-29)
+
+Reference CDF selection and averaging (`avg_cdf_type=0`) follow AV2 v1.0.0
+§5.18.3 and §6.17.2 for the supported ordinary tile path. The decoder retains
+full display order hints and reference-picture identity for selection, blends
+distinct inherited CDFs with the normative 7:1 weighting and rounding, and
+preserves adaptation state and padding. The two independent four-picture
+flat I420 AVM probes (64x64 and 256x192) are exact against both dav2d
+`cef3280` and AVM `e0e3aa8`; the ignored regression additionally verifies
+distinct selected reference CDFs with differing inherited state. Their
+avg-disabled companion streams also match both oracles.
+
+All 18 integrated AV2 smoke cases pass (13 generated and five independent
+AVM streams). The fixture generator reproduces the averaged-CDF streams
+byte-for-byte. The Y4M writer rejects incompatible frame dimensions, format
+and plane lengths before writing a frame marker; the decode example uses
+the decoded first-picture geometry, not the IVF nominal dimensions.
+
+Remaining blockers: gradient four-picture probes still differ at picture
+four, with avg off/on respectively 380/250 bytes at 64x64 and
+17,875/16,824 bytes at 256x192. Scaled warp and multi-tile CDF averaging
+remain unsupported. Independently encoded resolution-changing probes
+(256x192 followed by 205x154, warp enabled/disabled) failed chroma syntax
+in picture four before the Y4M guard; this is not evidence of scaled-MC
+conformance. Other textured probes had disagreeing external oracles and
+are not counted as passes. Stable beta is not established.
+
+## Historical stabilization wave 3 (2026-11-29)
+
+All 16 AV2 smoke cases (13 generated and three independent AVM streams)
+are byte-exact against dav2d `cef3280` and AVM `e0e3aa8`. The independent
+warped-inter stream now matches all three pictures. Warp parameter-bank
+seeding and per-superblock access counts follow §5.20.2.2 and §6.19.2.1;
+WARPMV predictor precision follows §5.20.7.13 and §7.12.2.2, and the
+warped-neighbour context matches the signalled reference (§7.11.4).
+The encoder uses the same bank seeding and neighbour counting.
+
+The new `av2-warp-multisb` regression encodes a 256x192, three-picture
+I420 zoom sequence at QP 40. Before the encoder correction, picture two
+differed by 12,260 bytes from dav2d. After correction, all three pictures
+match both external decoders and the local decoder; 18 warped blocks
+are selected across the two inter pictures. The smoke runner requires
+actual warp selection, as well as reconstruction equality.
+
+The ignored AV2 oracle suite also passes all 14 tests on this snapshot.
+
+This is a scoped differential result, not full AV2 conformance. Scaled
+warp and averaged reference CDF paths remain unsupported. No new GPU
+stage, dependency, or third-party implementation-source reuse was added.
+
+## Historical stabilization wave 2 (2026-11-29)
+
+The independent smoke runner now compares the encoder reconstruction and the
+local decoder separately against both dav2d `cef3280` and AVM `e0e3aa8`, even
+when one local path fails. All 12 generated AV2 cases pass, including odd
+65x65 pictures in I420/I422/I444, 10-bit I444, chroma restoration and tiles.
+Two of three independently AVM-generated streams pass (key and non-warp inter).
+The third, warped inter, remains non-exact. The combined AV2/VVC smoke matrix
+passes 25/26 cases; this is not exhaustive conformance.
+
+- Partition sizes and subsampled residual geometry follow v1.0.0 §6.11.4 and
+  §5.20.3.2. An additional 27 single-picture size/chroma combinations match
+  dav2d, including non-superblock-aligned and odd dimensions.
+- Signed chroma interpolation phases, shared chroma prediction per luma leaf,
+  and reference CDF retention and adaptation-counter decay (§7.5) repair the
+  independent three-picture non-warp inter stream: all samples match.
+- Frame-level chroma restoration syntax follows §5.18.7.11 and §5.20.10.6:
+  chroma class count, filter-group selection, and paired coefficient symmetry.
+  All 28 three-picture restoration configurations match dav2d and AVM.
+- The extended 4x4 warp kernel implements unscaled §7.13.3.20, with the
+  normative 65-phase six-tap `Ext_Warped_Filters` table from §9.5 (official
+  AOMedia AV2 v1.0.0 specification, no new implementation-source reuse).
+  Small chroma blocks are bounded to their own output rectangle. Invalid
+  shear can use the extended kernel; scaled warp and averaged reference
+  CDFs return explicit unsupported errors.
+
+The warp stream now decodes all three pictures, but the second and third
+have 15,886 and 70,152 differing samples respectively against both oracles.
+Warp parameter derivation and syntax remain open. The ignored oracle suite initially
+passed 13/14 tests, including the new external non-warp CDF regression;
+the remaining 10-bit deblocking regression (18 chroma samples in the
+second picture of 256x192 I420 QP 100) was subsequently fixed by the
+zero-threshold early return in §7.17.7.2. All 14 ignored AV2 oracle tests now pass, including experimental 12-bit
+deblocking comparisons. The 12-bit draft comparisons remain outside
+v1.0.0. `scripts/generate-av2-oracle-fixtures.py` regenerates the three
+independent input streams; their IVF SHA-256 digests were identical to the
+original probes. No stable-beta designation is made.
+
+## Historical wave 1: normative profile correction (2026-11-29)
+
+The final **AV2 Bitstream & Decoding Process Specification v1.0.0** (28 May
+2026), §6.4.1 Table 6.3 and Annex A.2 Table A.1, defines only 8- and 10-bit
+streams. Values of `bit_depth_idc` greater than 1 are reserved. All 12-bit
+results in the historical reports below refer to the existing experimental
+draft syntax, not AV2 v1.0.0 conformance.
+
+The encoder now signals profile 0 for I400/I420, 3 for I422, and 4 for I444
+at 8/10 bits. The decoder validates the profile against the signalled chroma
+format, including rejection of reserved profile identifiers. Profile 31 is
+the configurable profile. The existing experimental 12-bit path is unchanged.
+`cargo test -p rustmpeg-video --lib sequence_profiles_match_av2_v1_annex_a`
+passed, checking all 32 profile values, four chroma formats and both normative
+bit depths.
+
+The previous `dav2d` revisions `bff8e5c` and `d7df541` reject the corrected
+I422/I444 profile identifiers. The external `dav2d` revision
+`cef32808c0e78979e2fbec52d73033f1ef681cb9` (29 November 2026, BSD-2-Clause,
+scalar release build) accepts profile 4; the 64x64 10-bit I444 three-frame
+case is byte-exact against both that decoder and AVM v1.0.0 `avmdec` from
+`e0e3aa8`. I422 profile rejection is resolved in AVM, but the 96x64 I422
+and 100x68 I420 streams still fail independent decoding, so they are not
+conformance passes. No third-party implementation code was incorporated.
+
+The reproducible differential smoke runner is
+`scripts/check-video-conformance.py`; see `docs/README.md` for invocation.
+
+The subsequent intra fixes implement wide-angle mapping (§5.20.7.29,
+§7.13.2.7), the thin-rectangle mode set (§5.20.5.5), and corner extension
+limits (§5.20.7.24, §7.13.2.1). Independent AVM-generated 64x64 and
+256x192 key pictures are now byte-exact against dav2d `cef3280`.
+The focused AV2 suite passed 168 tests (13 ignored). The final smoke matrix
+passed 6/10 AV2 cases: five generated streams and one independent key stream.
+Two generated streams (100x68 I420 and 96x64 I422) fail external decoding;
+the independent inter stream rejects its third picture, and the warp stream
+differs from the oracle. The latter two streams have exact key pictures.
+Before the final corner fix, the ignored oracle suite passed 11/13; restoration
+and 10-bit deblocking remained failing and were not re-run in that suite.
+Stable beta is blocked; the smoke result is not full conformance.
+
+## Historical close-out
+
 Date: 2026-10-30
 Scope: final verification matrix, per-unit status, robustness probes, and the
 release checklist for the AV2 v1.0.0 subset in `rustmpeg-video::av2`.
@@ -246,7 +377,7 @@ repository.
 
 Supported and verified in this close-out:
 
-- OBU/IVF/Y4M containers; 8/10/12-bit; I420/I422/I444 (I400 is covered by
+- OBU/IVF/Y4M containers; 8/10-bit plus experimental draft 12-bit; I420/I422/I444 (I400 is covered by
   the in-tree layout round trip); 64/128 superblocks; uniform tiles (1/2/4);
   intra and single-reference inter.
 - Intra: DC/directional/smooth/Paeth/MRL/DIP/filter-intra/CfL/palette/IntraBC.

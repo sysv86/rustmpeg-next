@@ -40,6 +40,12 @@ pub struct RefFrameInfo {
     pub qidx: u16,
     /// Reference frame order hint (`frame_offset`).
     pub poc: i32,
+    /// Full reference display order hint, including wrapped LSBs.
+    pub display_order_hint: i32,
+    /// Whether the reference was marked for implicit or immediate output.
+    pub showable: bool,
+    /// Decode counter shared by every slot refreshed by the same picture.
+    pub frame_counter: u64,
     /// Resolved frame-level NS Wiener filters per plane (`RefFrameLrWienerNs`,
     /// `RefFrameFiltersOn`; AV2 §5.18.7.11). Used by `temporal_pred_flag`.
     pub ns: [NSWienerPlane; 3],
@@ -357,6 +363,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeader> {
     seq.hbd = match br.get_vlc()? {
         1 => 0,
         0 => 1,
+        // Experimental draft extension, outside AV2 v1.0.0 Table 6.3.
         2 => 2,
         other => {
             return Err(Av2Error::BitstreamError(format!(
@@ -364,6 +371,23 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeader> {
             )));
         }
     };
+    // AV2 v1.0.0 Annex A.2, Table A.1. Validate the normative 8/10-bit
+    // profiles; the pre-existing experimental 12-bit path has no such profile.
+    if seq.hbd <= 1 {
+        let valid_profile = match seq.profile {
+            0..=2 => matches!(seq.layout, PixelLayout::I400 | PixelLayout::I420),
+            3 => seq.layout != PixelLayout::I444,
+            4 => seq.layout != PixelLayout::I422,
+            31 => true,
+            _ => false,
+        };
+        if !valid_profile {
+            return Err(Av2Error::BitstreamError(format!(
+                "invalid AV2 profile {} for {:?}",
+                seq.profile, seq.layout
+            )));
+        }
+    }
     if !seq.reduced_still_picture_header {
         seq.lcr_id = br.get_bits(3)? as u8;
         seq.still_picture = br.get_bit()? != 0;
@@ -708,8 +732,7 @@ pub fn parse_tile_group_slice<'a>(
         br.get_bit()? != 0
     };
     let parsed_fh = if fh_present {
-        let mut fh = parse_frame_header(seq, &mut br, obu.obu_type, ref_info)?;
-        fh.tlayer_id = obu.tlayer_id;
+        let fh = parse_frame_header_at_layer(seq, &mut br, obu.obu_type, ref_info, obu.tlayer_id)?;
         Some(fh)
     } else {
         None
@@ -956,63 +979,120 @@ fn get_ref_frames_implicit(
     n_refs.min(crate::av2::headers::REFS_PER_FRAME) as u8
 }
 
-/// Derives `DerivedPrimaryRefFrame` when the frame header does not signal one.
-///
-/// AV2 Spec v1.0.0 §7.8 and dav2d `derive_pri_sec_ref`: choose the two eligible
-/// references (non-key/non-intra) with the smallest `|qidx - base_q_idx|`, then
-/// the smallest POC distance; the first of the two is the primary reference.
-fn derive_primary_ref(seq: &SequenceHeader, fh: &FrameHeader, ref_info: &[RefFrameInfo; 16]) -> u8 {
-    let mut refs = [PRIMARY_REF_NONE, PRIMARY_REF_NONE];
-    let mut best = 0usize;
-    let mut best_qdiff = [0i32; 2];
-    let mut best_pocdiff = [0i32; 2];
-    let mut best_poc = [0i32; 2];
-    let nbits = seq.order_hint_n_bits as i32;
+/// AV2 v1.0.0 §5.18.3: reconstruct the full display order hint from its LSBs.
+fn display_order_hint(
+    seq: &SequenceHeader,
+    fh: &FrameHeader,
+    obu_type: ObuType,
+    lsbs: i32,
+    ref_info: &[RefFrameInfo; 16],
+) -> Result<i32> {
+    if obu_type == ObuType::ClosedLoopKf || seq.order_hint_n_bits == 0 {
+        return Ok(lsbs);
+    }
+    let max_disp = ref_info
+        .iter()
+        .filter(|info| {
+            info.present
+                && info.showable
+                && (if seq.tlayer_dependency_present {
+                    seq.tlayer_dependencies[fh.tlayer_id as usize] & (1 << info.tlayer_id) != 0
+                } else {
+                    fh.tlayer_id >= info.tlayer_id
+                })
+                && (if seq.mlayer_dependency_present {
+                    seq.mlayer_dependencies[fh.mlayer_id as usize] & (1 << info.mlayer_id) != 0
+                } else {
+                    fh.mlayer_id >= info.mlayer_id
+                })
+        })
+        .map(|info| info.display_order_hint)
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    let modulus = 1i32 << seq.order_hint_n_bits;
+    let offset = max_disp - (modulus >> 1) - lsbs;
+    let hint = if offset >= 0 {
+        lsbs + ((offset >> seq.order_hint_n_bits) + 1) * modulus
+    } else {
+        lsbs
+    };
+    if hint >= 1 << 29 {
+        return Err(Av2Error::BitstreamError(
+            "display order hint exceeds the normative range".to_string(),
+        ));
+    }
+    Ok(hint)
+}
+
+/// AV2 v1.0.0 §5.18.3: choose distinct primary and secondary reference pictures.
+fn derive_primary_secondary_refs(
+    fh: &FrameHeader,
+    ref_info: &[RefFrameInfo; 16],
+) -> Result<(u8, u8)> {
+    if fh.frame_type != FrameType::Inter {
+        return Ok((PRIMARY_REF_NONE, PRIMARY_REF_NONE));
+    }
+    // Lexicographic order: QP distance, size-adjusted display distance, newer hint.
+    type Candidate = ((i32, i32, i32), u8);
+    let mut best: [Option<Candidate>; 2] = [None; 2];
     for i in 0..(fh.n_ref_frames as usize).min(fh.refidx.len()) {
-        let slot = fh.refidx[i];
-        if slot < 0 {
+        let Ok(slot) = usize::try_from(fh.refidx[i]) else {
             continue;
-        }
-        let info = ref_info[slot as usize];
-        if !info.present || info.is_intra {
+        };
+        let Some(info) = ref_info.get(slot) else {
+            continue;
+        };
+        if !info.present
+            || info.is_intra
+            || info.display_order_hint < 0
+            || ref_info[..slot]
+                .iter()
+                .any(|other| other.present && other.frame_counter == info.frame_counter)
+        {
             continue;
         }
         let qdiff = (info.qidx as i32 - fh.quant.yac as i32).abs();
-        let pocdiff = get_poc_diff(nbits, fh.frame_offset as i32, info.poc).abs();
-        for n in 0..2 {
-            let m = if n == 0 { best } else { 1 - best };
-            if refs[m] == PRIMARY_REF_NONE
-                || qdiff < best_qdiff[m]
-                || (qdiff == best_qdiff[m]
-                    && (pocdiff < best_pocdiff[m]
-                        || (pocdiff == best_pocdiff[m]
-                            && get_poc_diff(nbits, best_poc[m], info.poc) < 0)))
-            {
-                let other = 1 - m;
-                refs[other] = i as u8;
-                best_pocdiff[other] = pocdiff;
-                best_qdiff[other] = qdiff;
-                best_poc[other] = info.poc;
-                if n == 0 {
-                    best = other;
-                }
-                break;
-            }
+        let area = (info.width.max(1) as u64) * (info.height.max(1) as u64);
+        let ratio = area.ilog2() as i32;
+        let dist = (fh.display_order_hint - info.display_order_hint)
+            .clamp(-127, 127)
+            .abs();
+        let score = (qdiff, dist - 2 * ratio, -info.display_order_hint);
+        if best[0].is_none_or(|(s, _)| score < s) {
+            best[1] = best[0];
+            best[0] = Some((score, i as u8));
+        } else if best[1].is_none_or(|(s, _)| score < s) {
+            best[1] = Some((score, i as u8));
         }
     }
-    if best != 0 {
-        refs.swap(0, 1);
+    let [mut primary, mut secondary] =
+        best.map(|candidate| candidate.map_or(PRIMARY_REF_NONE, |(_, idx)| idx));
+    if fh.primary_ref_signaled != 0 {
+        let signaled = fh.primary_ref_frame;
+        if signaled == PRIMARY_REF_NONE {
+            return Ok((PRIMARY_REF_NONE, PRIMARY_REF_NONE));
+        }
+        if signaled >= fh.n_ref_frames || signaled as usize >= fh.refidx.len() {
+            return Err(Av2Error::BitstreamError(
+                "primary reference index out of range".to_string(),
+            ));
+        }
+        if signaled != primary {
+            if secondary == PRIMARY_REF_NONE || secondary == signaled {
+                secondary = primary;
+            }
+            primary = signaled;
+        }
     }
-    refs[0]
+    Ok((primary, secondary))
 }
 
 /// Parses a `frame_header_info()` from the current reader position.
 /// Reads one frame-level NS Wiener filter bank (`read_wienerns_filter(...,
 /// readFrameFilters = 1)`, AV2 Spec v1.0.0 §5.20.10.6).
-///
-/// The `dav2d` parser (the acceptance oracle) does not consume
-/// `wiener_ns_uv_sym` for frame filters, so this reader follows it: chroma
-/// subsets are always fully coded.
+/// Chroma uses one class, no translated PC Wiener group and optional
+/// paired coefficients (§5.20.10.6).
 fn read_wienerns_frame_filter(
     seq: &SequenceHeader,
     n_ref_frames: u8,
@@ -1033,16 +1113,14 @@ fn read_wienerns_frame_filter(
             "invalid Wiener NS class count {n_classes}"
         )));
     }
-    let mask = seq.rst_disable_mask[usize::from(plane > 0)];
-    let n_ref_filters = if mask & 1 != 0 {
-        16usize
-    } else {
-        48usize.saturating_sub(n_classes)
-    };
+    let nopcw = seq.rst_disable_mask[0] & 1 != 0;
+    let n_filters = if nopcw { 16usize } else { 64 };
+    let min_pcw = if plane == 0 && !nopcw { 16 } else { 0 };
+    let n_ref_filters = n_filters.saturating_sub(n_classes + min_pcw);
 
     // Collect reference frame filters in `RefLrWienerNs` order: the current
     // plane first, then the other chroma plane for chroma.
-    let mut ref_filters = [[0i8; 18]; 48];
+    let mut ref_filters = [[0i8; 18]; 64];
     let mut n_refs = 0usize;
     for r in 0..(n_ref_frames as usize).min(refidx.len()) {
         let slot = refidx[r];
@@ -1073,32 +1151,56 @@ fn read_wienerns_frame_filter(
         }
     }
 
-    let n_filters = if mask & 1 != 0 { 16usize } else { 64 };
-    let mut grp_cnt = [0usize; 3];
-    grp_cnt[0] = n_classes;
-    grp_cnt[1] = n_refs;
-    grp_cnt[2] = n_filters.saturating_sub(grp_cnt[0] + grp_cnt[1]);
+    let pcw_count = if plane == 0 && !nopcw {
+        n_filters.saturating_sub(n_classes + n_refs)
+    } else {
+        0
+    };
     let mut filter_refs = [0usize; 64];
-    let mut pred_grp = 2 - usize::from(grp_cnt[1] > 2);
-    let nnz_grps = 1 + usize::from(grp_cnt[1] > 0) + usize::from(grp_cnt[2] > 0);
-    let mut grp_ref_cnt = [0usize; 3];
-    for n in 0..n_classes {
-        let group = if nnz_grps == 1 || br.get_bit()? == 0 {
-            pred_grp
-        } else if nnz_grps == 2 {
-            2 - usize::from(grp_cnt[2] == 0) - pred_grp
-        } else if br.get_bit()? != 0 {
-            2 - usize::from(pred_grp == 2)
-        } else {
-            usize::from(pred_grp == 0)
-        };
-        grp_ref_cnt[group] += 1;
-        if grp_ref_cnt[group] + usize::from(group < pred_grp) > grp_ref_cnt[pred_grp] {
-            pred_grp = group;
+    let mut group_hits = [0usize; 3];
+    let predict_group = |counts: &[usize; 3]| -> usize {
+        let mut pred = 0;
+        for i in 1..3 {
+            if counts[i] > counts[pred] {
+                pred = i;
+            }
         }
-        let base = grp_cnt[0] * usize::from(group > 0) + grp_cnt[1] * usize::from(group == 2);
-        let range = if group != 0 { grp_cnt[group] } else { n + 1 };
-        filter_refs[n] = base
+        pred
+    };
+    for (n, target) in filter_refs.iter_mut().enumerate().take(n_classes) {
+        let counts = [n + 1, n_refs, pcw_count];
+        let pred = if n == 0 {
+            if n_refs > 2 {
+                1
+            } else {
+                predict_group(&counts)
+            }
+        } else {
+            predict_group(&group_hits)
+        };
+        let mut alternatives = [0usize; 2];
+        let mut len = 0;
+        for (i, &count) in counts.iter().enumerate() {
+            if i != pred && count > 0 {
+                alternatives[len] = i;
+                len += 1;
+            }
+        }
+        let group = if len == 0 || br.get_bit()? == 0 {
+            pred
+        } else if len == 1 {
+            alternatives[0]
+        } else {
+            alternatives[br.get_bit()? as usize]
+        };
+        group_hits[group] += 1;
+        let base = match group {
+            0 => 0,
+            1 => n_classes,
+            _ => n_classes + n_refs,
+        };
+        let range = counts[group];
+        *target = base
             + if range == 1 {
                 0
             } else {
@@ -1117,7 +1219,7 @@ fn read_wienerns_frame_filter(
         if r != 0 {
             if r < n_classes {
                 ref_filter = ns.filter[r - 1];
-            } else if r < n_classes + grp_cnt[1] {
+            } else if r < n_classes + n_refs {
                 ref_filter = ref_filters[r - n_classes];
             } else {
                 return Err(Av2Error::Unsupported(
@@ -1138,6 +1240,7 @@ fn read_wienerns_frame_filter(
             }
             subset = s + 1;
         }
+        let symmetric = plane > 0 && subset > 0 && br.get_bit()? != 0;
         let present: &[bool] = if plane == 0 {
             &WIENER_NS_TAPS_PRESENT_Y[subset]
         } else {
@@ -1145,17 +1248,23 @@ fn read_wienerns_frame_filter(
         };
         let min = &WIENER_NS_TAPS_MIN[usize::from(plane > 0)];
         let k = &WIENER_NS_TAPS_K[usize::from(plane > 0)];
-        for j in 0..n_coeffs {
-            if !present[j] {
-                continue;
-            }
-            let low = min[j] as i32;
-            let mx = 1u32 << k[j];
-            let v =
+        let mut j = 0;
+        while j < n_coeffs {
+            let v = if present[j] {
+                let low = min[j] as i32;
+                let mx = 1u32 << k[j];
                 br.get_bits_subexp_u((ref_filter[j] as i32 - low) as u32, mx, k[j] as i32 - 3)?
                     as i32
-                    + low;
+                    + low
+            } else {
+                0
+            };
             ns.filter[n][j] = v as i8;
+            if symmetric && j >= 6 {
+                ns.filter[n][j + 1] = v as i8;
+                j += 1;
+            }
+            j += 1;
         }
     }
     Ok(())
@@ -1167,7 +1276,18 @@ pub fn parse_frame_header(
     obu_type: ObuType,
     ref_info: &[RefFrameInfo; 16],
 ) -> Result<FrameHeader> {
+    parse_frame_header_at_layer(seq, br, obu_type, ref_info, 0)
+}
+
+fn parse_frame_header_at_layer(
+    seq: &SequenceHeader,
+    br: &mut BitReader<'_>,
+    obu_type: ObuType,
+    ref_info: &[RefFrameInfo; 16],
+    tlayer_id: u8,
+) -> Result<FrameHeader> {
     let mut fh = FrameHeader::default();
+    fh.tlayer_id = tlayer_id;
     fh.primary_ref_frame = PRIMARY_REF_NONE;
     fh.secondary_ref_frame = PRIMARY_REF_NONE;
 
@@ -1219,7 +1339,10 @@ pub fn parse_frame_header(
     } else {
         fh.frame_size_override = br.get_bit()? as u8;
     }
-    fh.frame_offset = br.get_bits(seq.order_hint_n_bits as u32)? as u8;
+    let order_hint_lsbs = br.get_bits(seq.order_hint_n_bits as u32)?;
+    fh.frame_offset = order_hint_lsbs as u8;
+    fh.display_order_hint =
+        display_order_hint(seq, &fh, obu_type, order_hint_lsbs as i32, ref_info)?;
     if fh.frame_type == FrameType::Inter {
         fh.primary_ref_signaled = br.get_bit()? as u8;
         if obu_type != ObuType::LeadingTip && obu_type != ObuType::Tip {
@@ -1512,9 +1635,7 @@ pub fn parse_frame_header(
     // DerivedPrimaryRefFrame: when the primary reference is not signalled, the
     // value is derived from the reference slot metadata. Segmentation syntax
     // reads `segmentation_update_map` only for a non-NONE primary reference.
-    if fh.is_inter_or_switch() && fh.primary_ref_signaled == 0 {
-        fh.primary_ref_frame = derive_primary_ref(seq, &fh, ref_info);
-    }
+    (fh.primary_ref_frame, fh.secondary_ref_frame) = derive_primary_secondary_refs(&fh, ref_info)?;
 
     // segmentation_params()
     fh.segmentation.enabled = br.get_bit()? as u8;
@@ -1882,10 +2003,10 @@ pub fn parse_frame_header(
                             fh.restoration.planes[p].ns.num_classes = rpd.num_classes;
                             fh.restoration.planes[p].ns.filter = rpd.filter;
                         } else {
-                            let idx = br.get_bits(3)? as u8;
+                            let idx = if p == 0 { br.get_bits(3)? as u8 } else { 0 };
                             fh.restoration.planes[p].ns.num_classes_idx = idx;
                             fh.restoration.planes[p].ns.num_classes =
-                                1 + idx + idx.saturating_sub(3) + 2 * idx.saturating_sub(5);
+                                [1, 2, 3, 4, 6, 8, 12, 16][idx as usize];
                         }
                     } else {
                         fh.restoration.planes[p].ns.num_classes_idx = 0;
@@ -2398,6 +2519,105 @@ mod tests {
     use crate::av2::obu::{build_default_sequence_header, write_seq_hdr_obu};
 
     #[test]
+    fn primary_secondary_refs_use_qp_size_display_distance_and_distinct_pictures() {
+        let mut refs = [RefFrameInfo::default(); 16];
+        refs[1] = RefFrameInfo {
+            present: true,
+            qidx: 100,
+            display_order_hint: 254,
+            width: 64,
+            height: 64,
+            frame_counter: 1,
+            ..RefFrameInfo::default()
+        };
+        refs[4] = refs[1]; // A second slot for the same decoded picture.
+        refs[2] = RefFrameInfo {
+            display_order_hint: 257,
+            frame_counter: 2,
+            ..refs[1]
+        };
+        refs[3] = RefFrameInfo {
+            display_order_hint: 253,
+            width: 128,
+            height: 128,
+            frame_counter: 3,
+            ..refs[1]
+        };
+        refs[5] = RefFrameInfo {
+            qidx: 101,
+            display_order_hint: 258,
+            frame_counter: 5,
+            ..refs[1]
+        };
+        let mut fh = FrameHeader {
+            frame_type: FrameType::Inter,
+            display_order_hint: 258,
+            n_ref_frames: 5,
+            ..FrameHeader::default()
+        };
+        fh.quant.yac = 100;
+        fh.refidx[..5].copy_from_slice(&[4, 1, 2, 3, 5]);
+        assert_eq!(derive_primary_secondary_refs(&fh, &refs).unwrap(), (2, 3));
+
+        // The older larger picture has the same distance score as slot 2;
+        // the newer display hint wins that tie, regardless of wrapped LSBs.
+        fh.primary_ref_signaled = 1;
+        fh.primary_ref_frame = 3;
+        assert_eq!(derive_primary_secondary_refs(&fh, &refs).unwrap(), (3, 2));
+        fh.primary_ref_frame = 1;
+        assert_eq!(derive_primary_secondary_refs(&fh, &refs).unwrap(), (1, 3));
+        fh.primary_ref_frame = PRIMARY_REF_NONE;
+        assert_eq!(
+            derive_primary_secondary_refs(&fh, &refs).unwrap(),
+            (PRIMARY_REF_NONE, PRIMARY_REF_NONE)
+        );
+
+        // Only the later alias is active; it must not become a derived reference.
+        fh.primary_ref_signaled = 0;
+        fh.n_ref_frames = 1;
+        assert_eq!(
+            derive_primary_secondary_refs(&fh, &refs).unwrap(),
+            (PRIMARY_REF_NONE, PRIMARY_REF_NONE)
+        );
+    }
+
+    #[test]
+    fn display_order_hint_wrap_ignores_unshowable_and_ineligible_layers() {
+        let mut seq = build_default_sequence_header(64, 64, PixelLayout::I420, 8, false);
+        seq.order_hint_n_bits = 10;
+        let fh = FrameHeader::default();
+        let mut refs = [RefFrameInfo::default(); 16];
+        refs[0] = RefFrameInfo {
+            present: true,
+            showable: true,
+            display_order_hint: 1023,
+            ..RefFrameInfo::default()
+        };
+        refs[1] = RefFrameInfo {
+            showable: false,
+            display_order_hint: 4095,
+            ..refs[0]
+        };
+        refs[2] = RefFrameInfo {
+            tlayer_id: 1,
+            display_order_hint: 4095,
+            ..refs[0]
+        };
+        assert_eq!(
+            display_order_hint(&seq, &fh, ObuType::TileGrp, 0, &refs).unwrap(),
+            1024
+        );
+        assert_eq!(
+            display_order_hint(&seq, &fh, ObuType::TileGrp, 300, &refs).unwrap(),
+            1324
+        );
+        assert_eq!(
+            display_order_hint(&seq, &fh, ObuType::ClosedLoopKf, 300, &refs).unwrap(),
+            300
+        );
+    }
+
+    #[test]
     fn test_sequence_header_roundtrip() {
         for bitdepth in [8u8, 10, 12] {
             let seq = build_default_sequence_header(64, 48, PixelLayout::I420, bitdepth, false);
@@ -2420,6 +2640,39 @@ mod tests {
             assert_eq!(parsed.gdf, seq.gdf);
             assert_eq!(parsed.mrls, seq.mrls);
             assert_eq!(parsed.cfl, seq.cfl);
+        }
+    }
+
+    #[test]
+    fn sequence_profiles_match_av2_v1_annex_a() {
+        for depth in [8, 10] {
+            for (layout, expected) in [
+                (PixelLayout::I400, 0),
+                (PixelLayout::I420, 0),
+                (PixelLayout::I422, 3),
+                (PixelLayout::I444, 4),
+            ] {
+                let mut seq = build_default_sequence_header(64, 48, layout, depth, false);
+                assert_eq!(seq.profile, expected);
+                for profile in 0..32 {
+                    seq.profile = profile;
+                    let obu = write_seq_hdr_obu(&seq);
+                    let obus = split_obus(&obu).unwrap();
+                    let parsed = parse_sequence_header(obus[0].payload);
+                    let allowed = match layout {
+                        PixelLayout::I400 | PixelLayout::I420 => {
+                            matches!(profile, 0..=4 | 31)
+                        }
+                        PixelLayout::I422 => matches!(profile, 3 | 31),
+                        PixelLayout::I444 => matches!(profile, 4 | 31),
+                    };
+                    assert_eq!(parsed.is_ok(), allowed, "profile {profile}, {layout:?}");
+                    if let Ok(parsed) = parsed {
+                        assert_eq!(parsed.profile, profile);
+                        assert_eq!(parsed.layout, layout);
+                    }
+                }
+            }
         }
     }
 

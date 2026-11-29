@@ -817,6 +817,8 @@ pub struct FrameHeader {
     pub width: i32,
     pub height: i32,
     pub frame_offset: u8,
+    /// Full decoded display order hint (§5.18.3); `frame_offset` retains the existing LSB API.
+    pub display_order_hint: i32,
     pub tlayer_id: u8,
     pub mlayer_id: u8,
     pub xlayer_id: u8,

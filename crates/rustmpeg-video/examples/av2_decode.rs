@@ -28,8 +28,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let mut ivf = IvfReader::new(BufReader::new(File::open(&input)?))?;
-    let width = ivf.header.width as usize;
-    let height = ivf.header.height as usize;
     let bit_depth: u8 = env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(8);
     let apply_grain: bool = env::args().nth(4).is_none_or(|s| s != "0");
     if bit_depth > 8 {
@@ -45,8 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 writer = Some(Y4mWriter::new(
                     BufWriter::new(File::create(&output)?),
                     Y4mHeader {
-                        width,
-                        height,
+                        width: decoded.frame.width,
+                        height: decoded.frame.height,
                         bit_depth: decoded.frame.bit_depth,
                         layout: decoded.frame.layout,
                         ..Y4mHeader::default()
@@ -81,8 +79,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             writer = Some(Y4mWriter::new(
                 BufWriter::new(File::create(&output)?),
                 Y4mHeader {
-                    width,
-                    height,
+                    width: decoded.frame.width,
+                    height: decoded.frame.height,
                     bit_depth: decoded.frame.bit_depth,
                     layout: decoded.frame.layout,
                     ..Y4mHeader::default()

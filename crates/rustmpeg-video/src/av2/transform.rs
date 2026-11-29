@@ -208,9 +208,9 @@ pub fn is_directional_mode(mode: u8) -> bool {
     (1..=8).contains(&mode)
 }
 
-/// `wide_angle_mapping(mode, w, h, pAngle)` (AV2 Spec v1.0.0 §5.20.8.2).
+/// `wide_angle_mapping(mode, w, h, pAngle)` (AV2 Spec v1.0.0 §5.20.7.29).
 ///
-/// Unlike the prediction-time remap, this also substitutes the mode: tall
+/// In addition to remapping the prediction angle, this substitutes the mode: tall
 /// blocks map to `D203_PRED` and wide blocks to `D45_PRED`, which changes the
 /// row of `Md_Idx_To_Type` used to derive an intra transform type.
 pub fn wide_angle_mapping(mode: u8, w: usize, h: usize, p_angle: i32) -> (u8, i32) {

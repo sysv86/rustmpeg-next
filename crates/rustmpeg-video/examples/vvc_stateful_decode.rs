@@ -27,7 +27,12 @@ fn split_access_units(data: &[u8]) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
 
     for nal in nals {
         let is_vcl = nal.nal_type.code() <= 11;
+        // H.266 §7.3.7: a slice with an embedded picture header starts a
+        // new picture. Without AUD or a separate PH NAL, consecutive such
+        // slices must not be combined into one access unit.
+        let embedded_ph = is_vcl && nal.rbsp.first().is_some_and(|byte| byte & 0x80 != 0);
         let starts_new_au = nal.nal_type == VvcNalType::Aud
+            || (seen_vcl_in_au && embedded_ph)
             || (seen_vcl_in_au
                 && !is_vcl
                 && nal.nal_type != VvcNalType::SuffixAps
@@ -112,4 +117,20 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_picture_headers_split_consecutive_vcl_units() {
+        // TRAIL_NUT, temporal_id_plus1 = 1. The payload only exercises
+        // the picture-header flag; it is not a complete coded slice.
+        let first = [0, 0, 0, 1, 0, 1, 0x80];
+        let continuation = [0, 0, 0, 1, 0, 1, 0x40];
+        let data = [first, continuation, first].concat();
+        let aus = split_access_units(&data).unwrap();
+        assert_eq!(aus, vec![[first, continuation].concat(), first.to_vec()]);
+    }
 }

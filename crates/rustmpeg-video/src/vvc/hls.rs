@@ -318,7 +318,7 @@ fn write_general_constraints_info(bw: &mut BitWriter, ctu_log2: u8, tools: &VvcH
     // transform, quantisation, residual
     bw.write_bit(true); // gci_no_luma_transform_size_64_constraint_flag
     bw.write_bit(!tools.transform_skip); // gci_no_transform_skip_constraint_flag
-    bw.write_bit(true); // gci_no_bdpcm_constraint_flag
+    bw.write_bit(!tools.bdpcm); // gci_no_bdpcm_constraint_flag
     bw.write_bit(!tools.mts); // gci_no_mts_constraint_flag
     bw.write_bit(!tools.lfnst); // gci_no_lfnst_constraint_flag
     bw.write_bit(!tools.joint_cbcr); // gci_no_joint_cbcr_constraint_flag
@@ -5613,6 +5613,22 @@ mod tests {
         let mut bw = BitWriter::with_capacity(16);
         write_profile_tier_level(&mut bw, 16, 6);
         assert_eq!(bw.into_bytes(), expected);
+    }
+
+    #[test]
+    fn bdpcm_sps_and_general_constraints_agree() {
+        // H.266 §7.3.3.2: bit 55, counting gci_present_flag as bit zero.
+        for bdpcm in [false, true] {
+            let tools = VvcHlsTools {
+                bdpcm,
+                transform_skip: true,
+                ..Default::default()
+            };
+            let sps = parse_full_sps_rbsp(&build_sps_rbsp_with_tools(&reference_config(), &tools))
+                .expect("parse SPS");
+            assert_eq!(sps.bdpcm_enabled, bdpcm);
+            assert_eq!(sps.info.gci_bits[55], !bdpcm);
+        }
     }
 
     #[test]

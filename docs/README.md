@@ -55,9 +55,9 @@ Status at a glance:
   remaining failures listed explicitly. Not a general VVC codec.
 - **AV2** — experimental encoder and matching byte-stream decoder. Per-tool
   implementation and conformance status is recorded in the unit documents above;
-  superblock-aligned streams are byte-exact against `dav2d` for the recorded
-  matrix, while edge partitions and several in-loop tools are still under active
-  development. See [`../NOTES.md`](../NOTES.md) for measurements and
+  recorded edge and odd-sized streams are byte-exact against `dav2d` and AVM,
+  and the recorded independent warped-inter probe is now exact. See [the latest AV2 status](AV2-RELEASE.md),
+  [`../NOTES.md`](../NOTES.md) for measurements, and
   [`../AGENTS.md`](../AGENTS.md#codec-subagent-protocol) for the release gates.
 - **APV** — implemented intra encoder and decoder, CPU only.
 - **JPEG XL & OpenEXR** — implemented JPEG XL v2 decoder and encoder (`ModularLossless` + `VarDctLossy`), OpenEXR v2 decoder and encoder (OpenEXRCore-derived, BSD-3-Clause; `None`, `Rle`, `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Zstd`, scanline/tiled/deep/multipart), and `moxcms` ICCv4/CICP color management in `rustmpeg-image`.
@@ -86,6 +86,36 @@ Status at a glance:
 | [`../NOTICE`](../NOTICE) | Project and third-party attribution |
 
 ## Verification records
+
+Run the generated AV2/VVC differential smoke matrix with external reference
+decoders (no oracle is linked into rustmpeg):
+
+```bash
+cargo build --release -p rustmpeg-video --examples
+python3 scripts/check-video-conformance.py \
+    --dav2d "$DAV2D" --avmdec "$AVMDEC" --vtm "$VTM" --vvdec "$VVDEC" \
+    --work-dir "$WORK"
+```
+
+The runner checks decoded frame sizes and counts, compares reconstruction bytes,
+and preserves commands, outputs, and a JSON report in a fresh scratch directory.
+`--av2-input` and `--vvc-input` accept independent IVF and 8/10-bit Annex-B
+streams. To generate the five independent AV2 key/inter/warp/averaged-CDF probes, run
+`python3 scripts/generate-av2-oracle-fixtures.py --avmenc "$AVMENC" --out "$WORK/av2-fixtures"`
+with AVM v1.0.0; supply each resulting IVF separately to `--av2-input`.
+To reproduce the nine independent 10-bit VVC inter probes (five-picture flat
+RA, LD and LDP, LD/LDP with AUD, textured RA, and 17-picture flat RA/LD/LDP), run
+`python3 scripts/generate-vvc-oracle-fixtures.py --vtmenc "$VTMENC" --config-dir "$VTM_CFG" --out "$WORK/vvc-fixtures"`
+with VTM 24.0 and its stock encoder configurations. Pass
+`--vvc-manifest "$WORK/vvc-fixtures/manifest.json"` to the differential runner
+to verify the input SHA-256 digests and expected decoded byte counts. The
+generator records geometry, frame counts, and encoder commands; it imports
+no binary fixtures.
+The warp probe and generated multi-superblock warp case are exact regressions. `--case` selects named cases; `--experimental-av2-12bit` separately
+exercises draft syntax outside AV2 v1.0.0. For normative AV2 profiles use
+`dav2d` `cef3280` or a verified compatible revision. Missing or failing oracles
+are never counted as matching output. This is a smoke matrix, not full
+standards conformance.
 
 | Document | Content |
 | :-- | :-- |

@@ -59,6 +59,7 @@ pub mod hls;
 pub mod msac;
 pub mod syntax;
 
+use crate::av2::cdf::CdfContext;
 use crate::av2::container::RawFrame;
 use crate::av2::dec::hls::RefFrameInfo;
 use crate::av2::error::{Av2Error, Result};
@@ -69,6 +70,7 @@ use crate::av2::headers::{
 };
 use crate::av2::pixel::{BitDepth8, BitDepth16, Pixel};
 use crate::av2::segment::SegmentMap;
+use std::sync::Arc;
 
 /// Parsed tile group for one coded frame.
 pub(crate) struct DecodedTileGroup<'a> {
@@ -152,6 +154,8 @@ pub struct Decoder<P: Pixel> {
     dpb: ReferenceDpb<P>,
     /// `SavedSegmentIds` per reference slot (AV2 Spec v1.0.0 §5.18.1).
     seg_maps: [Option<SegmentMap>; NUM_REF_FRAMES],
+    /// Saved CDF tables per reference frame (§6.17.2).
+    cdf_contexts: [Option<Arc<CdfContext>>; NUM_REF_FRAMES],
     /// Reference slot metadata for `DerivedPrimaryRefFrame`.
     ref_info: [RefFrameInfo; NUM_REF_FRAMES],
     /// Film grain models received in `OBU_FILM_GRAIN`, indexed by slot (§6.13).
@@ -174,6 +178,7 @@ impl<P: Pixel> Decoder<P> {
             seq: None,
             dpb: ReferenceDpb::new(),
             seg_maps: std::array::from_fn(|_| None),
+            cdf_contexts: std::array::from_fn(|_| None),
             ref_info: [RefFrameInfo::default(); NUM_REF_FRAMES],
             grain_models: [None; 8],
             apply_grain: true,
@@ -259,6 +264,23 @@ impl<P: Pixel> Decoder<P> {
             .and_then(|map| map.as_ref())
     }
 
+    fn previous_cdf(&self, fh: &FrameHeader) -> Option<&CdfContext> {
+        self.reference_cdf(fh, fh.primary_ref_frame)
+    }
+
+    fn reference_cdf(&self, fh: &FrameHeader, reference: u8) -> Option<&CdfContext> {
+        if reference == PRIMARY_REF_NONE
+            || fh.no_cross_frame_context != 0
+            || reference >= fh.n_ref_frames
+        {
+            return None;
+        }
+        let slot = *fh.refidx.get(reference as usize)?;
+        self.cdf_contexts
+            .get(usize::try_from(slot).ok()?)?
+            .as_deref()
+    }
+
     fn finish_frame(
         &mut self,
         rec: Frame<P>,
@@ -266,6 +288,7 @@ impl<P: Pixel> Decoder<P> {
         fh: &FrameHeader,
         seg_map: SegmentMap,
         ccso_map: [Vec<bool>; 3],
+        cdf: Arc<CdfContext>,
     ) -> DecodedFrame<P> {
         let frame_type = fh.frame_type;
         let poc = fh.frame_offset;
@@ -291,6 +314,7 @@ impl<P: Pixel> Decoder<P> {
         self.dpb.update_ccso_maps(refresh_flags, &ccso_map);
         for (slot, entry) in self.seg_maps.iter_mut().enumerate() {
             if refresh_flags & (1u16 << slot) != 0 {
+                self.cdf_contexts[slot] = Some(Arc::clone(&cdf));
                 *entry = if segmentation_enabled {
                     Some(seg_map.clone())
                 } else {
@@ -317,6 +341,9 @@ impl<P: Pixel> Decoder<P> {
                     present: true,
                     qidx,
                     poc: poc as i32,
+                    display_order_hint: fh.display_order_hint,
+                    showable: fh.show_immediate != 0 || fh.show_implicit != 0,
+                    frame_counter: self.frames_decoded,
                     ns: restoration_ns,
                     width: fh.width,
                     height: fh.height,
@@ -356,7 +383,7 @@ impl Decoder<u8> {
         };
         let grain = self.frame_grain(&group.fh)?;
         let prev_segmap = self.previous_segment_map(&group.fh);
-        let (rec, seg_map, ccso_map) = frame::decode_frame(
+        let (rec, seg_map, ccso_map, cdf) = frame::decode_frame_with_context(
             BitDepth8,
             &seq,
             &group.fh,
@@ -364,8 +391,12 @@ impl Decoder<u8> {
             &self.dpb,
             group.n_cols,
             prev_segmap,
+            (
+                self.previous_cdf(&group.fh),
+                self.reference_cdf(&group.fh, group.fh.secondary_ref_frame),
+            ),
         )?;
-        let out = self.finish_frame(rec, grain, &group.fh, seg_map, ccso_map);
+        let out = self.finish_frame(rec, grain, &group.fh, seg_map, ccso_map, cdf);
         Ok(Some(out))
     }
 }
@@ -390,7 +421,7 @@ impl Decoder<u16> {
         let bd = BitDepth16::new(if seq.hbd == 2 { 12 } else { 10 });
         let grain = self.frame_grain(&group.fh)?;
         let prev_segmap = self.previous_segment_map(&group.fh);
-        let (rec, seg_map, ccso_map) = frame::decode_frame(
+        let (rec, seg_map, ccso_map, cdf) = frame::decode_frame_with_context(
             bd,
             &seq,
             &group.fh,
@@ -398,8 +429,12 @@ impl Decoder<u16> {
             &self.dpb,
             group.n_cols,
             prev_segmap,
+            (
+                self.previous_cdf(&group.fh),
+                self.reference_cdf(&group.fh, group.fh.secondary_ref_frame),
+            ),
         )?;
-        let out = self.finish_frame(rec, grain, &group.fh, seg_map, ccso_map);
+        let out = self.finish_frame(rec, grain, &group.fh, seg_map, ccso_map, cdf);
         Ok(Some(out))
     }
 }
@@ -424,6 +459,190 @@ mod tests {
     use super::*;
     use crate::av2::headers::PixelLayout;
     use crate::av2::{Encoder, EncoderConfig};
+
+    #[test]
+    fn reference_cdf_follows_refresh_slots_and_header_selection() {
+        let mut dec = Decoder::<u8>::new();
+        let mut cdf = CdfContext::new(100);
+        cdf.m.y_mode_set[4] = 17;
+        let cdf = Arc::new(cdf);
+        let mut fh = FrameHeader {
+            refresh_frame_flags: (1 << 1) | (1 << 5),
+            ..FrameHeader::default()
+        };
+        dec.finish_frame(
+            Frame::new(8, 8, 8, PixelLayout::I420, 0),
+            None,
+            &fh,
+            SegmentMap::new(2, 2),
+            [vec![], vec![], vec![]],
+            Arc::clone(&cdf),
+        );
+        assert!(Arc::ptr_eq(dec.cdf_contexts[1].as_ref().unwrap(), &cdf));
+        assert!(Arc::ptr_eq(dec.cdf_contexts[5].as_ref().unwrap(), &cdf));
+        assert!(dec.cdf_contexts[0].is_none());
+        fh.primary_ref_frame = 1;
+        fh.n_ref_frames = 2;
+        fh.refidx[0] = 0;
+        fh.refidx[1] = 5;
+        assert_eq!(dec.previous_cdf(&fh).unwrap().m.y_mode_set[4], 17);
+        fh.no_cross_frame_context = 1;
+        assert!(dec.previous_cdf(&fh).is_none());
+        fh.no_cross_frame_context = 0;
+        fh.primary_ref_frame = 0;
+        assert!(dec.previous_cdf(&fh).is_none());
+    }
+
+    /// Independent three-frame AVM stream with reference CDF inheritance.
+    /// Set `AVM_INTER_IVF` to the locally generated inter fixture and `DAV2D`
+    /// to the external oracle binary; no third-party fixture is bundled.
+    #[test]
+    #[ignore = "requires a locally generated AVM inter stream and dav2d"]
+    fn av2_external_inter_reference_cdf_byte_exact() {
+        let Some(avm) = crate::av2::test_support::oracle_file("AVM_INTER_IVF") else {
+            eprintln!("AVM_INTER_IVF not set; skipping external inter test");
+            return;
+        };
+        let Some(dav2d) = crate::av2::test_support::oracle_bin("DAV2D", "dav2d") else {
+            eprintln!("DAV2D not set; skipping external inter test");
+            return;
+        };
+        let out =
+            std::env::temp_dir().join(format!("rustmpeg-avm-inter-cdf-{}.y4m", std::process::id()));
+        let status = std::process::Command::new(dav2d)
+            .arg("-i")
+            .arg(&avm)
+            .arg("-o")
+            .arg(&out)
+            .args([
+                "--threads",
+                "1",
+                "--framedelay",
+                "1",
+                "--strict",
+                "1",
+                "--filmgrain",
+                "0",
+                "-q",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut reader = crate::av2::container::IvfReader::new(std::io::BufReader::new(
+            std::fs::File::open(avm).unwrap(),
+        ))
+        .unwrap();
+        let mut dec = Decoder::<u8>::new();
+        dec.set_apply_grain(false);
+        let mut actual = Vec::new();
+        let mut inherits = false;
+        while let Some(packet) = reader.read_packet().unwrap() {
+            let obus = hls::split_obus(&packet.data).unwrap();
+            dec.update_headers(&obus).unwrap();
+            if let Some(group) =
+                decode_group(dec.seq.as_ref().unwrap(), &obus, &dec.ref_info).unwrap()
+            {
+                inherits |= group.fh.primary_ref_frame != PRIMARY_REF_NONE
+                    && group.fh.no_cross_frame_context == 0;
+            }
+            if let Some(frame) = dec.decode_packet(&packet.data).unwrap() {
+                actual.push(raw8_bytes(&frame.frame));
+            }
+        }
+        assert!(inherits, "fixture must exercise inherited CDFs");
+        assert_eq!(actual.len(), 3);
+        let expected = read_y4m_frames(&out);
+        std::fs::remove_file(&out).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    /// Independently encoded four-frame AVM stream with reference CDF blending.
+    #[test]
+    #[ignore = "requires a locally generated AVM average-CDF stream and both oracles"]
+    fn av2_external_average_reference_cdf_byte_exact() {
+        let avm = crate::av2::test_support::oracle_file("AVM_AVG_CDF_IVF")
+            .expect("set AVM_AVG_CDF_IVF to the four-frame fixture");
+        let dav2d = crate::av2::test_support::oracle_bin("DAV2D", "dav2d")
+            .expect("set DAV2D to the external oracle binary");
+        let avmdec = crate::av2::test_support::oracle_bin("AVMDEC", "avmdec")
+            .expect("set AVMDEC to the external oracle binary");
+        let prefix = format!("rustmpeg-avm-avg-cdf-{}", std::process::id());
+        let dav_out = std::env::temp_dir().join(format!("{prefix}-dav.y4m"));
+        let avm_out = std::env::temp_dir().join(format!("{prefix}-avm.y4m"));
+        assert!(
+            std::process::Command::new(dav2d)
+                .arg("-i")
+                .arg(&avm)
+                .arg("-o")
+                .arg(&dav_out)
+                .args([
+                    "--threads",
+                    "1",
+                    "--framedelay",
+                    "1",
+                    "--strict",
+                    "1",
+                    "--filmgrain",
+                    "0",
+                    "-q"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new(avmdec)
+                .args(["--threads=1", "--skip-film-grain", "-o"])
+                .arg(&avm_out)
+                .arg(&avm)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut reader = crate::av2::container::IvfReader::new(std::io::BufReader::new(
+            std::fs::File::open(avm).unwrap(),
+        ))
+        .unwrap();
+        let mut dec = Decoder::<u8>::new();
+        dec.set_apply_grain(false);
+        let mut actual = Vec::new();
+        let mut blends = 0;
+        while let Some(packet) = reader.read_packet().unwrap() {
+            let obus = hls::split_obus(&packet.data).unwrap();
+            dec.update_headers(&obus).unwrap();
+            let seq = dec.seq.as_ref().unwrap();
+            assert!(seq.avg_cdf && seq.avg_cdf_type == 0);
+            if let Some(group) = decode_group(seq, &obus, &dec.ref_info).unwrap() {
+                let fh = &group.fh;
+                if fh.primary_ref_frame != PRIMARY_REF_NONE
+                    && fh.secondary_ref_frame != PRIMARY_REF_NONE
+                    && fh.no_cross_frame_context == 0
+                {
+                    let primary = dec.previous_cdf(fh).unwrap();
+                    let secondary = dec.reference_cdf(fh, fh.secondary_ref_frame).unwrap();
+                    assert!(!std::ptr::eq(primary, secondary));
+                    assert!(
+                        primary.m.skip != secondary.m.skip
+                            || primary.m.intra != secondary.m.intra
+                            || primary.m.single_mode != secondary.m.single_mode
+                            || primary.coef.data != secondary.coef.data
+                    );
+                    blends += 1;
+                }
+            }
+            if let Some(frame) = dec.decode_packet(&packet.data).unwrap() {
+                actual.push(raw8_bytes(&frame.frame));
+            }
+        }
+        assert!(blends > 0, "fixture must blend distinct inherited CDFs");
+        assert_eq!(actual.len(), 4);
+        let dav_expected = read_y4m_frames(&dav_out);
+        let avm_expected = read_y4m_frames(&avm_out);
+        std::fs::remove_file(dav_out).unwrap();
+        std::fs::remove_file(avm_out).unwrap();
+        assert_eq!(dav_expected, avm_expected, "external oracles disagree");
+        assert_eq!(actual, dav_expected);
+    }
 
     fn assert_frames_equal(a: &RawFrame<u8>, b: &RawFrame<u8>) {
         assert_eq!(a.width, b.width);

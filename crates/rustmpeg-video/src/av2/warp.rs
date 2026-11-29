@@ -525,6 +525,75 @@ pub static WARPED_FILTERS: [[i16; 8]; 449] = [
     [0, 0, 0, 0, 0, 0, 2, 126],
 ];
 
+/// Extended warp filter: AV2 v1.0.0 §9.5, `Ext_Warped_Filters`.
+const EXT_WARPED_FILTERS: [[i16; 6]; 65] = [
+    [0, 0, 128, 0, 0, 0],
+    [0, -1, 127, 2, 0, 0],
+    [0, -2, 127, 4, -1, 0],
+    [0, -3, 126, 6, -1, 0],
+    [1, -4, 125, 8, -2, 0],
+    [1, -5, 124, 11, -3, 0],
+    [1, -6, 123, 13, -3, 0],
+    [1, -6, 122, 15, -4, 0],
+    [1, -7, 120, 17, -4, 1],
+    [1, -8, 119, 20, -5, 1],
+    [1, -9, 118, 22, -5, 1],
+    [1, -9, 117, 24, -6, 1],
+    [1, -10, 115, 27, -6, 1],
+    [1, -10, 114, 29, -7, 1],
+    [1, -11, 112, 32, -7, 1],
+    [1, -11, 111, 34, -8, 1],
+    [1, -11, 109, 36, -8, 1],
+    [2, -12, 107, 39, -9, 1],
+    [2, -12, 105, 41, -9, 1],
+    [2, -12, 103, 44, -10, 1],
+    [2, -13, 102, 46, -10, 1],
+    [2, -13, 99, 49, -10, 1],
+    [2, -13, 98, 51, -11, 1],
+    [2, -13, 95, 54, -11, 1],
+    [2, -14, 93, 56, -11, 2],
+    [2, -14, 91, 59, -12, 2],
+    [2, -14, 89, 61, -12, 2],
+    [2, -14, 87, 63, -12, 2],
+    [2, -14, 85, 66, -13, 2],
+    [2, -14, 83, 68, -13, 2],
+    [2, -14, 80, 71, -13, 2],
+    [2, -14, 78, 73, -13, 2],
+    [2, -13, 75, 75, -13, 2],
+    [2, -13, 73, 78, -14, 2],
+    [2, -13, 71, 80, -14, 2],
+    [2, -13, 68, 83, -14, 2],
+    [2, -13, 66, 85, -14, 2],
+    [2, -12, 63, 87, -14, 2],
+    [2, -12, 61, 89, -14, 2],
+    [2, -12, 59, 91, -14, 2],
+    [2, -11, 56, 93, -14, 2],
+    [1, -11, 54, 95, -13, 2],
+    [1, -11, 51, 98, -13, 2],
+    [1, -10, 49, 99, -13, 2],
+    [1, -10, 46, 102, -13, 2],
+    [1, -10, 44, 103, -12, 2],
+    [1, -9, 41, 105, -12, 2],
+    [1, -9, 39, 107, -12, 2],
+    [1, -8, 36, 109, -11, 1],
+    [1, -8, 34, 111, -11, 1],
+    [1, -7, 32, 112, -11, 1],
+    [1, -7, 29, 114, -10, 1],
+    [1, -6, 27, 115, -10, 1],
+    [1, -6, 24, 117, -9, 1],
+    [1, -5, 22, 118, -9, 1],
+    [1, -5, 20, 119, -8, 1],
+    [1, -4, 17, 120, -7, 1],
+    [0, -4, 15, 122, -6, 1],
+    [0, -3, 13, 123, -6, 1],
+    [0, -3, 11, 124, -5, 1],
+    [0, -2, 8, 125, -4, 1],
+    [0, -1, 6, 126, -3, 0],
+    [0, -1, 4, 127, -2, 0],
+    [0, 0, 2, 127, -1, 0],
+    [0, 0, 0, 128, 0, 0],
+];
+
 /// `Round2(x, n)` (§7.4, equation 6) on a 64-bit intermediate.
 #[inline]
 pub fn round2(x: i64, n: u32) -> i64 {
@@ -682,6 +751,41 @@ pub fn warp_bank_insert(bank: &mut Vec<[i32; 6]>, params: &[i32; 6]) {
     }
 }
 
+/// Seeds the warp parameter bank from up to four inter blocks along the
+/// preceding superblock row, as specified by `reset_refmv_bank` (§5.20.2.2).
+/// The bank persists within a row; only its access counter resets per SB.
+pub(crate) fn seed_warp_bank_from_above(
+    map: &[WarpMiInfo],
+    mi_cols: usize,
+    sb_row: usize,
+    sb_col: usize,
+    sb_end_col: usize,
+    bank: &mut [Vec<[i32; 6]>],
+) -> usize {
+    if sb_row == 0 {
+        return 0;
+    }
+    let row = sb_row - 1;
+    let mut col = sb_col;
+    let mut row_hits = 0;
+    let mut warp_hits = 0;
+    while col < sb_end_col.min(mi_cols) && row_hits < 4 {
+        let info = &map[row * mi_cols + (col & !1)];
+        if info.written && info.inter {
+            row_hits += 1;
+            // The above-row candidate contributes only reference list zero.
+            if info.motion_mode >= 2
+                && let Some(list) = bank.get_mut(info.ref0 as usize)
+            {
+                warp_bank_insert(list, &info.warp);
+                warp_hits += 1;
+            }
+        }
+        col += usize::from(info.w4).max(1);
+    }
+    warp_hits
+}
+
 /// Per-4x4 mode information the encoder keeps to evaluate warp corners.
 ///
 /// AV2 §7.12.2.3 reads `MiSizes`, `MiColBase`, `MiRowBase`, `RefFrames`,
@@ -826,6 +930,47 @@ pub fn warp_motion_vector(
     mi_cols: usize,
     mi_rows: usize,
 ) -> MvXY {
+    project_warp_motion_vector(params, w4, h4, mi_x4, mi_y4, mi_cols, mi_rows, true)
+}
+
+/// WARPMV predictor selection (§5.20.7.13 and §7.12.2.2). The frame header
+/// represents precision as fractional sample bits (3 for eighth-pel).
+/// Without MVD, the specification always requests eighth-pel precision.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warpmv_predictor(
+    params: &[i32; 6],
+    w4: usize,
+    h4: usize,
+    mi_x4: usize,
+    mi_y4: usize,
+    mi_cols: usize,
+    mi_rows: usize,
+    frame_precision: u8,
+    with_mvd: bool,
+) -> MvXY {
+    project_warp_motion_vector(
+        params,
+        w4,
+        h4,
+        mi_x4,
+        mi_y4,
+        mi_cols,
+        mi_rows,
+        !with_mvd || frame_precision == 3,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_warp_motion_vector(
+    params: &[i32; 6],
+    w4: usize,
+    h4: usize,
+    mi_x4: usize,
+    mi_y4: usize,
+    mi_cols: usize,
+    mi_rows: usize,
+    eighth_pel: bool,
+) -> MvXY {
     let bw = (w4 * 4) as i64;
     let bh = (h4 * 4) as i64;
     let x = mi_x4 as i64 * 4 + bw / 2 - 1;
@@ -833,10 +978,16 @@ pub fn warp_motion_vector(
     let unary = 1i64 << WARPEDMODEL_PREC_BITS;
     let xc = (params[2] as i64 - unary) * x + params[3] as i64 * y + params[0] as i64;
     let yc = params[4] as i64 * x + (params[5] as i64 - unary) * y + params[1] as i64;
-    let mv_y = round2_signed(yc, WARPEDMODEL_PREC_BITS - 3)
-        .clamp(MV_LOW as i64 + 1, MV_UPP as i64 - 1) as i32;
-    let mv_x = round2_signed(xc, WARPEDMODEL_PREC_BITS - 3)
-        .clamp(MV_LOW as i64 + 1, MV_UPP as i64 - 1) as i32;
+    let project = |v| {
+        let q3 = if eighth_pel {
+            round2_signed(v, WARPEDMODEL_PREC_BITS - 3)
+        } else {
+            round2_signed(v, WARPEDMODEL_PREC_BITS - 2) * 2
+        };
+        q3.clamp(MV_LOW as i64 + 1, MV_UPP as i64 - 1) as i32
+    };
+    let mv_y = project(yc);
+    let mv_x = project(xc);
     let low = -(((mi_y4 + h4) * 4 * 8) as i32) - MV_BORDER;
     let high = ((mi_rows - mi_y4) * 4 * 8) as i32 + MV_BORDER;
     let mv_y = mv_y.clamp(low, high);
@@ -1178,6 +1329,61 @@ pub fn warp_estimation(
 }
 
 /// `true` when the block has a neighbour with a matching reference for
+/// Count neighboring warped blocks matching either list's reference (§7.11.4).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn count_warp_neighbors(
+    map: &[WarpMiInfo],
+    mi_cols: usize,
+    mi_rows: usize,
+    sb_h4: usize,
+    bx4: usize,
+    by4: usize,
+    bw4: usize,
+    bh4: usize,
+    reference: i8,
+) -> usize {
+    let sb_h4 = sb_h4.max(1);
+    let is_sb_border = by4.is_multiple_of(sb_h4);
+    let mut count = 0usize;
+    let mut scan = |delta_row: isize, delta_col: isize| {
+        let mut dcol = delta_col;
+        if delta_row < 0 && is_sb_border {
+            dcol -= (bx4 & 1) as isize;
+        }
+        let row = by4 as isize + delta_row;
+        let col = bx4 as isize + dcol;
+        if row < 0 || col < 0 {
+            return;
+        }
+        let (row, col) = (row as usize, col as usize);
+        if row >= mi_rows || col >= mi_cols {
+            return;
+        }
+        let info = map[row * mi_cols + col];
+        if info.written
+            && info.inter
+            && (info.ref0 == reference || info.ref1 == reference)
+            && info.motion_mode >= 2
+        {
+            count += 1;
+        }
+    };
+    scan(bh4 as isize - 1, -1);
+    scan(
+        -1,
+        if is_sb_border {
+            (bw4 as isize - 2).max(0)
+        } else {
+            bw4 as isize - 1
+        },
+    );
+    scan(0, -1);
+    if bw4 >= if is_sb_border { 4 } else { 2 } {
+        scan(-1, 0);
+    }
+    count.min(4)
+}
+
 /// `has_cs_ext` / `WarpSampleFound` (§7.11.4).
 #[allow(clippy::too_many_arguments)]
 pub fn warp_has_ref_neighbour(
@@ -1422,6 +1628,107 @@ pub fn extend_warp_params(
     Some(ext)
 }
 
+/// Extended block warp for an unscaled reference (§7.13.3.20).
+/// The prediction uses a fixed six-tap phase per 4x4 subblock, and samples
+/// only the reference bounding box derived from its containing 8x8 region.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extended_block_warp<BD: BitDepth>(
+    bd: BD,
+    dst: &mut [BD::Pixel],
+    dst_off: usize,
+    dst_stride: usize,
+    ref_plane: &Plane<BD::Pixel>,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    sub_x: usize,
+    sub_y: usize,
+    params: &[i32; 6],
+) {
+    let project = |x: i64, y: i64| {
+        (
+            i64::from(params[2]) * x + i64::from(params[3]) * y + i64::from(params[0]),
+            i64::from(params[4]) * x + i64::from(params[5]) * y + i64::from(params[1]),
+        )
+    };
+    let last_x = ref_plane.coded_width as i64 - 1;
+    let last_y = ref_plane.coded_height as i64 - 1;
+    // §5.20.9.4–5: clamp the centre-projected vector using the whole luma block.
+    let mv_bounds = |origin: usize, size: usize, extent: usize, sub: usize| {
+        let origin = (origin << sub) as i64;
+        let size = (size << sub) as i64;
+        let extent = (extent << sub) as i64;
+        (
+            -(origin + size) * 8 - i64::from(MV_BORDER),
+            (extent - origin) * 8 + i64::from(MV_BORDER),
+        )
+    };
+    let (min_mv_x, max_mv_x) = mv_bounds(x, w, ref_plane.coded_width, sub_x);
+    let (min_mv_y, max_mv_y) = mv_bounds(y, h, ref_plane.coded_height, sub_y);
+    let bbox_w = w.min(8);
+    let bbox_h = h.min(8);
+    for by in (0..h).step_by(4) {
+        for bx in (0..w).step_by(4) {
+            let bbox_x = x + (bx & !7);
+            let bbox_y = y + (by & !7);
+            // get_sub_block_warp_mv(..., rnd=0): arithmetic shift (not Round2Signed).
+            let cx = ((bbox_x + (bbox_w >> 1)) << sub_x) as i64;
+            let cy = ((bbox_y + (bbox_h >> 1)) << sub_y) as i64;
+            let (tx, ty) = project(cx, cy);
+            let mv_x = ((tx - (cx << WARPEDMODEL_PREC_BITS)) >> (WARPEDMODEL_PREC_BITS - 3))
+                .clamp(i64::from(MV_LOW + 1), i64::from(MV_UPP - 1))
+                .clamp(min_mv_x, max_mv_x);
+            let mv_y = ((ty - (cy << WARPEDMODEL_PREC_BITS)) >> (WARPEDMODEL_PREC_BITS - 3))
+                .clamp(i64::from(MV_LOW + 1), i64::from(MV_UPP - 1))
+                .clamp(min_mv_y, max_mv_y);
+            // §7.13.3.17, unscaled: step=1024, with a 32-unit phase selection offset.
+            let start_x = ((bbox_x as i64) << 10) + (((2 * mv_x) >> sub_x) << 6) + 32;
+            let start_y = ((bbox_y as i64) << 10) + (((2 * mv_y) >> sub_y) << 6) + 32;
+            let min_x = ((start_x >> 10) - 3).clamp(0, last_x);
+            let min_y = ((start_y >> 10) - 3).clamp(0, last_y);
+            let max_x = ((start_x >> 10) + bbox_w as i64 - 1 + 4).clamp(0, last_x);
+            let max_y = ((start_y >> 10) + bbox_h as i64 - 1 + 4).clamp(0, last_y);
+            let cx = ((x + bx + 2) << sub_x) as i64;
+            let cy = ((y + by + 2) << sub_y) as i64;
+            let (tx, ty) = project(cx, cy);
+            let tx = tx >> sub_x;
+            let ty = ty >> sub_y;
+            let ix = tx >> WARPEDMODEL_PREC_BITS;
+            let iy = ty >> WARPEDMODEL_PREC_BITS;
+            let fx = &EXT_WARPED_FILTERS[round2(tx & 65535, 10) as usize];
+            let fy = &EXT_WARPED_FILTERS[round2(ty & 65535, 10) as usize];
+            let mut intermediate = [[0i64; 4]; 9];
+            for (k, row) in intermediate.iter_mut().enumerate() {
+                let sy = (iy + k as i64 - 4).clamp(min_y, max_y) as usize;
+                for (l, value) in row.iter_mut().enumerate() {
+                    let sum: i64 = fx
+                        .iter()
+                        .enumerate()
+                        .map(|(m, &tap)| {
+                            let sx = (ix + l as i64 + m as i64 - 4).clamp(min_x, max_x) as usize;
+                            i64::from(tap)
+                                * i64::from(ref_plane.data[sy * ref_plane.stride + sx].to_i32())
+                        })
+                        .sum();
+                    *value = round2(sum, INTER_ROUND0);
+                }
+            }
+            for k in 0..(h - by).min(4) {
+                for l in 0..(w - bx).min(4) {
+                    let sum: i64 = fy
+                        .iter()
+                        .enumerate()
+                        .map(|(m, &tap)| i64::from(tap) * intermediate[k + m][l])
+                        .sum();
+                    dst[dst_off + (by + k) * dst_stride + bx + l] =
+                        bd.clip_pixel(round2(sum, INTER_ROUND1) as i32);
+                }
+            }
+        }
+    }
+}
+
 /// `block_warp()` (§7.13.3.19): warps one plane of a block into `dst`.
 ///
 /// `x`/`y` and `w`/`h` are in the plane's sample units, `sub_x`/`sub_y` the
@@ -1443,6 +1750,12 @@ pub fn block_warp<BD: BitDepth>(
     params: &[i32; 6],
     abcd: &[i32; 4],
 ) {
+    if w < 8 || h < 8 {
+        extended_block_warp(
+            bd, dst, dst_off, dst_stride, ref_plane, x, y, w, h, sub_x, sub_y, params,
+        );
+        return;
+    }
     let m0 = params[0] as i64;
     let m1 = params[1] as i64;
     let m2 = params[2] as i64;
@@ -1515,11 +1828,11 @@ pub fn block_warp<BD: BitDepth>(
                             * intermediate[(i1 + i3 as i32 + 4) as usize][(i2 + 4) as usize] as i64;
                     }
                     let value = round2(s, round1) as i32;
-                    let idx = dst_off
-                        + (i8 * 8 + (i1 + 4) as usize) * dst_stride
-                        + j8 * 8
-                        + (i2 + 4) as usize;
-                    dst[idx] = bd.clip_pixel(value);
+                    let py = i8 * 8 + (i1 + 4) as usize;
+                    let px = j8 * 8 + (i2 + 4) as usize;
+                    if py < h && px < w {
+                        dst[dst_off + py * dst_stride + px] = bd.clip_pixel(value);
+                    }
                 }
             }
             j8 += 1;
@@ -1542,6 +1855,79 @@ mod tests {
         assert_eq!(params, DEFAULT_WARP_PARAMS);
         let abcd = setup_shear(&params).expect("identity shear must be valid");
         assert_eq!(abcd, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn warp_context_matches_current_reference_in_either_list() {
+        let mut map = vec![WarpMiInfo::default(); 8 * 8];
+        for (r, c, ref0, ref1, mode) in [
+            (3, 1, 1, -1, 3),
+            (1, 3, 0, 1, 2),
+            (2, 1, 0, -1, 3),
+            (1, 2, 1, -1, 0),
+        ] {
+            let mut info = WarpMiInfo::block(c, r, 1, 1);
+            info.inter = true;
+            info.ref0 = ref0;
+            info.ref1 = ref1;
+            info.motion_mode = mode;
+            map[r * 8 + c] = info;
+        }
+        assert_eq!(count_warp_neighbors(&map, 8, 8, 16, 2, 2, 2, 2, 1), 2);
+        assert_eq!(count_warp_neighbors(&map, 8, 8, 16, 2, 2, 2, 2, 0), 2);
+        assert_eq!(count_warp_neighbors(&map, 8, 8, 16, 2, 2, 2, 2, 2), 0);
+    }
+
+    #[test]
+    fn warp_bank_seeds_from_first_four_inter_blocks_above_superblock() {
+        let mut map = vec![WarpMiInfo::default(); 16 * 2];
+        for col in (0..16).step_by(2) {
+            let mut info = WarpMiInfo::block(col, 0, 2, 1);
+            info.inter = col != 0;
+            info.ref0 = 1;
+            info.motion_mode = if col == 4 || col == 8 || col == 10 {
+                3
+            } else {
+                0
+            };
+            info.warp = [col as i32 * 8192, 0, 65536, 0, 0, 65536];
+            if col == 10 {
+                info.warp[2] += 64;
+            }
+            map[col] = info;
+            map[col + 1] = info;
+        }
+        let mut banks = vec![vec![]; 2];
+        // Skip intra, count all four inter blocks (2, 4, 6, 8), preserve the
+        // first translation when a later candidate has identical linear terms.
+        assert_eq!(seed_warp_bank_from_above(&map, 16, 1, 0, 16, &mut banks), 2);
+        assert_eq!(banks[1], vec![[4 * 8192, 0, 65536, 0, 0, 65536]]);
+        assert!(banks[0].is_empty());
+    }
+
+    #[test]
+    fn warpmv_with_mvd_preserves_frame_eighth_pel_precision() {
+        // The affine candidate observed immediately before the external
+        // stream's first divergent block has a fractional translation.
+        let model = [23 * 8192, 15 * 8192, 65536, 0, 0, 65536];
+        let eighth = MvXY { x: 23, y: 15 };
+        assert_eq!(
+            warpmv_predictor(&model, 2, 2, 4, 14, 64, 48, 3, true),
+            eighth
+        );
+        assert_eq!(
+            warpmv_predictor(&model, 2, 2, 4, 14, 64, 48, 2, false),
+            eighth
+        );
+        assert_eq!(
+            warpmv_predictor(&model, 2, 2, 4, 14, 64, 48, 2, true),
+            MvXY { x: 24, y: 16 }
+        );
+        let corrected = MvXY {
+            x: eighth.x - 1,
+            y: eighth.y + 1,
+        };
+        assert_eq!(corrected, MvXY { x: 22, y: 16 });
     }
 
     #[test]
@@ -1583,6 +1969,52 @@ mod tests {
         let cand = generate_points_from_corners(&map, mi_cols, mi_rows, 4, 4, 4, 4, 8, 8, 0, 0)
             .expect("three differing corner MVs must yield a warp candidate");
         assert_ne!(cand[2], 1 << WARPEDMODEL_PREC_BITS);
+    }
+
+    #[test]
+    fn small_chroma_warp_uses_extended_filter_and_preserves_neighbours() {
+        let bd = crate::av2::pixel::BitDepth8;
+        let mut plane = Plane::<u8>::new(16, 16, 1, 1, 8);
+        for r in 0..16 {
+            for c in 0..16 {
+                plane.data[r * plane.stride + c] = (2 * c + 4 * r) as u8;
+            }
+        }
+        // A one-luma-sample translation is half a chroma sample in I420.
+        // §9.5 phase 32 has unit gain and first moment +1/2, so the ramp
+        // increases by 1 horizontally and 2 vertically.
+        let mut matrix = DEFAULT_WARP_PARAMS;
+        matrix[0] = 1 << WARPEDMODEL_PREC_BITS;
+        matrix[1] = 1 << WARPEDMODEL_PREC_BITS;
+        let shear = setup_shear(&matrix).unwrap();
+        for (w, h) in [(4, 4), (4, 8), (8, 4)] {
+            let mut dst = vec![255u8; 16 * 16];
+            block_warp(
+                bd,
+                &mut dst,
+                3 * 16 + 2,
+                16,
+                &plane,
+                4,
+                4,
+                w,
+                h,
+                1,
+                1,
+                &matrix,
+                &shear,
+            );
+            for r in 0..16 {
+                for c in 0..16 {
+                    let expected = if (3..3 + h).contains(&r) && (2..2 + w).contains(&c) {
+                        (2 * (4 + c - 2) + 4 * (4 + r - 3) + 3) as u8
+                    } else {
+                        255
+                    };
+                    assert_eq!(dst[r * 16 + c], expected, "{w}x{h} at {c},{r}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -3247,7 +3247,9 @@ pub fn decode_picture_multitool_with_chroma_qp(
             } else {
                 0
             };
-            let _ = bdpcm_luma;
+            if bdpcm_luma != 0 {
+                return Err(VvcError::Unsupported("BDPCM luma in legacy coding tree"));
+            }
             let mip_info = if options.enable_mip {
                 let num_mip = predict::get_num_modes_mip(ctu, ctu) as u32;
                 let left_mip = gx > 0 && mip_grid[ctu_idx - 1];
@@ -3284,7 +3286,10 @@ pub fn decode_picture_multitool_with_chroma_qp(
             } else {
                 0
             };
-            let _ = (bdpcm_chroma, isp_mode);
+            if bdpcm_chroma != 0 {
+                return Err(VvcError::Unsupported("BDPCM chroma in legacy coding tree"));
+            }
+            let _ = isp_mode;
             let chroma_mode =
                 decode_chroma_intra_mode(&mut dec, &mut ctx, luma_mode, options.enable_cclm);
 

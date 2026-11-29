@@ -37,7 +37,13 @@ accept hexadecimal, `@file`, or standard input.
 
 ## H.266/VVC
 
-Status at commit `862baa1`: full-matrix **263 passed / 3 failed / 0 skipped**
+Latest stabilization: `d_ra8`, textured RA10, the BDPCM enable-flag probe and
+eight flat native-depth inter probes are exact; three complex inter probes
+reject CABAC termination. Short-term DPB marking, POC anchors, native-depth reference storage, MMVD, CIIP,
+LMCS, SAO/ALF safety fixes and broader independent testing are recorded in
+[`docs/vvc/STATUS.md`](docs/vvc/STATUS.md). Full conformance is still pending.
+
+Historical status at commit `862baa1`: full-matrix **263 passed / 3 failed / 0 skipped**
 and strict 25-case harness **50/50**, measured with a pristine VTM 24.0 and
 VVdeC 3.3. `cargo test --workspace`, `clippy -D warnings`, `cargo fmt --check`
 and the license audit pass. The three failures are `b12_420` (VVdeC has no
@@ -68,10 +74,12 @@ landed on 2026-10-30 and are **DONE for their recorded matrices** (2026-11-12
 final status): deblocking, CDEF, CCSO/GDF, loop restoration,
 segmentation/VAQ, NEWMV/switchable subpel, compound/wedge/CWP, warped motion,
 transform sets/WHT/DPCM, extended partitions, palette/IntraBC, and film grain.
-Stock AVM **inter** stream decoding remains **blocked** (chroma syntax desync on
-sub-8x8 chroma; not claimed as passing), and the attempted fix is preserved,
-not shipped, at `docsagents/patches/av2-avm-chroma-wip.patch`. One out-of-matrix
-256x192 QP 20 frame-1 luma divergence also remains. Release close-out status,
+The latest stabilization matrix passes all 18 AV2 cases, including five
+independent AVM probes and the generated multi-superblock warp regression.
+Single-tile reference CDF averaging is verified on flat streams; scaled warp,
+multi-tile averaging and non-exact gradient inter remain blockers. The historical
+256x192 QP 20 frame-1 luma divergence has not been reverified in this matrix.
+Release close-out status,
 the per-unit support table, and the exact verification commands are in
 [`docs/AV2-RELEASE.md`](docs/AV2-RELEASE.md).
 
@@ -81,7 +89,8 @@ the per-unit support table, and the exact verification commands are in
 - Decoder (`Av2Decoder`): OBU/IVF parsing, sequence/frame headers, tile groups,
   partition trees, intra modes (DC/directional/smooth/Paeth/MRL/DIP/CfL), single
   reference inter with DRL/NEARMV, coefficient decoding, dequantisation, and the
-  inverse transform. 8/10/12-bit; I420/I422/I444/I400; 64/128 superblocks;
+  inverse transform. 8/10-bit plus experimental draft 12-bit (outside
+  AV2 v1.0.0 §6.4.1); I420/I422/I444/I400; 64/128 superblocks;
   multi-tile streams.
 - Shared conformance fixes made while building the decoder: the smooth predictor
   now uses the normative `AboveRow[w]`/`LeftCol[h]` references, intra edge
