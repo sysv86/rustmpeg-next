@@ -52,6 +52,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=5.0)
     parser.add_argument("--memory-mib", type=int, default=2048)
     parser.add_argument("--debug", action="store_true", help="Enable debug arithmetic checks")
+    parser.add_argument("--seed-file", action="append", type=Path, default=[],
+                        help="Use these valid local streams instead of the generated seed corpus")
     args = parser.parse_args()
     if args.cases < 1 or args.timeout <= 0 or args.memory_mib < 128:
         parser.error("positive cases/timeout and at least 128 MiB are required")
@@ -65,42 +67,45 @@ def main():
     encoder = target / profile / "examples/jxl_encode"
     work = Path(tempfile.mkdtemp(prefix="rustmpeg-jxl-robustness-"))
     try:
-        seeds = []
-        for width, height in ((1, 1), (17, 19), (257, 3)):
-            lossless = work / f"lossless-{width}.jxl"
-            lossy = work / f"lossy-{width}.jxl"
-            run(encoder, lossless, lossy, width, height)
-            seeds.extend((lossless, lossy))
-        source = work / "progressive.ppm"
-        source.write_bytes(b"P6\n33 27\n255\n" + bytes(
-            (i * 73 + i // 13) & 255 for i in range(33 * 27 * 3)))
-        for name, options in (("container", ("--container=1", "-d", "0")),
-                              ("progressive", ("-d", "1", "-p", "--resampling=2"))):
-            path = work / f"{name}.jxl"
-            run("cjxl", source, path, "--num_threads=1", "--quiet", *options)
-            seeds.append(path)
-        integer = work / "integer31.jxl"
-        run(encoder, "--integer", integer, 31)
-        seeds.append(integer)
-        if shutil.which("brotli"):
-            compressed = subprocess.run(
-                ["brotli", "-q", "3", "-c"], input=b"<x>" + b"xyzwqj0123456789" * 64 + b"</x>",
-                capture_output=True, check=True, timeout=30).stdout
-            payload = b"xml " + compressed
-            box = struct.pack(">I4s", len(payload) + 8, b"brob") + payload
-            metadata = work / "metadata.jxl"
-            metadata.write_bytes((work / "container.jxl").read_bytes() + box)
-            seeds.append(metadata)
-            dictionary = subprocess.run(
-                ["brotli", "-q", "5", "-c"], input=b"<xmp><title>Sample metadata</title></xmp>",
-                capture_output=True, check=True, timeout=30).stdout
-            payload = b"xml " + dictionary
-            box = struct.pack(">I4s", len(payload) + 8, b"brob") + payload
-            metadata = work / "metadata-dictionary.jxl"
-            metadata.write_bytes((work / "container.jxl").read_bytes() + box)
-            seeds.append(metadata)
+        if args.seed_file:
+            seeds = [path.resolve(strict=True) for path in args.seed_file]
         else:
-            print("SKIPPED brob mutation seed: brotli executable unavailable", flush=True)
+            seeds = []
+            for width, height in ((1, 1), (17, 19), (257, 3)):
+                lossless = work / f"lossless-{width}.jxl"
+                lossy = work / f"lossy-{width}.jxl"
+                run(encoder, lossless, lossy, width, height)
+                seeds.extend((lossless, lossy))
+            source = work / "progressive.ppm"
+            source.write_bytes(b"P6\n33 27\n255\n" + bytes(
+                (i * 73 + i // 13) & 255 for i in range(33 * 27 * 3)))
+            for name, options in (("container", ("--container=1", "-d", "0")),
+                                  ("progressive", ("-d", "1", "-p", "--resampling=2"))):
+                path = work / f"{name}.jxl"
+                run("cjxl", source, path, "--num_threads=1", "--quiet", *options)
+                seeds.append(path)
+            integer = work / "integer31.jxl"
+            run(encoder, "--integer", integer, 31)
+            seeds.append(integer)
+            if shutil.which("brotli"):
+                compressed = subprocess.run(
+                    ["brotli", "-q", "3", "-c"], input=b"<x>" + b"xyzwqj0123456789" * 64 + b"</x>",
+                    capture_output=True, check=True, timeout=30).stdout
+                payload = b"xml " + compressed
+                box = struct.pack(">I4s", len(payload) + 8, b"brob") + payload
+                metadata = work / "metadata.jxl"
+                metadata.write_bytes((work / "container.jxl").read_bytes() + box)
+                seeds.append(metadata)
+                dictionary = subprocess.run(
+                    ["brotli", "-q", "5", "-c"], input=b"<xmp><title>Sample metadata</title></xmp>",
+                    capture_output=True, check=True, timeout=30).stdout
+                payload = b"xml " + dictionary
+                box = struct.pack(">I4s", len(payload) + 8, b"brob") + payload
+                metadata = work / "metadata-dictionary.jxl"
+                metadata.write_bytes((work / "container.jxl").read_bytes() + box)
+                seeds.append(metadata)
+            else:
+                print("SKIPPED brob mutation seed: brotli executable unavailable", flush=True)
         for path in seeds:
             run(decoder, path)
         corpus = [path.read_bytes() for path in seeds]

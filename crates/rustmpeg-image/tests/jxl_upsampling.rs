@@ -7,7 +7,9 @@ use rustmpeg_image::jxl::headers::{
     BlendMode, BlendingInfo, ColourEncoding, EnumColourEncoding, FrameEncoding, FrameFlags,
     FrameHeader, FrameType, ImageHeader, ImageMetadata, Passes, RestorationFilter, SizeHeader, Toc,
 };
-use rustmpeg_image::jxl::modular::{ModularEncodeOptions, ModularGrid, encode_modular_subimage_v2};
+use rustmpeg_image::jxl::modular::{
+    ModularEncodeOptions, ModularGrid, ModularHeader, WpHeader, encode_modular_subimage_v2,
+};
 use rustmpeg_image::jxl::vardct::LfChannelDequantization;
 use rustmpeg_image::jxl::{
     BitDepthHeader, ExtraChannelInfo, ExtraChannelType, JxlDecoder, JxlError,
@@ -142,6 +144,80 @@ fn accepted_ec_factor_matrix_decodes_constant_samples() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn resampled_modular_pass_groups_use_coded_sample_row_stride() {
+    let (mut header, mut frame) = headers(0, 2, 2, false);
+    header.size = SizeHeader {
+        width: 767,
+        height: 767,
+    };
+    header.metadata.ec_info.clear();
+    frame.width = header.size.width;
+    frame.height = header.size.height;
+    frame.ec_upsampling.clear();
+    frame.ec_blending_info.clear();
+    assert_eq!(frame.group_dim(), 256);
+    assert_eq!(frame.groups_per_row(), 2);
+    assert_eq!(frame.width.div_ceil(frame.group_dim()), 3);
+    assert_eq!(frame.num_groups(), 4);
+
+    let mut global = BitWriter::new();
+    LfChannelDequantization::default()
+        .write(&mut global)
+        .unwrap();
+    global.write_bool(false);
+    ModularHeader {
+        use_global_tree: false,
+        wp_params: WpHeader::default(),
+        transform: Vec::new(),
+    }
+    .write(&mut global)
+    .unwrap();
+
+    let mut sections = vec![global.into_bytes(), Vec::new(), Vec::new()];
+    let values = [37, 83, 137, 211];
+    for (idx, &value) in values.iter().enumerate() {
+        let (width, height) = frame.group_size_for(idx as u32);
+        let mut tile = ModularGrid::new(width as usize, height as usize);
+        tile.data.fill(value);
+        let mut payload = BitWriter::new();
+        encode_modular_subimage_v2(
+            &mut payload,
+            &[tile],
+            &ModularEncodeOptions {
+                use_rct_ycocg: false,
+                enable_palette: false,
+                enable_squeeze: false,
+                ..ModularEncodeOptions::default()
+            },
+        )
+        .unwrap();
+        sections.push(payload.into_bytes());
+    }
+    let mut bw = BitWriter::new();
+    header.write(&mut bw).unwrap();
+    frame.write(&mut bw, &header).unwrap();
+    let sizes: Vec<_> = sections
+        .iter()
+        .map(|section| section.len() as u32)
+        .collect();
+    Toc::write(&mut bw, &sizes).unwrap();
+    for section in sections {
+        bw.write_aligned_bytes(&section);
+    }
+
+    let image = JxlDecoder::new().decode(&bw.into_bytes()).unwrap();
+    let pixels = &image.frames[0].data;
+    assert_eq!(pixels.len(), 767 * 767);
+    // Interior probes are well outside the interpolation support at group borders.
+    for ((x, y), value) in [(100, 100), (600, 100), (100, 600), (600, 600)]
+        .into_iter()
+        .zip(values)
+    {
+        assert_eq!(pixels[y * 767 + x], value as u8, "at ({x}, {y})");
     }
 }
 

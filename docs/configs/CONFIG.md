@@ -339,7 +339,7 @@ cargo run -p rustmpeg-image --example jxl_encode -- [out.jxl] [out_lossy.jxl] [w
 cargo run -p rustmpeg-image --example jxl_encode -- --integer out.jxl 31
 
 # Probe and decode a JXL file (or synthetic test stream) into JxlImage and VideoFrame
-cargo run -p rustmpeg-image --example jxl_decode -- [--native] [in.jxl] [raw_pixels] [metadata_directory] [frame_directory]
+cargo run -p rustmpeg-image --example jxl_decode -- [--native] [--float] [--no-spot] [in.jxl] [raw_pixels] [metadata_directory] [frame_directory]
 
 # Encode and decode a synthetic 64x64 RGBA HALF image across all 11 OpenEXR v2 codecs
 cargo run -p rustmpeg-image --example exr_encode

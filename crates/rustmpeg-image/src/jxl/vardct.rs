@@ -3140,13 +3140,12 @@ pub fn apply_forward_tf(x: f32, tf: TransferFunctionHeader, intensity_target: f3
             v.copysign(x)
         }
         TransferFunctionHeader::Bt709 => {
-            let a = x.abs();
-            let v = if a <= 0.018 {
-                4.5 * a
+            // The linear branch also covers negative reconstructed samples.
+            if x <= 0.018 {
+                4.5 * x
             } else {
-                1.099 * a.powf(0.45) - 0.099
-            };
-            v.copysign(x)
+                1.099 * x.powf(0.45) - 0.099
+            }
         }
         TransferFunctionHeader::Dci => {
             let a = x.abs();
@@ -3197,13 +3196,11 @@ pub fn apply_inverse_tf(x: f32, tf: TransferFunctionHeader, intensity_target: f3
             v.copysign(x)
         }
         TransferFunctionHeader::Bt709 => {
-            let a = x.abs();
-            let v = if a < 0.081 {
-                a / 4.5
+            if x < 0.081 {
+                x / 4.5
             } else {
-                ((a + 0.099) / 1.099).powf(1.0 / 0.45)
-            };
-            v.copysign(x)
+                ((x + 0.099) / 1.099).powf(1.0 / 0.45)
+            }
         }
         TransferFunctionHeader::Dci => {
             let a = x.abs();
@@ -4629,6 +4626,29 @@ fn record_gradient_channel(enc: &mut EntropyEncoder, grid: &ModularGrid, dist_mu
 mod tests {
     use super::*;
     use crate::jxl::headers::EnumColourEncoding;
+
+    #[test]
+    fn bt709_transfer_extends_linear_branch_to_negative_samples() {
+        let tf = TransferFunctionHeader::Bt709;
+        for (linear, encoded) in [
+            (-0.25, -1.125),
+            (-0.13, -0.585),
+            (-0.02, -0.09),
+            (-0.01, -0.045),
+            (0.0, 0.0),
+            (0.01, 0.045),
+            (1.0, 1.0),
+        ] {
+            let forward = apply_forward_tf(linear, tf, 255.0);
+            assert!((forward - encoded).abs() < 1e-6, "forward: {linear}");
+            let inverse = apply_inverse_tf(encoded, tf, 255.0);
+            assert!((inverse - linear).abs() < 1e-6, "inverse: {encoded}");
+        }
+        let positive = 0.18_f32;
+        let encoded = 1.099 * positive.powf(0.45) - 0.099;
+        assert!((apply_forward_tf(positive, tf, 255.0) - encoded).abs() < 1e-6);
+        assert!((apply_inverse_tf(encoded, tf, 255.0) - positive).abs() < 1e-6);
+    }
 
     #[test]
     fn test_dct_2d_roundtrip_8x8() {

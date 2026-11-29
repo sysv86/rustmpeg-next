@@ -55,6 +55,10 @@ struct RefFrame {
 pub struct JxlDecoder {
     /// Whether to apply embedded ICC profiles via `moxcms` when converting to sRGB output.
     pub apply_icc: bool,
+    /// Whether to composite spot colors onto the output color channels.
+    pub render_spot_colors: bool,
+    /// Whether to retain reconstructed color and alpha samples as Float32 instead of quantizing.
+    pub float_output: bool,
 }
 
 impl Default for JxlDecoder {
@@ -64,16 +68,37 @@ impl Default for JxlDecoder {
 }
 
 impl JxlDecoder {
-    /// Creates a new `JxlDecoder` with default settings (`apply_icc = true`).
+    /// Creates a decoder with ICC and spot rendering enabled and native sample storage.
     #[must_use]
     pub const fn new() -> Self {
-        Self { apply_icc: true }
+        Self {
+            apply_icc: true,
+            render_spot_colors: true,
+            float_output: false,
+        }
     }
 
     /// Configures whether embedded ICC profiles should be applied using `moxcms`.
     #[must_use]
     pub const fn with_apply_icc(mut self, apply_icc: bool) -> Self {
         self.apply_icc = apply_icc;
+        self
+    }
+
+    /// Configures spot color rendering. Disabling it preserves the uncomposited
+    /// color samples and the separate spot planes for further processing.
+    #[must_use]
+    pub const fn with_render_spot_colors(mut self, render: bool) -> Self {
+        self.render_spot_colors = render;
+        self
+    }
+
+    /// Configures unquantized Float32 output, including values outside [0, 1].
+    /// Streams requiring exact integer storage above 16 bits are rejected in this
+    /// mode; use the default storage to preserve their nominal samples.
+    #[must_use]
+    pub const fn with_float_output(mut self, enabled: bool) -> Self {
+        self.float_output = enabled;
         self
     }
 
@@ -166,6 +191,11 @@ impl JxlDecoder {
         validate_sample_budget(unoriented_w, unoriented_h, total_ch)?;
 
         let exact_integer = requires_exact_integer(&image_header.metadata);
+        if exact_integer && self.float_output {
+            return Err(JxlError::Unsupported(
+                "Float32 output for high-depth integer channels",
+            ));
+        }
         if exact_integer && (cms_profile.is_some() || image_header.metadata.preview.is_some()) {
             return Err(JxlError::Unsupported(
                 "high-depth integer ICC conversion or preview",
@@ -233,7 +263,7 @@ impl JxlDecoder {
             .into_iter()
             .flatten()
             .any(|d| matches!(d, BitDepthHeader::FloatSample { .. }));
-        let bit_depth = if is_float {
+        let bit_depth = if is_float || self.float_output {
             JxlBitDepth::Float32
         } else if bits > 16 {
             JxlBitDepth::Uint32(bits as u8)
@@ -309,7 +339,7 @@ impl JxlDecoder {
                     }
 
                     // Composite SpotColour extra channels onto RGB after blending and reference save.
-                    if !is_gray {
+                    if !is_gray && self.render_spot_colors {
                         apply_spot_colors(&mut canvas_chs, &image_header.metadata.ec_info);
                     }
 
@@ -713,6 +743,26 @@ fn decode_one_frame_internal(
     is_preview: bool,
 ) -> Result<InternalDecodedFrame, JxlError> {
     let frame_header = FrameHeader::parse(br, image_header)?;
+    let ext_lf =
+        if frame_header.encoding == FrameEncoding::VarDct && frame_header.flags.use_lf_frame() {
+            let reference = lf_frames
+                .get(frame_header.lf_level as usize)
+                .and_then(Option::as_ref)
+                .ok_or(JxlError::InvalidBitstream("missing LF reference frame"))?;
+            let width = frame_header.color_sample_width().div_ceil(8) as usize;
+            let height = frame_header.color_sample_height().div_ceil(8) as usize;
+            if reference
+                .iter()
+                .any(|p| p.width < width || p.height < height)
+            {
+                return Err(JxlError::InvalidBitstream(
+                    "LF reference frame is too small",
+                ));
+            }
+            Some(reference)
+        } else {
+            None
+        };
     let exact_integer = requires_exact_integer(&image_header.metadata);
     if exact_integer {
         validate_exact_integer_frame(&frame_header, image_header)?;
@@ -850,8 +900,10 @@ fn decode_one_frame_internal(
         extra_channel_from,
         frame_header.group_dim(),
         image_header.metadata.bit_depth.bits_per_sample(),
-        frame_header.width,
-        frame_header.height,
+        // Group indices in the TOC are defined in coded sample coordinates,
+        // including color resampling and hierarchical LF-frame downsampling.
+        color_w,
+        color_h,
         &pass_shifts,
         exact_integer,
     )?;
@@ -1043,13 +1095,6 @@ fn decode_one_frame_internal(
                 }
             }
 
-            let ext_lf = if frame_header.flags.use_lf_frame() {
-                lf_frames
-                    .get(frame_header.lf_level as usize)
-                    .and_then(|opt| opt.as_ref())
-            } else {
-                None
-            };
             let mut xyb = reconstruct_vardct_xyb_with_lf_frame(
                 image_header,
                 &frame_header,
@@ -3422,7 +3467,49 @@ impl JxlFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jxl::bits::BitWriter;
+    use crate::jxl::headers::FrameFlags;
     use crate::jxl::{AnimationHeader, JxlConfig, JxlEncoder};
+
+    #[test]
+    fn vardct_requires_a_complete_lf_reference() {
+        let frame = JxlFrame::new_u8(17, 17, JxlPixelLayout::Rgb, vec![128; 17 * 17 * 3]).unwrap();
+        let image = JxlImage::from_single_frame(frame);
+        let data = JxlEncoder::new(JxlConfig::lossy_v2(90.0))
+            .encode(&image)
+            .unwrap();
+        let parsed = parse_container(&data).unwrap();
+        let mut reader = BitReader::new(&parsed.codestream);
+        let image_header = ImageHeader::parse(&mut reader).unwrap();
+        reader.zero_pad_to_byte().unwrap();
+        let mut frame_header = FrameHeader::parse(&mut reader, &image_header).unwrap();
+        frame_header.flags.0 |= FrameFlags::USE_LF_FRAME;
+        let mut writer = BitWriter::new();
+        frame_header.write(&mut writer, &image_header).unwrap();
+        let header_bytes = writer.into_bytes();
+        for (reference, expected) in [
+            (None, "missing LF reference frame"),
+            (
+                Some(std::array::from_fn(|_| FloatGrid::new(3, 2))),
+                "LF reference frame is too small",
+            ),
+        ] {
+            let mut lf_frames = [reference, None, None, None];
+            let result = decode_one_frame_internal(
+                &mut BitReader::new(&header_bytes),
+                &header_bytes,
+                &image_header,
+                &mut [None, None, None, None],
+                &mut lf_frames,
+                &mut 0,
+                &mut 0,
+                false,
+            );
+            assert!(
+                matches!(result, Err(JxlError::InvalidBitstream(message)) if message == expected)
+            );
+        }
+    }
 
     #[test]
     fn rejects_animation_truncated_at_complete_nonfinal_frame() {

@@ -1,6 +1,6 @@
 # JPEG XL (ISO/IEC 18181-1 & 18181-2)
 
-Status: **implemented, beta candidate (v2 decoder + clean-room encoder, CPU + `std::simd`)**. `rustmpeg-image::jxl`
+Status: **first stable beta for the verified feature subset (v2 decoder + clean-room encoder, CPU + `std::simd`)**. `rustmpeg-image::jxl`
 provides a JPEG XL decoder and a clean-room Apache-2.0 encoder written from scratch
 in safe Rust (`#![forbid(unsafe_code)]`) with `moxcms` ICCv4/CICP color management.
 The AGPL-3.0 `jxl-encoder` crate is strictly excluded by license policy and was not
@@ -128,6 +128,15 @@ and `crates/rustmpeg-image/tests/jxl.rs`. They add the following behaviour:
   rendering path. Native CMYK stores CMY in the main three channels and K in
   the Black extra plane; those samples are not display RGB. The decoder's
   `decode_video_frame` rejects native CMYK instead of mislabeling it RGBA.
+- `with_float_output(true)` exports reconstructed Float32 samples without integer
+  quantization or clipping; exact high-depth integer streams reject this option.
+  `with_render_spot_colors(false)` retains uncomposited color samples and spot
+  planes. Both options are opt-in; default decoding behavior is unchanged.
+  The example accepts `--float` and `--no-spot` alongside `--native`.
+  Its optional metadata directory contains `manifest.tsv` with source sample
+  depths, tone mapping, extra channel types, frame names and animation ticks.
+  Float and native output also export the extra planes to the frame directory.
+  Direct `JxlDecoder` struct literals must initialize the new fields.
 - `VideoFrame` conversion uses the declared BT.709 or BT.2020 non-constant-luminance
   matrix and full/limited range for planar YUV; chroma is nearest-neighbor sampled.
   Packed RGB input is interpreted as full range. Encoding preserves supported
@@ -151,14 +160,16 @@ in Modular mode, and animation timecodes can be encoded and decoded. Inconsisten
 duplicate alpha planes and timecode presence are rejected. Finite binary32
 values, including signed zero, subnormals and extended-range samples, are supported.
 
-The beta candidate is not a claim of full ISO/IEC 18181 conformance. Remaining
+The stable beta designation applies only to the verified feature subset. It is
+not a claim of full ISO/IEC 18181 conformance. Remaining
 limits include nonconstant effective extra-channel upsampling factors above 8,
 encoding subsampled extra planes or rendered spot-color planes, VarDCT encoding
 of associated alpha, near-lossless encoding with explicit extra planes,
 nonfinite input samples, and unsupported extra-channel
 sample formats. Constant finite extra planes with cumulative factors 16, 32
 and 64 have internal regular-frame coverage but failed external oracle decoding;
-interoperability is not established. LF frames with cumulative factors above 8
+interoperability is not established, and these experimental factors are outside
+the stable beta scope. LF frames with cumulative factors above 8
 remain unsupported. Exact high-depth integer decoding is currently limited to
 full-canvas regular Modular replacement frames with checked RCT, explicit
 Palette entries or checked explicit Squeeze steps:
@@ -298,7 +309,7 @@ existing `jxl_decode` / `jxl_encode` examples. No case was skipped.
 These are black-box comparisons of observable pixels, not a claim of full ISO/IEC
 18181 conformance; no new dependency, `unsafe`, or C build step was introduced.
 
-## Beta candidate verification (2026-11-29)
+## Stable beta verification (2026-11-29)
 
 Using the pinned nightly toolchain (Cargo and rustc resolved from `~/.cargo/bin`):
 
@@ -306,8 +317,8 @@ Using the pinned nightly toolchain (Cargo and rustc resolved from `~/.cargo/bin`
 | :-- | :-- |
 | `cargo check --workspace` | Exit 0 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Exit 0; existing Cargo manifest warnings remain |
-| `cargo test --workspace` | Exit 0; 867 passed, 0 failed, 13 existing ignored AV2 tests |
-| JPEG XL scoped tests | Exit 0; 40 unit and 29 integration tests (69 total) |
+| `cargo test --workspace` | Exit 0; 872 passed, 0 failed, 13 existing ignored AV2 tests |
+| JPEG XL scoped tests | Exit 0; 42 unit and 32 integration tests (74 total) |
 | `cargo fmt --all -- --check` | Exit 0 |
 | `python3 scripts/check-licenses.py` | Exit 0; 138 packages, 205 SPDX headers, three RFC 7932 data hashes checked |
 
@@ -331,7 +342,8 @@ generated locally; no external implementation source or test files were imported
 Reproducible release gate: `python3 scripts/check-jxl-oracle.py` (requires the
 pinned Rust toolchain and `cjxl`/`djxl`; optional `brotli`; no Python dependencies). The script
 builds the examples, generates its own fixtures and fails on any mismatch.
-On v0.13.0 (`5a7da834`) it passed 147 comparisons with `brotli` 1.2.1 installed: 44 byte-exact integer lossless
+The final BT.709 fix was followed by a successful rerun of all 147 comparisons
+on v0.13.0 (`5a7da834`) with `brotli` 1.2.1 installed: 44 byte-exact integer lossless
 cases (including 16-bit RGB), six bit-exact binary32 lossless cases (including
 subnormals and extended-range HDR), 69 lossy cases with maximum difference 1/255
 (including progressive AC/DC, resampling 2/4, and 255/256/257 group boundaries),
@@ -405,6 +417,10 @@ decoded, 15494 typed errors) and 16384 debug mutations (seed 18188; 874
 decoded, 15510 typed errors).
 No panic, abort, unexpected exit or timeout occurred. This is deterministic
 mutation testing, not exhaustive coverage-guided or long-duration fuzzing.
+The multi-group resampling fix passed 512 additional release mutations (seed
+18189) and 512 debug mutations (seed 18190) of the independently accepted
+767x767 regression stream: all returned typed errors. Use the repeatable
+`--seed-file` option to target an existing valid local stream.
 
 The observed comparisons cover the listed cases only. Full profile conformance,
 exhaustive independent coverage and long-duration fuzzing are not established.
@@ -415,10 +431,10 @@ The official JPEG XL project corpus is linked by the JPEG committee at
 <https://jpeg.org/jpegxl/software.html>. The separately obtained
 `libjxl/conformance` revision `b1d0f990b03e57bf6d137c365cd5dc8b470b9191`
 contains 40 case entries (27 unique input streams and 13 aliases). Only input
-streams and descriptors were downloaded into a scratch directory; no external
-test media or implementation source is added to this repository. The independent
-runner measures main visible-frame differences against `djxl` rather than
-claiming official reference-array conformance.
+streams, descriptors and selected reference arrays were downloaded into a scratch
+directory; no external test media or implementation source is added to this
+repository. The independent runner measures visible-frame differences against
+`djxl` and optionally checks hash-verified official numeric reference limits.
 
 ```sh
 cargo build --release -p rustmpeg-image --example jxl_decode
@@ -427,6 +443,15 @@ python3 scripts/check-jxl-conformance.py /path/to/conformance/testcases \
   --report /tmp/jxl-conformance.json \
   --cmyk-srgb-icc /usr/share/ghostscript/iccprofiles/srgb.icc
 ```
+
+To also check the official numeric limits, obtain the `reference_image.npy`
+and `reference.icc` objects named in each external `test.json` manifest. The
+public corpus object store is `https://storage.googleapis.com/jxl-conformance/objects/`
+followed by the manifest SHA-256. Keep these files outside this repository,
+under their corresponding case directories, and add `--reference-arrays` to
+the command above. The runner checks the hashes before reading the arrays.
+It verifies header and frame metadata and original embedded ICC hashes;
+enumerated color profiles are distinguished from embedded ICC byte streams.
 
 The initial release run decoded 33 entries, excluded six `jbrd` entries per
 architecture policy, and rejected one CMYK entry. All decoded frame counts
@@ -443,8 +468,22 @@ The embedded ICC SHA-256 matched the corpus and oracle, and raw HF multipliers
 were in 2..6, ruling out the suspected multiplier clamp. The stream combines a
 Modular reference-only frame, a Modular LF frame, patches, two progressive
 VarDCT passes, Gaborish and EPF3. Large errors occur across several transform
-types, not just one. No speculative reconstruction change was retained; this
-is a concrete unresolved release blocker.
+types, not just one. The subsequent investigation localized the discrepancy to
+the second LF-group row: Modular pass-group indexing used display dimensions
+instead of coded sample dimensions. Correcting the row stride reduced the
+maximum sRGB error to 1/255 across 32,967,168 samples (MAE 0.242400/255,
+RMS 0.492341/255). A generated 767x767 resampled Modular regression independently
+passes `djxl`, and fails with `UnexpectedEof` when only the old indexing is
+restored. Missing or undersized VarDCT LF references now fail explicitly.
+
+The float reference comparison also exposed an error on `bike` and `bike_5`
+that was hidden by integer clipping. The BT.709 OETF used an odd extension of
+the positive power branch for negative reconstructed samples instead of the
+linear branch. Both the forward and inverse transforms now extend the linear
+branch to negative values. The rebuilt release decoder reduced the peak error
+from 0.246590 to 0.000248298 and the maximum channel RMS to 6.287e-7;
+both level-5 and level-10 manifest limits pass. A unit test covers negative,
+linear positive and nonlinear positive samples in both directions.
 
 The subsequent CMYK fix decoded `cmyk_layers` successfully. A dedicated rerun
 with `--case cmyk_layers` compared native CMY+A+K against djxl (maximum errors
@@ -459,8 +498,59 @@ streams); six entries (three unique streams) were excluded for `jbrd`. All
 decoded frame counts matched. Seven unique inputs were exact, 16 differed
 numerically, and one associated/mixed-depth alpha case was not comparable.
 The compared set contains 164 frames and 141892807 samples. The runner exits
-nonzero for the remaining incomparable case; it does not certify ISO tolerance
-compliance. `progressive` remains a verified reconstruction defect.
+nonzero for the remaining incomparable case in that historical run.
+
+After the coded-grid fix and float alpha comparison, the integrated release
+rerun passed all 34 in-scope entries (24 distinct streams), with matching
+visible frame counts. Seven entries were exact and 27 differed numerically;
+all were comparable. Across distinct streams, 165 frames and 146,087,111
+samples were compared. The three remaining integer-storage differences above
+one sample are `blendmodes`, `cmyk_layers` and `spot`; see the independent
+reference and color conversion checks below.
+
+The updated runner supports `--reference-arrays`, verifying manifest SHA-256
+hashes and comparing unclipped float color and extra planes in an established
+reference profile. Associated/mixed-depth alpha is also comparable against
+`djxl` float output. Selected official numeric comparisons passed:
+
+| Case | Maximum peak error | Maximum RMS error | Manifest peak / RMS limits |
+| :-- | --: | --: | :-- |
+| `alpha_premultiplied` | 2.444e-6 | 2.049e-7 | 3.815e-6 / 3.815e-6 |
+| `blendmodes` | 1.907e-6 | 2.096e-7 | 0.0001 / 0.004 |
+| `blendmodes_5` | 1.907e-6 | 2.096e-7 | manifest limits |
+| `progressive` | 2.097e-5 | 4.199e-7 | 0.02 / 0.0001 |
+| `spot` | 5.960e-8 | 7.999e-10 | 3.815e-6 / 3.815e-6 |
+
+Spot comparisons use unrendered color and all auxiliary planes. An independent
+rendered-native float comparison against `djxl` in the exact embedded ICC
+profile has maximum RGB error 1.1921e-7 and exact alpha; the rendered sRGB
+differential remains a separate CMS comparison. Generated grayscale VarDCT ICC
+interoperability checks in both directions (four gamma profiles and a custom
+257-entry grayscale TRC) matched the independent sRGB gray output within 1/255
+and verified retention of embedded profiles. These numeric checks do not
+constitute full ISO/IEC 18181-3 conformance.
+
+The final integrated release run after both reconstruction and BT.709 fixes
+completed with exit 0: all 34 in-scope entries (24 distinct input streams)
+decoded, all 34 matched manifest metadata and frame counts, and all 33 entries
+with supplied reference arrays passed their per-frame, per-channel peak and
+RMS limits, including auxiliary planes. The remaining entry,
+`mul_no_extra_channels`, supplies no numeric reference hash; its 192 Float32
+samples matched `djxl` exactly in a verified matching reference profile.
+Nine embedded original ICC hashes matched; four enumerated original profiles
+had no embedded byte stream, and the independently generated oracle profiles
+matched the corresponding manifest hashes. The other 21 entries specify no
+original ICC. Six `jbrd` entries remain excluded. The release example binary
+used for this gate had SHA-256
+`134f8d5c5caac7805bdc1252b3156c27a86abe8ee86ac23a349c2af0db6d355e`.
+
+The first stable beta gate for this documented subset consists of the five
+workspace checks, synthetic encoder/decoder interoperability matrix, the
+external corpus metadata and numeric checks above, and the recorded malformed
+input regressions and mutation campaigns. Unverified feature combinations and
+explicit exclusions listed under Scope are outside this designation. This is a
+codec implementation milestone, not a workspace package version change or an
+ISO certification.
 
 Provenance review note: during the decoder audit, a search for Annex F.2
 incidentally displayed a third-party implementation snippet. The agent reported

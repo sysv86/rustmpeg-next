@@ -58,7 +58,7 @@ Unlike FFmpeg, where image handling has historically been built as a special cas
 
 | Format | Application domain | Status in rustmpeg-next | Technical rationale and color handling |
 | :---- | :---- | :---- | :---- |
-| **JPEG XL (JXL)** | Photography, web graphics, textures, medical and scientific imaging | Implemented (v2 decoder + clean-room `ModularLossless`/`VarDctLossy` encoder; beta candidate) | Supports high bit depth, HDR, extra-channel output, animation timecodes and lossless compression within the verified scope in [JXL.md](JXL.md). ICCv4 color profiles are handled by the pure-Rust moxcms crate. Legacy JPEG bitstream reconstruction is excluded. |
+| **JPEG XL (JXL)** | Photography, web graphics, textures, medical and scientific imaging | Implemented (v2 decoder + clean-room `ModularLossless`/`VarDctLossy` encoder; first stable beta for the verified subset) | Supports high bit depth, HDR, extra-channel output, animation timecodes and lossless compression within the verified scope in [JXL.md](JXL.md). ICCv4 color profiles are handled by the pure-Rust moxcms crate. Legacy JPEG bitstream reconstruction is excluded. |
 | **OpenEXR** | VFX, 3D rendering, compositing, studio grading (DI) | Implemented (v2 decoder + encoder; OpenEXRCore-derived, BSD-3-Clause: `None`, `Rle`, `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Zstd`, scanline/tiled/deep/multipart) | The industry standard for storing multi-layer HDR floating-point frames (f16 / f32) for direct interaction with Vulkan compute shaders and compositing systems. |
 
 ## Containers and network transports

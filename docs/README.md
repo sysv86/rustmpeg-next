@@ -38,7 +38,7 @@ printed reason when neither resolves.
 | [`av2/UNIT10_ENCODER.md`](av2/UNIT10_ENCODER.md) | AV2 extended partitions and partition RDO — encoder |
 | [`av2/UNIT11_ENCODER.md`](av2/UNIT11_ENCODER.md) | AV2 palette and Intra Block Copy; ISP is not part of AV2 v1.0.0 |
 | [`APV.md`](APV.md) | APV (RFC 9924) intra codec: scope, limits, bitstream, verification |
-| [`JXL.md`](JXL.md) | JPEG XL (ISO/IEC 18181-1 & 18181-2) decoder, clean-room encoder, and `moxcms` CMS |
+| [`JXL.md`](JXL.md) | JPEG XL (ISO/IEC 18181-1 & 18181-2) decoder, clean-room encoder, and `moxcms` CMS; stable beta scope and verification |
 | [`OPENEXR.md`](OPENEXR.md) | OpenEXR v2 decoder and encoder (OpenEXRCore-derived, BSD-3-Clause; `None`, `Rle`, `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Zstd`, tiled, deep, multipart) |
 | [`OPUS-DECODER-PLAN.md`](OPUS-DECODER-PLAN.md) | Opus packet/range layer and SILK decoder: implemented stages and remaining waves |
 | [`FLAC-ENCODER.md`](FLAC-ENCODER.md) | FLAC encoder scope, the LPC analysis fixes, measured sizes against `flac -8`, and what is still missing |

@@ -20,6 +20,147 @@ fn float_plane(samples: &[f32]) -> Vec<u8> {
 }
 
 #[test]
+fn spot_rendering_and_float_output_are_independent() {
+    let bd = BitDepthHeader::IntegerSample { bits_per_sample: 8 };
+    let header = ImageHeader {
+        size: SizeHeader {
+            width: 2,
+            height: 1,
+        },
+        metadata: ImageMetadata {
+            xyb_encoded: false,
+            colour_encoding: ColourEncoding::Enum(EnumColourEncoding::srgb()),
+            bit_depth: bd,
+            ec_info: vec![ExtraChannelInfo {
+                ty: ExtraChannelType::SpotColour {
+                    red: 1.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    solidity: 0.5,
+                },
+                ..ExtraChannelInfo::default()
+            }],
+            ..ImageMetadata::default()
+        },
+    };
+    let frame = FrameHeader {
+        frame_type: FrameType::RegularFrame,
+        encoding: FrameEncoding::Modular,
+        flags: FrameFlags(FrameFlags::SKIP_ADAPTIVE_LF_SMOOTHING),
+        do_ycbcr: false,
+        jpeg_upsampling: [0; 3],
+        upsampling: 1,
+        ec_upsampling: vec![1],
+        group_size_shift: 1,
+        x_qm_scale: 2,
+        b_qm_scale: 2,
+        passes: Passes::default(),
+        lf_level: 0,
+        have_crop: false,
+        x0: 0,
+        y0: 0,
+        width: 2,
+        height: 1,
+        blending_info: BlendingInfo::default(),
+        ec_blending_info: vec![BlendingInfo::default()],
+        duration: 0,
+        timecode: 0,
+        is_last: true,
+        save_as_reference: 0,
+        save_before_ct: false,
+        name: String::new(),
+        restoration_filter: RestorationFilter::disabled(),
+        encoded_color_channels: 3,
+        bit_depth: bd,
+    };
+    let grids = [[20, 40], [60, 80], [100, 120], [0, 255]].map(|values| {
+        let mut grid = ModularGrid::new(2, 1);
+        grid.data.copy_from_slice(&values);
+        grid
+    });
+    let mut payload = BitWriter::new();
+    LfChannelDequantization::default()
+        .write(&mut payload)
+        .unwrap();
+    payload.write_bool(false);
+    encode_modular_subimage_v2(
+        &mut payload,
+        &grids,
+        &ModularEncodeOptions {
+            use_rct_ycocg: false,
+            ..ModularEncodeOptions::default()
+        },
+    )
+    .unwrap();
+    let payload = payload.into_bytes();
+    let mut bw = BitWriter::new();
+    header.write(&mut bw).unwrap();
+    frame.write(&mut bw, &header).unwrap();
+    Toc::write(&mut bw, &[payload.len() as u32]).unwrap();
+    bw.write_aligned_bytes(&payload);
+    let data = bw.into_bytes();
+
+    let rendered = JxlDecoder::new().decode(&data).unwrap();
+    let native = JxlDecoder::new()
+        .with_render_spot_colors(false)
+        .decode(&data)
+        .unwrap();
+    assert_eq!(rendered.frames[0].data, [20, 60, 100, 148, 40, 60]);
+    assert_eq!(native.frames[0].data, [20, 60, 100, 40, 80, 120]);
+    for render in [false, true] {
+        let float = JxlDecoder::new()
+            .with_float_output(true)
+            .with_render_spot_colors(render)
+            .decode(&data)
+            .unwrap();
+        assert_eq!(float.bit_depth, JxlBitDepth::Float32);
+        assert_eq!(float.frames[0].bit_depth, JxlBitDepth::Float32);
+        assert_eq!(
+            float.frames[0].extra_channels,
+            native.frames[0].extra_channels
+        );
+        let mut expected = [
+            20.0 / 255.0,
+            60.0 / 255.0,
+            100.0 / 255.0,
+            40.0 / 255.0,
+            80.0 / 255.0,
+            120.0 / 255.0,
+        ];
+        if render {
+            expected[3] = 0.5 + 0.5 * expected[3];
+            expected[4] *= 0.5;
+            expected[5] *= 0.5;
+        }
+        let (samples, remainder) = float.frames[0].data.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert_eq!(samples.len(), expected.len());
+        for (&bytes, expected) in samples.iter().zip(expected) {
+            let actual = f32::from_le_bytes(bytes);
+            assert!((actual - expected).abs() < 1e-7);
+        }
+    }
+}
+
+#[test]
+fn float_output_does_not_silently_lose_high_integer_precision() {
+    let frame =
+        JxlFrame::new_u32(2, 1, JxlPixelLayout::Gray, 31, &[2147483646, 2147483647]).unwrap();
+    let image = JxlImage::from_single_frame(frame);
+    let data = JxlEncoder::new(JxlConfig::lossless_v2())
+        .encode(&image)
+        .unwrap();
+    assert!(matches!(
+        JxlDecoder::new().with_float_output(true).decode(&data),
+        Err(JxlError::Unsupported(_))
+    ));
+    assert_eq!(
+        JxlDecoder::new().decode(&data).unwrap().frames[0].data,
+        image.frames[0].data
+    );
+}
+
+#[test]
 fn additional_planes_associated_alpha_and_timecodes_roundtrip() {
     let mut frame = JxlFrame::new_u8(
         2,
