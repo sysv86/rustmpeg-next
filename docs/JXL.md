@@ -110,7 +110,9 @@ and `crates/rustmpeg-image/tests/jxl.rs`. They add the following behaviour:
 - `JxlBitDepth::Uint32(17..=31)` and `JxlFrame::new_u32` use exact nominal
   little-endian u32 values, not full-range u32 or normalized floats. Lossless
   Modular encoding of high-depth integers emits level-10 streams with optional
-  reversible YCoCg for RGB; exact integer decoding accepts checked RCT inverses.
+  reversible YCoCg for RGB, explicit Palette and checked explicit Squeeze;
+  exact integer decoding accepts the verified inverses. Unrepresentable
+  Squeeze candidates fall back to an exact representation during encoding.
   The exact decoder path preserves adjacent 31-bit values and image orientation
   without a floating-point intermediate. Conversion to RGBA8 is explicitly
   quantized; use the native frame for lossless processing.
@@ -152,15 +154,20 @@ sample formats. Constant finite extra planes with cumulative factors 16, 32
 and 64 have internal regular-frame coverage but failed external oracle decoding;
 interoperability is not established. LF frames with cumulative factors above 8
 remain unsupported. Exact high-depth integer decoding is currently limited to
-full-canvas regular Modular replacement frames with no transform or checked RCT:
+full-canvas regular Modular replacement frames with checked RCT, explicit
+Palette entries or checked explicit Squeeze steps:
 mixed floating channels, first alpha deeper than the main image, crop/blend,
-Palette/Squeeze transforms, filters, subsampling, spot compositing, preview,
+implicit/delta Palette entries, default Squeeze parameters, unverified overflowing
+Squeeze intermediates, filters, subsampling, spot compositing, preview,
 XYB/YCbCr, applied ICC,
 patches, noise, splines and LF frames are rejected. High-depth lossy encoding is
 unsupported. RCT inverses cover all 42 types with widened intermediates and
 checked results; average variants (type modulo 7 equal to 4 or 5) reject sums
 outside signed i32 because the independent decoder disagrees and full H.2 text
 was not available. No silent integer wrap is accepted in this exact path.
+The frame-header writer rejects unsupported crop, progressive passes and
+non-replacement blending rather than silently changing their syntax; dimension
+shifts, extra-channel vectors and omitted LF-reference fields are validated.
 
 `brob` Exif/XML now uses a private independent bounded Brotli decoder implementing
 RFC 7932 sections 3–10. It accepts compressed and uncompressed meta-blocks,
@@ -293,10 +300,10 @@ Using the pinned nightly toolchain (Cargo and rustc resolved from `~/.cargo/bin`
 | :-- | :-- |
 | `cargo check --workspace` | Exit 0 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Exit 0; existing Cargo manifest warnings remain |
-| `cargo test --workspace` | Exit 0; 860 passed, 0 failed, 13 existing ignored AV2 tests |
-| JPEG XL scoped tests | Exit 0; 38 unit and 24 integration tests (62 total) |
+| `cargo test --workspace` | Exit 0; 867 passed, 0 failed, 13 existing ignored AV2 tests |
+| JPEG XL scoped tests | Exit 0; 40 unit and 29 integration tests (69 total) |
 | `cargo fmt --all -- --check` | Exit 0 |
-| `python3 scripts/check-licenses.py` | Exit 0; 138 packages, 204 SPDX headers, three RFC 7932 data hashes checked |
+| `python3 scripts/check-licenses.py` | Exit 0; 138 packages, 205 SPDX headers, three RFC 7932 data hashes checked |
 
 Independent black-box tests used installed `cjxl` and `djxl` v0.13.0
 (`5a7da834`) and the `jxl_decode`/`jxl_encode` examples. Synthetic data was
@@ -345,7 +352,13 @@ planes matched the expected normalized samples. `jxlinfo -v` confirmed the
 channel names/types/depths, alpha association, timing and both timecodes.
 The same oracle rejected the generated constant cumulative-factor 16/32/64
 fixtures, including after wrapping with `jxll=10`; those cases have internal regression coverage only and are not
-independently verified as interoperable.
+independently verified as interoperable. A subsequent 156-case level-10 matrix
+varied color and raw extra-channel factors 1/2/4/8, dimension shifts 0–6 and
+alpha/depth channel types. `djxl` accepted all 60 effective-factor <=8 fixtures
+with exact constant samples in both planes, and rejected all 96 effective-factor
+16/32/64 fixtures. The 60 accepted cases have internal regression coverage in
+`tests/jxl_upsampling.rs`. Full normative K.2 was not lawfully accessible to the
+agents; oracle rejection is not proof of normative invalidity.
 
 Separate Brotli black-box validation using `brotli` 1.2.1 after dictionary
 integration passed the original 54 streams plus an Exif fixture (55/55 exact)
@@ -366,12 +379,22 @@ The remaining 12 average-variant cases disagreed on overflowing intermediate
 sums and are explicitly rejected. Internal tests verify exact nominal integer
 reconstruction and checked overflow independently of Float32 export precision.
 
+Independent high-depth Palette/Squeeze verification covered 12 generated
+fixtures across 17/24/31 bits and dimensions 67x33 and 513x257. All six
+explicit Palette fixtures and four full-range 17/24-bit Squeeze fixtures matched
+the external oracle (nominal integers recovered exactly at 17/24 bits). Two
+31-bit Squeeze fixtures restricted to samples <=2^27-1 matched normalized
+Float32 for all 402156 samples. Full-range 31-bit Squeeze mismatched at sharp
+discontinuities before the new arithmetic gates; the old stream now fails
+explicitly and the encoder falls back without losing precision. Implicit/delta
+Palette and default Squeeze remain gated without the full H.3/H.4 semantics.
+
 The process-isolated mutation gate, `python3 scripts/check-jxl-robustness.py`,
 requires POSIX resource limits and generates eleven local seed streams when
 Brotli is installed, including 31-bit integer and compressed-metadata fixtures
 with and without dictionary references. It uses a 2048 MiB address-space limit
 and 5-second per-case timeout.
-The final implementation passed 16384 release mutations (seed 18187; 890
+The preceding beta-candidate checkpoint passed 16384 release mutations (seed 18187; 890
 decoded, 15494 typed errors) and 16384 debug mutations (seed 18188; 874
 decoded, 15510 typed errors).
 No panic, abort, unexpected exit or timeout occurred. This is deterministic

@@ -448,3 +448,168 @@ fn high_integer_rct_multigroup_rgb() {
         matches!(mh.transform.as_slice(), [rustmpeg_image::jxl::modular::TransformInfo::Rct(rct)] if rct.rct_type == 6)
     );
 }
+
+fn exact_transform_fixture(
+    bits: u8,
+    palette: bool,
+    width: u32,
+    height: u32,
+) -> (JxlImage, JxlConfig) {
+    let max = if !palette && bits == 31 {
+        (1u32 << 27) - 1
+    } else {
+        (1u32 << bits) - 1
+    };
+    let mut samples = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let v = if palette {
+                [0, 1, max / 2, max / 2 + 1, max - 1, max][((x + y) % 6) as usize]
+            } else {
+                // Odd edge samples and monotonic regions exercise the tendency formula.
+                let scale = u64::from(max);
+                let v = ((u64::from(x) * scale) / u64::from(width - 1)) as u32;
+                if (y / 5) % 2 == 0 { v } else { max - v }
+            };
+            samples.extend_from_slice(&[v, max - v, v.saturating_add(1).min(max)]);
+        }
+    }
+    let image = JxlImage::from_single_frame(
+        JxlFrame::new_u32(width, height, JxlPixelLayout::Rgb, bits, &samples).unwrap(),
+    );
+    let config = JxlConfig {
+        use_rct: false,
+        enable_palette: palette,
+        enable_squeeze: !palette,
+        ..JxlConfig::lossless_v2()
+    };
+    (image, config)
+}
+
+fn first_modular_header(encoded: &[u8]) -> rustmpeg_image::jxl::modular::ModularHeader {
+    use rustmpeg_image::jxl::{
+        bits::BitReader, container::parse_container, headers::TocGroupKind, modular::ModularHeader,
+    };
+    let container = parse_container(encoded).unwrap();
+    let mut br = BitReader::new(&container.codestream);
+    let header = ImageHeader::parse(&mut br).unwrap();
+    br.zero_pad_to_byte().unwrap();
+    let frame = FrameHeader::parse(&mut br, &header).unwrap();
+    let toc = Toc::parse(&mut br, &frame).unwrap();
+    let payload = &container.codestream[br.bytes_read()..];
+    if frame.num_groups() == 1 {
+        let section = toc.section_bytes(payload, TocGroupKind::LfGlobal).unwrap();
+        let mut reader = BitReader::new(section);
+        LfChannelDequantization::parse(&mut reader).unwrap();
+        assert!(!reader.read_bool().unwrap());
+        ModularHeader::parse(&mut reader).unwrap()
+    } else {
+        let group = toc
+            .section_bytes(
+                payload,
+                TocGroupKind::GroupPass {
+                    pass_idx: 0,
+                    group_idx: 0,
+                },
+            )
+            .unwrap();
+        ModularHeader::parse(&mut BitReader::new(group)).unwrap()
+    }
+}
+
+#[test]
+fn high_integer_explicit_palette_and_checked_squeeze_roundtrip() {
+    use rustmpeg_image::jxl::modular::TransformInfo;
+    for bits in [17, 24, 31] {
+        for palette in [true, false] {
+            for (width, height) in [(67, 33), (513, 257)] {
+                let (image, config) = exact_transform_fixture(bits, palette, width, height);
+                let encoder = JxlEncoder::new(config);
+                let encoded = encoder.encode(&image).unwrap();
+                let header = first_modular_header(&encoded);
+                if palette {
+                    assert!(
+                        matches!(header.transform.as_slice(), [TransformInfo::Palette(p)] if p.nb_deltas == 0)
+                    );
+                } else {
+                    assert!(
+                        matches!(header.transform.as_slice(), [TransformInfo::Squeeze(s)] if s.sp.len() == 2)
+                    );
+                }
+                let decoded = JxlDecoder::new().decode(&encoded).unwrap();
+                assert_eq!(decoded.bit_depth, image.bit_depth);
+                assert_eq!(decoded.frames[0].data, image.frames[0].data);
+            }
+        }
+    }
+}
+
+#[test]
+fn high_integer_squeeze_overflow_falls_back_without_precision_loss() {
+    let max = (1u32 << 31) - 1;
+    let (width, height) = (67, 33);
+    let mut samples = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let v = ((u64::from(x) * u64::from(max)) / u64::from(width - 1)) as u32;
+            samples.push(if (y / 5) % 2 == 0 { v } else { max - v });
+        }
+    }
+    let image = JxlImage::from_single_frame(
+        JxlFrame::new_u32(width, height, JxlPixelLayout::Gray, 31, &samples).unwrap(),
+    );
+    let encoder = JxlEncoder::new(JxlConfig {
+        enable_palette: false,
+        enable_squeeze: true,
+        use_rct: false,
+        ..JxlConfig::lossless_v2()
+    });
+    let bytes = encoder.encode(&image).unwrap();
+    assert!(first_modular_header(&bytes).transform.is_empty());
+    assert_eq!(
+        JxlDecoder::new().decode(&bytes).unwrap().frames[0].data,
+        image.frames[0].data
+    );
+}
+
+#[test]
+fn high_integer_palette_preserves_mixed_channel_depths() {
+    let max = (1u32 << 31) - 1;
+    let values = [0, 1, max / 2, max / 2 + 1, max - 1, max];
+    let mut pixels = Vec::new();
+    let mut alpha = Vec::new();
+    let mut depth = Vec::new();
+    for i in 0..(67 * 33) {
+        let a = [0u32, 1, 255][i % 3];
+        let d = [0u32, (1 << 17) - 1, (1 << 17) - 2][i % 3];
+        let v = values[i % 6];
+        let scaled = ((u64::from(a) * u64::from(max) + 127) / 255) as u32;
+        pixels.extend_from_slice(&[v, scaled]);
+        alpha.push(a as f32 / 255.0);
+        depth.push(d);
+    }
+    let mut image = JxlImage::from_single_frame(
+        JxlFrame::new_u32(67, 33, JxlPixelLayout::GrayAlpha, 31, &pixels).unwrap(),
+    );
+    image.extra_channel_info = vec![
+        ExtraChannelInfo::default(),
+        ExtraChannelInfo {
+            ty: ExtraChannelType::Depth,
+            bit_depth: BitDepthHeader::IntegerSample {
+                bits_per_sample: 17,
+            },
+            dim_shift: 0,
+            name: "Depth".into(),
+        },
+    ];
+    image.frames[0].extra_channels = vec![float_plane(&alpha), integer_plane(&depth)];
+    let encoder = JxlEncoder::new(JxlConfig::lossless_v2());
+    let bytes = encoder.encode(&image).unwrap();
+    assert!(matches!(
+        first_modular_header(&bytes).transform.as_slice(),
+        [rustmpeg_image::jxl::modular::TransformInfo::Palette(_)]
+    ));
+    let decoded = JxlDecoder::new().decode(&bytes).unwrap();
+    assert_eq!(decoded.frames, image.frames);
+    assert_eq!(decoded.extra_channel_info, image.extra_channel_info);
+}

@@ -31,7 +31,7 @@ use super::headers::{
 };
 use super::modular::{
     ModularEncodeOptions, ModularGrid, ModularHeader, Predictor, WpHeader,
-    encode_modular_subimage_v2,
+    encode_modular_subimage_v2_with_policy,
 };
 use super::vardct::{
     FloatGrid, LfChannelDequantization, VarDctEncodeOptions, apply_inverse_gaborish,
@@ -993,8 +993,8 @@ fn encode_modular_frame(
             predictor
         },
         use_rct_ycocg: config.use_rct && !is_float && encoded_color_channels == 3,
-        enable_palette: config.enable_palette && !is_float && !high_integer,
-        enable_squeeze: config.enable_squeeze && !is_float && !high_integer,
+        enable_palette: config.enable_palette && !is_float,
+        enable_squeeze: config.enable_squeeze && !is_float,
         adaptive_tree: config.modular_ma_tree && !high_integer,
         entropy_mode: config.entropy_mode,
         lz77: config.lz77 && !high_integer,
@@ -1013,7 +1013,7 @@ fn encode_modular_frame(
         let mut sec_bw = BitWriter::new();
         LfChannelDequantization::default().write(&mut sec_bw)?;
         sec_bw.write_bool(false); // GlobalModular: has_global_tree = false
-        encode_modular_subimage_v2(&mut sec_bw, &grids, &mod_opts)?;
+        encode_modular_subimage_v2_with_policy(&mut sec_bw, &grids, &mod_opts, high_integer)?;
         vec![sec_bw.into_bytes()]
     } else {
         // Multi-group Modular: GlobalModular has 0 channels <= group_dim, so write only
@@ -1046,7 +1046,12 @@ fn encode_modular_frame(
                 .map(|g| g.extract_rect(x0, y0, group_dim, group_dim))
                 .collect();
             let mut pg_bw = BitWriter::new();
-            encode_modular_subimage_v2(&mut pg_bw, &tile_grids, &mod_opts)?;
+            encode_modular_subimage_v2_with_policy(
+                &mut pg_bw,
+                &tile_grids,
+                &mod_opts,
+                high_integer,
+            )?;
             secs.push(pg_bw.into_bytes());
         }
         secs

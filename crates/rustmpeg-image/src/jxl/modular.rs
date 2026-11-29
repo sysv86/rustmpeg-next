@@ -1963,6 +1963,47 @@ impl Palette {
             grids.insert(begin + 1 + i, g);
         }
     }
+
+    /// Exact explicit palette lookup. No implicit depth-dependent entries or delta prediction.
+    fn inverse_exact(&self, grids: &mut Vec<ModularGrid>) -> Result<(), JxlError> {
+        if self.nb_deltas != 0 {
+            return Err(JxlError::Unsupported("high-depth delta Palette"));
+        }
+        let begin = self.begin_c as usize;
+        let count = self.num_c as usize;
+        let table = grids
+            .first()
+            .ok_or(JxlError::InvalidBitstream("missing Palette table"))?;
+        let index = grids
+            .get(begin + 1)
+            .ok_or(JxlError::InvalidBitstream("missing Palette indices"))?;
+        if count == 0 || table.width != self.nb_colours as usize || table.height != count {
+            return Err(JxlError::InvalidBitstream(
+                "Palette table dimensions mismatch",
+            ));
+        }
+        if index
+            .data
+            .iter()
+            .any(|&v| v < 0 || v as usize >= table.width)
+        {
+            return Err(JxlError::Unsupported(
+                "high-depth implicit or delta Palette index",
+            ));
+        }
+        let mut targets = Vec::with_capacity(count);
+        for c in 0..count {
+            let mut target = ModularGrid::try_new(index.width, index.height)?;
+            let row = table.row(c);
+            for (dst, &i) in target.data.iter_mut().zip(&index.data) {
+                *dst = row[i as usize];
+            }
+            targets.push(target);
+        }
+        grids.remove(0);
+        grids.splice(begin..begin + 1, targets);
+        Ok(())
+    }
 }
 
 /// Parameters for a single Squeeze step (ISO/IEC 18181-1 Annex H.4).
@@ -2228,6 +2269,61 @@ impl Squeeze {
             }
         }
     }
+
+    fn forward_exact(&self, grids: &mut Vec<ModularGrid>) -> Result<(), JxlError> {
+        for sp in &self.sp {
+            let begin = sp.begin_c as usize;
+            let end = begin
+                .checked_add(sp.num_c as usize)
+                .ok_or(JxlError::InvalidBitstream("Squeeze channel range overflow"))?;
+            let channels = grids.get_mut(begin..end).ok_or(JxlError::InvalidBitstream(
+                "Squeeze channel range out of bounds",
+            ))?;
+            let mut residuals = Vec::with_capacity(channels.len());
+            for grid in channels {
+                let (avg, res) = forward_squeeze_exact(grid, sp.horizontal)?;
+                *grid = avg;
+                residuals.push(res);
+            }
+            if sp.in_place {
+                grids.splice(end..end, residuals);
+            } else {
+                grids.extend(residuals);
+            }
+        }
+        Ok(())
+    }
+
+    fn inverse_exact(&self, grids: &mut Vec<ModularGrid>) -> Result<(), JxlError> {
+        for sp in self.sp.iter().rev() {
+            let begin = sp.begin_c as usize;
+            let count = sp.num_c as usize;
+            let end = begin
+                .checked_add(count)
+                .ok_or(JxlError::InvalidBitstream("Squeeze channel range overflow"))?;
+            let start_res = if sp.in_place {
+                end
+            } else {
+                grids
+                    .len()
+                    .checked_sub(count)
+                    .ok_or(JxlError::InvalidBitstream("missing Squeeze residuals"))?
+            };
+            let end_res = start_res
+                .checked_add(count)
+                .ok_or(JxlError::InvalidBitstream(
+                    "Squeeze residual range overflow",
+                ))?;
+            if end > start_res || end_res > grids.len() {
+                return Err(JxlError::InvalidBitstream("invalid Squeeze channel range"));
+            }
+            let residuals: Vec<_> = grids.drain(start_res..end_res).collect();
+            for (avg, res) in grids[begin..end].iter_mut().zip(residuals) {
+                *avg = inverse_squeeze_exact(avg, &res, sp.horizontal)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[inline]
@@ -2263,6 +2359,167 @@ fn tendency_i64(a: i64, b: i64, c: i64) -> i64 {
     } else {
         0
     }
+}
+
+// A Squeeze step is line-oriented. The same checked arithmetic is used for
+// horizontal and vertical transforms, including the odd trailing sample.
+fn squeeze_get(grid: &ModularGrid, horizontal: bool, line: usize, i: usize) -> i64 {
+    i64::from(if horizontal {
+        grid.get(i, line)
+    } else {
+        grid.get(line, i)
+    })
+}
+
+fn squeeze_set(
+    grid: &mut ModularGrid,
+    horizontal: bool,
+    line: usize,
+    i: usize,
+    value: i64,
+) -> Result<(), JxlError> {
+    let value = i32::try_from(value).map_err(|_| {
+        JxlError::Unsupported("high-depth Squeeze sample exceeds signed 32-bit range")
+    })?;
+    if horizontal {
+        grid.set(i, line, value);
+    } else {
+        grid.set(line, i, value);
+    }
+    Ok(())
+}
+
+fn squeeze_grid(horizontal: bool, length: usize, lines: usize) -> Result<ModularGrid, JxlError> {
+    if horizontal {
+        ModularGrid::try_new(length, lines)
+    } else {
+        ModularGrid::try_new(lines, length)
+    }
+}
+
+// The complete H.4 overflow semantics have not been verified. In particular,
+// the independent decoder disagrees when high-depth tendency intermediates
+// overflow signed 32-bit arithmetic. Admit only the common arithmetic domain.
+fn tendency_exact(a: i64, b: i64, c: i64) -> Result<i64, JxlError> {
+    if (a >= b && b >= c) || (a <= b && b <= c) {
+        let sign = if a >= b && b >= c { 6 } else { -6 };
+        let values = [
+            4 * a,
+            3 * c,
+            4 * a - 3 * c,
+            4 * a - 3 * c - b,
+            4 * a - 3 * c - b + sign,
+            2 * (a - b),
+            2 * (b - c),
+            2 * (a - b) + 1,
+            2 * (a - b) - 1,
+        ];
+        if values.iter().any(|&v| i32::try_from(v).is_err()) {
+            return Err(JxlError::Unsupported(
+                "high-depth Squeeze tendency exceeds verified arithmetic range",
+            ));
+        }
+    }
+    Ok(tendency_i64(a, b, c))
+}
+
+fn forward_squeeze_exact(
+    src: &ModularGrid,
+    horizontal: bool,
+) -> Result<(ModularGrid, ModularGrid), JxlError> {
+    let (len, lines) = if horizontal {
+        (src.width, src.height)
+    } else {
+        (src.height, src.width)
+    };
+    let (na, nr) = (len.div_ceil(2), len / 2);
+    let mut avg = squeeze_grid(horizontal, na, lines)?;
+    let mut res = squeeze_grid(horizontal, nr, lines)?;
+    if len == 0 || lines == 0 {
+        return Ok((avg, res));
+    }
+    for line in 0..lines {
+        for i in 0..nr {
+            let a = squeeze_get(src, horizontal, line, 2 * i);
+            let b = squeeze_get(src, horizontal, line, 2 * i + 1);
+            let diff = a - b;
+            // Do not encode a signed difference outside the independently verified domain.
+            i32::try_from(diff).map_err(|_| {
+                JxlError::Unsupported("high-depth Squeeze difference exceeds signed 32-bit range")
+            })?;
+            squeeze_set(&mut avg, horizontal, line, i, a - diff / 2)?;
+        }
+        if na != nr {
+            squeeze_set(
+                &mut avg,
+                horizontal,
+                line,
+                na - 1,
+                squeeze_get(src, horizontal, line, len - 1),
+            )?;
+        }
+        let mut prev = squeeze_get(&avg, horizontal, line, 0);
+        for i in 0..nr {
+            let a = squeeze_get(src, horizontal, line, 2 * i);
+            let b = squeeze_get(src, horizontal, line, 2 * i + 1);
+            let current = squeeze_get(&avg, horizontal, line, i);
+            let next = squeeze_get(&avg, horizontal, line, (i + 1).min(na - 1));
+            let residual = a - b - tendency_exact(prev, current, next)?;
+            squeeze_set(&mut res, horizontal, line, i, residual)?;
+            prev = b;
+        }
+    }
+    Ok((avg, res))
+}
+
+fn inverse_squeeze_exact(
+    avg: &ModularGrid,
+    res: &ModularGrid,
+    horizontal: bool,
+) -> Result<ModularGrid, JxlError> {
+    let (na, lines, nr, res_lines) = if horizontal {
+        (avg.width, avg.height, res.width, res.height)
+    } else {
+        (avg.height, avg.width, res.height, res.width)
+    };
+    if lines != res_lines || na < nr || na - nr > 1 {
+        return Err(JxlError::InvalidBitstream(
+            "invalid Squeeze residual geometry",
+        ));
+    }
+    let len = na
+        .checked_add(nr)
+        .ok_or(JxlError::LimitExceeded("Squeeze dimension overflow"))?;
+    let mut out = squeeze_grid(horizontal, len, lines)?;
+    if len == 0 || lines == 0 {
+        return Ok(out);
+    }
+    for line in 0..lines {
+        let mut prev = squeeze_get(avg, horizontal, line, 0);
+        for i in 0..nr {
+            let current = squeeze_get(avg, horizontal, line, i);
+            let next = squeeze_get(avg, horizontal, line, (i + 1).min(na - 1));
+            let diff = squeeze_get(res, horizontal, line, i) + tendency_exact(prev, current, next)?;
+            i32::try_from(diff).map_err(|_| {
+                JxlError::Unsupported("high-depth Squeeze difference exceeds signed 32-bit range")
+            })?;
+            let first = current + diff / 2;
+            let second = first - diff;
+            squeeze_set(&mut out, horizontal, line, 2 * i, first)?;
+            squeeze_set(&mut out, horizontal, line, 2 * i + 1, second)?;
+            prev = second;
+        }
+        if na != nr {
+            squeeze_set(
+                &mut out,
+                horizontal,
+                line,
+                len - 1,
+                squeeze_get(avg, horizontal, line, na - 1),
+            )?;
+        }
+    }
+    Ok(out)
 }
 
 fn inverse_squeeze_h(avg_grid: &ModularGrid, res_grid: &ModularGrid) -> ModularGrid {
@@ -2465,19 +2722,20 @@ impl TransformInfo {
     pub(crate) fn validate_exact(&self) -> Result<(), JxlError> {
         match self {
             Self::Rct(rct) if rct.rct_type < 42 => Ok(()),
+            Self::Palette(palette) if palette.nb_deltas == 0 => Ok(()),
+            Self::Squeeze(sq) if !sq.sp.is_empty() => Ok(()),
             _ => Err(JxlError::Unsupported(
                 "unverified high-depth integer Modular transform",
             )),
         }
     }
 
-    fn inverse_exact(&self, grids: &mut [ModularGrid]) -> Result<(), JxlError> {
+    fn inverse_exact(&self, grids: &mut Vec<ModularGrid>) -> Result<(), JxlError> {
         self.validate_exact()?;
         match self {
             Self::Rct(rct) => rct.inverse_exact(grids),
-            _ => Err(JxlError::Unsupported(
-                "unverified high-depth integer Modular transform",
-            )),
+            Self::Palette(palette) => palette.inverse_exact(grids),
+            Self::Squeeze(sq) => sq.inverse_exact(grids),
         }
     }
 }
@@ -2953,6 +3211,15 @@ pub fn encode_modular_subimage_v2(
     grids: &[ModularGrid],
     opts: &ModularEncodeOptions,
 ) -> Result<(), JxlError> {
+    encode_modular_subimage_v2_with_policy(bw, grids, opts, false)
+}
+
+pub(crate) fn encode_modular_subimage_v2_with_policy(
+    bw: &mut BitWriter,
+    grids: &[ModularGrid],
+    opts: &ModularEncodeOptions,
+    exact_integer: bool,
+) -> Result<(), JxlError> {
     if opts.residual_multiplier > (1u32 << 31) - 1 {
         return Err(JxlError::InvalidConfig(
             "Modular residual_multiplier exceeds (1 << 31) - 1",
@@ -3017,9 +3284,22 @@ pub fn encode_modular_subimage_v2(
                 },
             ],
         };
-        sq.forward(&mut work_grids);
-        transform.push(TransformInfo::Squeeze(sq));
-        has_squeeze = true;
+        if exact_integer {
+            let mut candidate = work_grids.clone();
+            match sq.forward_exact(&mut candidate) {
+                Ok(()) => {
+                    work_grids = candidate;
+                    transform.push(TransformInfo::Squeeze(sq));
+                    has_squeeze = true;
+                }
+                Err(JxlError::Unsupported(_)) => {} // Fall back to the preceding exact representation.
+                Err(error) => return Err(error),
+            }
+        } else {
+            sq.forward(&mut work_grids);
+            transform.push(TransformInfo::Squeeze(sq));
+            has_squeeze = true;
+        }
     }
 
     let wp_params = WpHeader::default();
@@ -3032,7 +3312,7 @@ pub fn encode_modular_subimage_v2(
 
     let dist_multiplier = work_grids.iter().map(|g| g.width as u32).max().unwrap_or(0);
 
-    if opts.adaptive_tree || has_palette_lead || mul > 1 {
+    if opts.adaptive_tree || (has_palette_lead && !exact_integer) || mul > 1 {
         let tree = if has_palette_lead {
             MaConfig::write_adaptive_tree(bw, opts.predictor, true, mul)?
         } else if has_squeeze {
@@ -3664,6 +3944,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn exact_palette_explicit_only_and_channel_order() {
+        let mut table = ModularGrid::new(2, 2);
+        table.data = vec![i32::MAX, 1, -17, 123];
+        let mut before = ModularGrid::new(3, 1);
+        before.data = vec![3, 4, 5];
+        let mut indices = ModularGrid::new(3, 1);
+        indices.data = vec![0, 1, 0];
+        let mut after = ModularGrid::new(3, 1);
+        after.data = vec![6, 7, 8];
+        let palette = Palette {
+            begin_c: 1,
+            num_c: 2,
+            nb_colours: 2,
+            nb_deltas: 0,
+            d_pred: Predictor::Zero,
+            wp_header: None,
+        };
+        let mut grids = vec![
+            table.clone(),
+            before.clone(),
+            indices.clone(),
+            after.clone(),
+        ];
+        palette.inverse_exact(&mut grids).unwrap();
+        assert_eq!(grids[0].data, before.data);
+        assert_eq!(grids[1].data, vec![i32::MAX, 1, i32::MAX]);
+        assert_eq!(grids[2].data, vec![-17, 123, -17]);
+        assert_eq!(grids[3].data, after.data);
+        for invalid_index in [-1, 2, i32::MAX] {
+            let mut bad_indices = indices.clone();
+            bad_indices.data[0] = invalid_index;
+            let mut bad = vec![table.clone(), before.clone(), bad_indices, after.clone()];
+            assert!(matches!(
+                palette.inverse_exact(&mut bad),
+                Err(JxlError::Unsupported(_))
+            ));
+        }
+        let delta = Palette {
+            nb_deltas: 1,
+            ..palette
+        };
+        assert!(matches!(
+            TransformInfo::Palette(delta).validate_exact(),
+            Err(JxlError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn exact_squeeze_rejects_unverified_intermediates_and_narrowing() {
+        assert!(matches!(
+            tendency_exact(i64::from(i32::MAX), 1 << 30, 0),
+            Err(JxlError::Unsupported(_))
+        ));
+        let mut avg = ModularGrid::new(1, 1);
+        avg.data[0] = i32::MAX;
+        let mut res = ModularGrid::new(1, 1);
+        res.data[0] = 2;
+        assert!(matches!(
+            inverse_squeeze_exact(&avg, &res, true),
+            Err(JxlError::Unsupported(_))
+        ));
+        let mut signed = ModularGrid::new(2, 1);
+        signed.data = vec![i32::MAX, i32::MIN];
+        assert!(matches!(
+            forward_squeeze_exact(&signed, true),
+            Err(JxlError::Unsupported(_))
+        ));
+        let default = TransformInfo::Squeeze(Squeeze { sp: vec![] });
+        assert!(matches!(
+            default.validate_exact(),
+            Err(JxlError::Unsupported(_))
+        ));
     }
 
     #[test]

@@ -440,6 +440,11 @@ impl ExtraChannelInfo {
 
     /// Writes `ExtraChannelInfo` to `writer`.
     pub fn write(&self, writer: &mut BitWriter) -> Result<(), JxlError> {
+        if self.dim_shift > 6 {
+            return Err(JxlError::InvalidConfig(
+                "ExtraChannelInfo dim_shift exceeds 6",
+            ));
+        }
         if *self == Self::default() {
             writer.write_bool(true);
             return Ok(());
@@ -2879,6 +2884,11 @@ impl FrameHeader {
             1
         };
 
+        if meta.ec_info.iter().any(|ec| ec.dim_shift > 6) {
+            return Err(JxlError::InvalidBitstream(
+                "ExtraChannelInfo dim_shift exceeds 6",
+            ));
+        }
         let mut ec_upsampling: Vec<u32> =
             meta.ec_info.iter().map(|ec| 1u32 << ec.dim_shift).collect();
         if !all_default && !flags.use_lf_frame() {
@@ -3102,8 +3112,52 @@ impl FrameHeader {
         writer: &mut BitWriter,
         image_header: &ImageHeader,
     ) -> Result<(), JxlError> {
-        writer.zero_pad_to_byte();
         let meta = &image_header.metadata;
+        // The writer emits a single-pass, uncropped, Replace frame. Reject
+        // configurations that would otherwise be silently serialized differently.
+        if self.passes != Passes::default()
+            || self.have_crop
+            || self.x0 != 0
+            || self.y0 != 0
+            || self.width != image_header.size.width
+            || self.height != image_header.size.height
+            || self.blending_info != BlendingInfo::default()
+            || self
+                .ec_blending_info
+                .iter()
+                .any(|b| *b != BlendingInfo::default())
+        {
+            return Err(JxlError::Unsupported(
+                "frame header writer requires uncropped single-pass Replace frames",
+            ));
+        }
+        if self.ec_upsampling.len() != meta.ec_info.len()
+            || self.ec_blending_info.len() != meta.ec_info.len()
+            || meta.ec_info.iter().any(|ec| ec.dim_shift > 6)
+            || (self.encoding == FrameEncoding::Modular && self.group_size_shift > 3)
+            || (self.do_ycbcr && meta.xyb_encoded)
+            || self.jpeg_upsampling.iter().any(|&u| u > 3)
+            || (self.encoding == FrameEncoding::VarDct
+                && meta.xyb_encoded
+                && (self.x_qm_scale > 7 || self.b_qm_scale > 7))
+            || self.save_as_reference > 3
+        {
+            return Err(JxlError::InvalidConfig("invalid frame header fields"));
+        }
+        if self.flags.use_lf_frame()
+            && (self.upsampling != 1
+                || self.jpeg_upsampling != [0; 3]
+                || self
+                    .ec_upsampling
+                    .iter()
+                    .zip(&meta.ec_info)
+                    .any(|(&factor, ec)| factor != 1 << ec.dim_shift))
+        {
+            return Err(JxlError::InvalidConfig(
+                "LF frame reference omits upsampling fields",
+            ));
+        }
+        writer.zero_pad_to_byte();
         writer.write_bool(false); // all_default = false
         writer.write_bits(2, self.frame_type as u32);
         writer.write_bool(self.encoding == FrameEncoding::Modular);
