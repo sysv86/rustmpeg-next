@@ -1,6 +1,29 @@
 # AV2 release close-out (units 1–13)
 
-## Stabilization wave 2 (2026-11-29)
+## Stabilization wave 3 (2026-11-29)
+
+All 16 AV2 smoke cases (13 generated and three independent AVM streams)
+are byte-exact against dav2d `cef3280` and AVM `e0e3aa8`. The independent
+warped-inter stream now matches all three pictures. Warp parameter-bank
+seeding and per-superblock access counts follow §5.20.2.2 and §6.19.2.1;
+WARPMV predictor precision follows §5.20.7.13 and §7.12.2.2, and the
+warped-neighbour context matches the signalled reference (§7.11.4).
+The encoder uses the same bank seeding and neighbour counting.
+
+The new `av2-warp-multisb` regression encodes a 256x192, three-picture
+I420 zoom sequence at QP 40. Before the encoder correction, picture two
+differed by 12,260 bytes from dav2d. After correction, all three pictures
+match both external decoders and the local decoder; 18 warped blocks
+are selected across the two inter pictures. The smoke runner requires
+actual warp selection, as well as reconstruction equality.
+
+The ignored AV2 oracle suite also passes all 14 tests on this snapshot.
+
+This is a scoped differential result, not full AV2 conformance. Scaled
+warp and averaged reference CDF paths remain unsupported. No new GPU
+stage, dependency, or third-party implementation-source reuse was added.
+
+## Historical stabilization wave 2 (2026-11-29)
 
 The independent smoke runner now compares the encoder reconstruction and the
 local decoder separately against both dav2d `cef3280` and AVM `e0e3aa8`, even

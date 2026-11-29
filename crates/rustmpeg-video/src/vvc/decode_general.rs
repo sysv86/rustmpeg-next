@@ -1647,6 +1647,8 @@ struct InterCu {
     /// `cu_affine_type_flag` (6-parameter affine model).
     affine_6param: bool,
     mmvd: bool,
+    mmvd_step: u8,
+    mmvd_direction: u8,
     ciip: bool,
     geo: bool,
     /// `geoSplitDir` for a geometric-partitioning merge.
@@ -1678,6 +1680,8 @@ impl Default for InterCu {
             affine: false,
             affine_6param: false,
             mmvd: false,
+            mmvd_step: 0,
+            mmvd_direction: 0,
             ciip: false,
             geo: false,
             geo_split_dir: 0,
@@ -1691,6 +1695,56 @@ impl Default for InterCu {
             smvd: 0,
             imv: 0,
             bcw: 2,
+        }
+    }
+}
+
+impl InterCu {
+    /// Regular merge and CIIP signal a merge index. MMVD instead signals
+    /// the base index plus a refinement distance and direction.
+    fn read_merge_payload(
+        &mut self,
+        dec: &mut BinDecoder<'_>,
+        ctx: &mut CtxStore,
+        max_merge_cand: u8,
+    ) {
+        if self.mmvd {
+            (self.merge_idx, self.mmvd_step, self.mmvd_direction) =
+                mmvd_merge_idx(dec, ctx, max_merge_cand);
+        } else {
+            self.merge_idx = unary_index(dec, ctx, ctx::MERGE_IDX, usize::from(max_merge_cand));
+        }
+    }
+
+    fn has_sbt_syntax(&self, root_cbf: bool) -> bool {
+        root_cbf && !self.skip && !self.ciip
+    }
+
+    fn regular_merge_candidate(
+        &self,
+        list: &[super::inter::InterMergeCand],
+        fullpel: bool,
+        poc: i32,
+        ref_poc: impl Fn(usize, i8) -> Option<i32>,
+    ) -> Result<super::inter::InterMergeCand, VvcError> {
+        let base = list
+            .get(usize::from(self.merge_idx))
+            .copied()
+            .ok_or_else(|| VvcError::Bitstream("merge candidate index out of range".into()))?;
+        if self.mmvd {
+            // H.266 §7.4.12.7 and §8.5.2.7, Eq. (488)–(491).
+            Ok(super::inter::derive_mmvd_candidate(
+                list,
+                usize::from(self.merge_idx),
+                self.mmvd_step,
+                self.mmvd_direction,
+                fullpel,
+                poc,
+                ref_poc(0, base.mv_field[0].ref_idx),
+                ref_poc(1, base.mv_field[1].ref_idx),
+            ))
+        } else {
+            Ok(base)
         }
     }
 }
@@ -2439,18 +2493,6 @@ fn decode_inter_cu(
             };
             if regular {
                 cu.mmvd = g.sps.mmvd_enabled && bit_is_on(dec, ctx, ctx::MMVD_FLAG);
-                if cu.mmvd {
-                    let (base_idx, step, position) =
-                        mmvd_merge_idx(dec, ctx, g.sps.max_num_merge_cand);
-                    let _ = (base_idx, step, position);
-                } else {
-                    cu.merge_idx = unary_index(
-                        dec,
-                        ctx,
-                        ctx::MERGE_IDX,
-                        usize::from(g.sps.max_num_merge_cand),
-                    );
-                }
             } else if ciip_avail && geo_avail {
                 cu.ciip = bit_is_on(dec, ctx, ctx::CIIP_FLAG);
                 cu.geo = !cu.ciip;
@@ -2458,6 +2500,10 @@ fn decode_inter_cu(
                 cu.ciip = true;
             } else {
                 cu.geo = true;
+            }
+            // H.266 §7.3.11.7: CIIP also signals the regular merge index.
+            if regular || cu.ciip {
+                cu.read_merge_payload(dec, ctx, g.sps.max_num_merge_cand);
             }
             if cu.geo {
                 // `merge_idx()` for a geometric-partitioning merge: the split
@@ -2644,7 +2690,8 @@ fn decode_inter_cu(
 
     // `sbt_mode()`
     let mut sbt = 0u8;
-    if root_cbf {
+    // H.266 §7.3.11.5: CIIP excludes subblock-transform syntax.
+    if cu.has_sbt_syntax(root_cbf) {
         sbt = decode_sbt_mode(g, dec, ctx, &node, cu.affine)?;
     }
 
@@ -2890,8 +2937,23 @@ fn mc_gpm(
     ))
 }
 
-/// Store the prediction of the current coding unit in the `pred_*` planes.
-fn write_prediction(g: &mut Gen<'_>, node: &Node, py: &[i32], pcb: &[i32], pcr: &[i32]) {
+/// Forward-map inter luma before adding residuals (H.266 Eq. 1213).
+fn map_inter_luma(reshaper: Option<&LmcsReshaper16>, sample: i32) -> i32 {
+    reshaper.map_or(sample, |r| {
+        i32::from(r.fwd_lut[sample.clamp(0, (1 << r.bit_depth) - 1) as usize])
+    })
+}
+
+/// Store the prediction in the reconstruction domain. CIIP has already
+/// mapped its inter contribution before blending (H.266 Eq. 997–998).
+fn write_prediction(
+    g: &mut Gen<'_>,
+    node: &Node,
+    py: &[i32],
+    pcb: &[i32],
+    pcr: &[i32],
+    ciip: bool,
+) {
     let max = (1i32 << g.bit_depth) - 1;
     let (cw, ch) = (node.w / 2, node.h / 2);
     for j in 0..node.h {
@@ -2899,7 +2961,12 @@ fn write_prediction(g: &mut Gen<'_>, node: &Node, py: &[i32], pcb: &[i32], pcr: 
             g.pred_y.set(
                 node.x + i,
                 node.y + j,
-                py[j * node.w + i].clamp(0, max) as u16,
+                if ciip {
+                    py[j * node.w + i]
+                } else {
+                    map_inter_luma(g.lmcs.as_ref(), py[j * node.w + i])
+                }
+                .clamp(0, max) as u16,
             );
         }
     }
@@ -3557,7 +3624,7 @@ fn reconstruct_inter_cu(
                     use_alt_hpel_if: false,
                 };
                 let (py, pcb, pcr) = mc_block(g, &sub, &cand, false, false)?;
-                write_prediction(g, &sub, &py, &pcb, &pcr);
+                write_prediction(g, &sub, &py, &pcb, &pcr, false);
             }
         }
         for gy in (node.y / 4)..((node.y + node.h).div_ceil(4)).min(g.tu_y_h) {
@@ -3602,15 +3669,12 @@ fn reconstruct_inter_cu(
         let hmvp = g.hmvp.clone();
         let col = merge_tmvp(g, node, is_b_ciip);
         let list = derive_merge_list(g, node, &hmvp, col, is_b_ciip);
-        let cand = list
-            .get(usize::from(cu.merge_idx))
-            .copied()
-            .unwrap_or_else(|| {
-                *list
-                    .first()
-                    .unwrap_or(&super::inter::InterMergeCand::default())
-            });
-        let (iy, icb, icr) = mc_block(g, node, &cand, false, false)?;
+        let cand =
+            cu.regular_merge_candidate(&list, g.ph.fpel_mmvd, g.poc, |l, r| g.ref_poc(l, r))?;
+        let (mut iy, icb, icr) = mc_block(g, node, &cand, false, false)?;
+        for sample in &mut iy {
+            *sample = map_inter_luma(g.lmcs.as_ref(), *sample);
+        }
         let intra_plan = CuPlan {
             intra: true,
             mode: 0,
@@ -3637,7 +3701,7 @@ fn reconstruct_inter_cu(
         } else {
             (icb, icr)
         };
-        write_prediction(g, node, &py, &pcb, &pcr);
+        write_prediction(g, node, &py, &pcb, &pcr, true);
         g.set_lcell_inter(
             node.x,
             node.y,
@@ -3711,7 +3775,7 @@ fn reconstruct_inter_cu(
             g.bit_depth,
         );
         let cand = c0;
-        write_prediction(g, node, &py, &pcb, &pcr);
+        write_prediction(g, node, &py, &pcb, &pcr, false);
         g.set_lcell_inter(
             node.x,
             node.y,
@@ -3752,13 +3816,7 @@ fn reconstruct_inter_cu(
         let hmvp = g.hmvp.clone();
         let col = merge_tmvp(g, node, is_b);
         let list = derive_merge_list(g, node, &hmvp, col, is_b);
-        list.get(usize::from(cu.merge_idx))
-            .copied()
-            .unwrap_or_else(|| {
-                *list
-                    .first()
-                    .unwrap_or(&super::inter::InterMergeCand::default())
-            })
+        cu.regular_merge_candidate(&list, g.ph.fpel_mmvd, g.poc, |l, r| g.ref_poc(l, r))?
     } else {
         let mut c = super::inter::InterMergeCand {
             inter_dir: cu.inter_dir,
@@ -3851,9 +3909,9 @@ fn reconstruct_inter_cu(
         && !cu.affine
         && !cu.ciip
         && !cu.mmvd;
-    let dmvr = g.sps.dmvr_enabled && !g.ph.dmvr_disabled && cu.merge;
+    let dmvr = g.sps.dmvr_enabled && !g.ph.dmvr_disabled && cu.merge && !cu.mmvd;
     let (py, pcb, pcr) = mc_block(g, node, &cand, bdof, dmvr)?;
-    write_prediction(g, node, &py, &pcb, &pcr);
+    write_prediction(g, node, &py, &pcb, &pcr, false);
 
     g.set_lcell_inter(
         node.x,
@@ -6930,6 +6988,99 @@ fn split_cabac_entry_points<'a>(cabac: &'a [u8], offsets: &[u32]) -> Vec<&'a [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regular_merge_payload_retains_mmvd_and_ciip_indices() {
+        use super::super::cabac::BinEncoder;
+        use super::super::inter::{InterMergeCand, Mv, MvField};
+
+        // MMVD base=1, distance index=4, direction=+x. A following CIIP
+        // merge index of 2 must consume its own regular merge bins.
+        let mut enc = BinEncoder::new();
+        let mut enc_ctx = CtxStore::new_b_slice(26);
+        enc.encode_bin(true, &mut enc_ctx.models[ctx::MMVD_MERGE_IDX]);
+        enc.encode_bin(true, &mut enc_ctx.models[ctx::MMVD_STEP_MVP_IDX]);
+        for _ in 0..3 {
+            enc.encode_bin_ep(true);
+        }
+        enc.encode_bin_ep(false);
+        enc.encode_bin_ep(false);
+        enc.encode_bin_ep(false);
+        enc.encode_bin(true, &mut enc_ctx.models[ctx::MERGE_IDX]);
+        enc.encode_bin_ep(true);
+        enc.encode_bin_ep(false);
+        enc.encode_bin_trm(true);
+        let bytes = enc.finish_and_align();
+        let mut dec = BinDecoder::new(&bytes).unwrap();
+        let mut dec_ctx = CtxStore::new_b_slice(26);
+        let mut mmvd = InterCu {
+            merge: true,
+            mmvd: true,
+            ..Default::default()
+        };
+        mmvd.read_merge_payload(&mut dec, &mut dec_ctx, 6);
+        assert_eq!(
+            (mmvd.merge_idx, mmvd.mmvd_step, mmvd.mmvd_direction),
+            (1, 4, 0)
+        );
+        let base = InterMergeCand {
+            inter_dir: 3,
+            mv_field: [
+                MvField::new(Mv::new(16, 0), 0),
+                MvField::new(Mv::new(-16, 0), 0),
+            ],
+            bcw_idx: 2,
+            use_alt_hpel_if: false,
+        };
+        let list = [
+            InterMergeCand::uni_l0(0, Mv::ZERO),
+            base,
+            InterMergeCand::uni_l0(0, Mv::new(9, -3)),
+        ];
+        let refined = mmvd
+            .regular_merge_candidate(&list, false, 4, |l, _| Some(if l == 0 { 0 } else { 8 }))
+            .unwrap();
+        assert_eq!(refined.mv_field[0].mv, Mv::new(80, 0));
+        assert_eq!(refined.mv_field[1].mv, Mv::new(-80, 0));
+        assert!(mmvd.has_sbt_syntax(true));
+        let mut ciip = InterCu {
+            merge: true,
+            ciip: true,
+            ..Default::default()
+        };
+        ciip.read_merge_payload(&mut dec, &mut dec_ctx, 6);
+        assert_eq!(ciip.merge_idx, 2);
+        assert_eq!(
+            ciip.regular_merge_candidate(&list, false, 4, |_, _| Some(0))
+                .unwrap(),
+            list[2]
+        );
+        assert!(!ciip.has_sbt_syntax(true));
+        assert!(dec.end_of_slice().is_ok());
+    }
+
+    #[test]
+    fn lmcs_inter_mapping_precedes_residual_and_ciip_blend() {
+        // OrgCW=64 at ten bits. A nonidentity first bin of width 80
+        // maps 32 to 40 exactly; CIIP maps before the weighted blend.
+        let mut deltas = [0i16; 16];
+        deltas[0] = 16;
+        deltas[1] = -17;
+        let aps = super::super::hls::VvcLmcsAps {
+            min_bin_idx: 0,
+            max_bin_idx: 15,
+            bin_cw_delta: deltas,
+            chroma_res_scaling_offset: 0,
+        };
+        let lmcs = LmcsReshaper16::from_aps(&aps, 10);
+        assert_eq!(map_inter_luma(None, 32), 32);
+        assert_eq!(map_inter_luma(Some(&lmcs), 32), 40);
+        assert_eq!(map_inter_luma(Some(&lmcs), 32) + 8, 48);
+        assert_eq!(
+            ciip_blend_samples(&[map_inter_luma(Some(&lmcs), 32)], &[80], 1),
+            [50]
+        );
+    }
 
     #[test]
     fn sbt_zero_residual_partition_retains_all_joint_tree_components() {

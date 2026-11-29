@@ -751,6 +751,41 @@ pub fn warp_bank_insert(bank: &mut Vec<[i32; 6]>, params: &[i32; 6]) {
     }
 }
 
+/// Seeds the warp parameter bank from up to four inter blocks along the
+/// preceding superblock row, as specified by `reset_refmv_bank` (§5.20.2.2).
+/// The bank persists within a row; only its access counter resets per SB.
+pub(crate) fn seed_warp_bank_from_above(
+    map: &[WarpMiInfo],
+    mi_cols: usize,
+    sb_row: usize,
+    sb_col: usize,
+    sb_end_col: usize,
+    bank: &mut [Vec<[i32; 6]>],
+) -> usize {
+    if sb_row == 0 {
+        return 0;
+    }
+    let row = sb_row - 1;
+    let mut col = sb_col;
+    let mut row_hits = 0;
+    let mut warp_hits = 0;
+    while col < sb_end_col.min(mi_cols) && row_hits < 4 {
+        let info = &map[row * mi_cols + (col & !1)];
+        if info.written && info.inter {
+            row_hits += 1;
+            // The above-row candidate contributes only reference list zero.
+            if info.motion_mode >= 2
+                && let Some(list) = bank.get_mut(info.ref0 as usize)
+            {
+                warp_bank_insert(list, &info.warp);
+                warp_hits += 1;
+            }
+        }
+        col += usize::from(info.w4).max(1);
+    }
+    warp_hits
+}
+
 /// Per-4x4 mode information the encoder keeps to evaluate warp corners.
 ///
 /// AV2 §7.12.2.3 reads `MiSizes`, `MiColBase`, `MiRowBase`, `RefFrames`,
@@ -895,6 +930,47 @@ pub fn warp_motion_vector(
     mi_cols: usize,
     mi_rows: usize,
 ) -> MvXY {
+    project_warp_motion_vector(params, w4, h4, mi_x4, mi_y4, mi_cols, mi_rows, true)
+}
+
+/// WARPMV predictor selection (§5.20.7.13 and §7.12.2.2). The frame header
+/// represents precision as fractional sample bits (3 for eighth-pel).
+/// Without MVD, the specification always requests eighth-pel precision.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warpmv_predictor(
+    params: &[i32; 6],
+    w4: usize,
+    h4: usize,
+    mi_x4: usize,
+    mi_y4: usize,
+    mi_cols: usize,
+    mi_rows: usize,
+    frame_precision: u8,
+    with_mvd: bool,
+) -> MvXY {
+    project_warp_motion_vector(
+        params,
+        w4,
+        h4,
+        mi_x4,
+        mi_y4,
+        mi_cols,
+        mi_rows,
+        !with_mvd || frame_precision == 3,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_warp_motion_vector(
+    params: &[i32; 6],
+    w4: usize,
+    h4: usize,
+    mi_x4: usize,
+    mi_y4: usize,
+    mi_cols: usize,
+    mi_rows: usize,
+    eighth_pel: bool,
+) -> MvXY {
     let bw = (w4 * 4) as i64;
     let bh = (h4 * 4) as i64;
     let x = mi_x4 as i64 * 4 + bw / 2 - 1;
@@ -902,10 +978,16 @@ pub fn warp_motion_vector(
     let unary = 1i64 << WARPEDMODEL_PREC_BITS;
     let xc = (params[2] as i64 - unary) * x + params[3] as i64 * y + params[0] as i64;
     let yc = params[4] as i64 * x + (params[5] as i64 - unary) * y + params[1] as i64;
-    let mv_y = round2_signed(yc, WARPEDMODEL_PREC_BITS - 3)
-        .clamp(MV_LOW as i64 + 1, MV_UPP as i64 - 1) as i32;
-    let mv_x = round2_signed(xc, WARPEDMODEL_PREC_BITS - 3)
-        .clamp(MV_LOW as i64 + 1, MV_UPP as i64 - 1) as i32;
+    let project = |v| {
+        let q3 = if eighth_pel {
+            round2_signed(v, WARPEDMODEL_PREC_BITS - 3)
+        } else {
+            round2_signed(v, WARPEDMODEL_PREC_BITS - 2) * 2
+        };
+        q3.clamp(MV_LOW as i64 + 1, MV_UPP as i64 - 1) as i32
+    };
+    let mv_y = project(yc);
+    let mv_x = project(xc);
     let low = -(((mi_y4 + h4) * 4 * 8) as i32) - MV_BORDER;
     let high = ((mi_rows - mi_y4) * 4 * 8) as i32 + MV_BORDER;
     let mv_y = mv_y.clamp(low, high);
@@ -1247,6 +1329,61 @@ pub fn warp_estimation(
 }
 
 /// `true` when the block has a neighbour with a matching reference for
+/// Count neighboring warped blocks matching either list's reference (§7.11.4).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn count_warp_neighbors(
+    map: &[WarpMiInfo],
+    mi_cols: usize,
+    mi_rows: usize,
+    sb_h4: usize,
+    bx4: usize,
+    by4: usize,
+    bw4: usize,
+    bh4: usize,
+    reference: i8,
+) -> usize {
+    let sb_h4 = sb_h4.max(1);
+    let is_sb_border = by4.is_multiple_of(sb_h4);
+    let mut count = 0usize;
+    let mut scan = |delta_row: isize, delta_col: isize| {
+        let mut dcol = delta_col;
+        if delta_row < 0 && is_sb_border {
+            dcol -= (bx4 & 1) as isize;
+        }
+        let row = by4 as isize + delta_row;
+        let col = bx4 as isize + dcol;
+        if row < 0 || col < 0 {
+            return;
+        }
+        let (row, col) = (row as usize, col as usize);
+        if row >= mi_rows || col >= mi_cols {
+            return;
+        }
+        let info = map[row * mi_cols + col];
+        if info.written
+            && info.inter
+            && (info.ref0 == reference || info.ref1 == reference)
+            && info.motion_mode >= 2
+        {
+            count += 1;
+        }
+    };
+    scan(bh4 as isize - 1, -1);
+    scan(
+        -1,
+        if is_sb_border {
+            (bw4 as isize - 2).max(0)
+        } else {
+            bw4 as isize - 1
+        },
+    );
+    scan(0, -1);
+    if bw4 >= if is_sb_border { 4 } else { 2 } {
+        scan(-1, 0);
+    }
+    count.min(4)
+}
+
 /// `has_cs_ext` / `WarpSampleFound` (§7.11.4).
 #[allow(clippy::too_many_arguments)]
 pub fn warp_has_ref_neighbour(
@@ -1718,6 +1855,79 @@ mod tests {
         assert_eq!(params, DEFAULT_WARP_PARAMS);
         let abcd = setup_shear(&params).expect("identity shear must be valid");
         assert_eq!(abcd, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn warp_context_matches_current_reference_in_either_list() {
+        let mut map = vec![WarpMiInfo::default(); 8 * 8];
+        for (r, c, ref0, ref1, mode) in [
+            (3, 1, 1, -1, 3),
+            (1, 3, 0, 1, 2),
+            (2, 1, 0, -1, 3),
+            (1, 2, 1, -1, 0),
+        ] {
+            let mut info = WarpMiInfo::block(c, r, 1, 1);
+            info.inter = true;
+            info.ref0 = ref0;
+            info.ref1 = ref1;
+            info.motion_mode = mode;
+            map[r * 8 + c] = info;
+        }
+        assert_eq!(count_warp_neighbors(&map, 8, 8, 16, 2, 2, 2, 2, 1), 2);
+        assert_eq!(count_warp_neighbors(&map, 8, 8, 16, 2, 2, 2, 2, 0), 2);
+        assert_eq!(count_warp_neighbors(&map, 8, 8, 16, 2, 2, 2, 2, 2), 0);
+    }
+
+    #[test]
+    fn warp_bank_seeds_from_first_four_inter_blocks_above_superblock() {
+        let mut map = vec![WarpMiInfo::default(); 16 * 2];
+        for col in (0..16).step_by(2) {
+            let mut info = WarpMiInfo::block(col, 0, 2, 1);
+            info.inter = col != 0;
+            info.ref0 = 1;
+            info.motion_mode = if col == 4 || col == 8 || col == 10 {
+                3
+            } else {
+                0
+            };
+            info.warp = [col as i32 * 8192, 0, 65536, 0, 0, 65536];
+            if col == 10 {
+                info.warp[2] += 64;
+            }
+            map[col] = info;
+            map[col + 1] = info;
+        }
+        let mut banks = vec![vec![]; 2];
+        // Skip intra, count all four inter blocks (2, 4, 6, 8), preserve the
+        // first translation when a later candidate has identical linear terms.
+        assert_eq!(seed_warp_bank_from_above(&map, 16, 1, 0, 16, &mut banks), 2);
+        assert_eq!(banks[1], vec![[4 * 8192, 0, 65536, 0, 0, 65536]]);
+        assert!(banks[0].is_empty());
+    }
+
+    #[test]
+    fn warpmv_with_mvd_preserves_frame_eighth_pel_precision() {
+        // The affine candidate observed immediately before the external
+        // stream's first divergent block has a fractional translation.
+        let model = [23 * 8192, 15 * 8192, 65536, 0, 0, 65536];
+        let eighth = MvXY { x: 23, y: 15 };
+        assert_eq!(
+            warpmv_predictor(&model, 2, 2, 4, 14, 64, 48, 3, true),
+            eighth
+        );
+        assert_eq!(
+            warpmv_predictor(&model, 2, 2, 4, 14, 64, 48, 2, false),
+            eighth
+        );
+        assert_eq!(
+            warpmv_predictor(&model, 2, 2, 4, 14, 64, 48, 2, true),
+            MvXY { x: 24, y: 16 }
+        );
+        let corrected = MvXY {
+            x: eighth.x - 1,
+            y: eighth.y + 1,
+        };
+        assert_eq!(corrected, MvXY { x: 22, y: 16 });
     }
 
     #[test]

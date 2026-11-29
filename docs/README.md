@@ -56,7 +56,7 @@ Status at a glance:
 - **AV2** — experimental encoder and matching byte-stream decoder. Per-tool
   implementation and conformance status is recorded in the unit documents above;
   recorded edge and odd-sized streams are byte-exact against `dav2d` and AVM,
-  but warped inter remains open. See [the latest AV2 status](AV2-RELEASE.md),
+  and the recorded independent warped-inter probe is now exact. See [the latest AV2 status](AV2-RELEASE.md),
   [`../NOTES.md`](../NOTES.md) for measurements, and
   [`../AGENTS.md`](../AGENTS.md#codec-subagent-protocol) for the release gates.
 - **APV** — implemented intra encoder and decoder, CPU only.
@@ -103,7 +103,15 @@ and preserves commands, outputs, and a JSON report in a fresh scratch directory.
 streams. To generate the independent AV2 key/inter/warp probes, run
 `python3 scripts/generate-av2-oracle-fixtures.py --avmenc "$AVMENC" --out "$WORK/av2-fixtures"`
 with AVM v1.0.0; supply each resulting IVF separately to `--av2-input`.
-The warp probe documents a known failing case. `--case` selects named cases; `--experimental-av2-12bit` separately
+To reproduce the six independent 10-bit VVC inter probes (flat RA, LD and LDP,
+LD/LDP with AUD, and textured RA), run
+`python3 scripts/generate-vvc-oracle-fixtures.py --vtmenc "$VTMENC" --config-dir "$VTM_CFG" --out "$WORK/vvc-fixtures"`
+with VTM 24.0 and its stock encoder configurations. Pass
+`--vvc-manifest "$WORK/vvc-fixtures/manifest.json"` to the differential runner
+to verify the input SHA-256 digests and expected decoded byte counts. The
+generator records geometry, frame counts, and encoder commands; it imports
+no binary fixtures.
+The warp probe and generated multi-superblock warp case are exact regressions. `--case` selects named cases; `--experimental-av2-12bit` separately
 exercises draft syntax outside AV2 v1.0.0. For normative AV2 profiles use
 `dav2d` `cef3280` or a verified compatible revision. Missing or failing oracles
 are never counted as matching output. This is a smoke matrix, not full

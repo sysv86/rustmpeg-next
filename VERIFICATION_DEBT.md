@@ -1,8 +1,18 @@
 # Verification Debt (`rustmpeg-next` H.266/VVC)
 
-## Stabilization wave 2 (2026-11-29)
+## Stabilization wave 3 (2026-11-29)
 
-See [the latest VVC status](docs/vvc/STATUS.md#video-stabilization-wave-2-2026-11-29)
+The integrated smoke matrix passes 32/36 cases: all 16 AV2 cases and 16
+of 20 VVC cases. The remaining VVC failures are three CABAC termination
+errors (complex RA10/LD10/LDP10) and 106 differing bytes in textured RA10.
+BDPCM and broader chroma/CTU restrictions remain open outside this matrix.
+See [VVC status](docs/vvc/STATUS.md) and [AV2 status](docs/AV2-RELEASE.md).
+The workspace check, clippy, formatting, tests (1010 passed, 20 ignored)
+and license audit passed. These are scoped results, not full conformance.
+
+## Historical stabilization wave 2 (2026-11-29)
+
+See [the wave 2 VVC status](docs/vvc/STATUS.md#historical-video-stabilization-wave-2-2026-11-29)
 for the verified matrix, native-depth DPB and robustness results. `d_ra8`
 now matches VTM and VVdeC in all five pictures. Remaining blockers include
 complex inter CABAC termination, textured 10-bit inter reconstruction,

@@ -75,11 +75,10 @@ use crate::av2::tables::{
 };
 use crate::av2::transform::inv_txfm_add;
 use crate::av2::warp::{
-    DEFAULT_WARP_PARAMS, MAX_WARP_REF_CANDIDATES, MAX_WARP_SB_HITS, MV_BORDER, MV_LOW, MV_UPP,
-    WARPEDMODEL_PREC_BITS, WarpMiInfo, block_warp, extend_warp_params, extended_block_warp,
-    find_warp_samples, get_warp_translation, reduce_warp_model, round2_signed, setup_shear,
-    warp_bank_insert, warp_estimation, warp_has_ref_neighbour, warp_local_context,
-    warp_mode_context, warp_motion_vector, warp_mv_at, warp_sub_mv,
+    DEFAULT_WARP_PARAMS, MAX_WARP_REF_CANDIDATES, MAX_WARP_SB_HITS, WarpMiInfo, block_warp,
+    extend_warp_params, extended_block_warp, find_warp_samples, get_warp_translation,
+    reduce_warp_model, setup_shear, warp_bank_insert, warp_estimation, warp_has_ref_neighbour,
+    warp_local_context, warp_mode_context, warp_motion_vector, warp_mv_at, warp_sub_mv,
 };
 use crate::av2::wedge::{
     WEDGE_ANGLE_DIST_TO_IDX, WEDGE_TABLES, compute_diff_wtd_mask_intermediate,
@@ -1425,11 +1424,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
         while by4 < self.tile_row_end4 {
             reset_context(&mut self.l_ctx, self.fh.is_key_or_intra(), false);
             self.seg_pred_l = [0u8; 32];
-            // The reference decoder clears the warp and reference-MV banks at
-            // the start of every superblock row
-            // (`dav2d_refmvs_tile_sbrow_init`), so the encoder and decoder
-            // derive the same bank candidates from the same stream.
-            self.warp_bank_hits = 0;
+            // §6.19.2.1 clear_left_context: clear banks at the start of a row.
             for bank in self.warp_bank.iter_mut() {
                 bank.clear();
             }
@@ -1437,6 +1432,20 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
             self.refmv_hits = RefMvBankHits::default();
             let mut bx4 = self.tile_col_start4;
             while bx4 < self.tile_col_end4 {
+                // §5.20.2.2 resets the access counter before every SB and
+                // seeds the warp bank from the already decoded row above.
+                self.warp_bank_hits = if !self.fh.is_key_or_intra() && by4 > self.tile_row_start4 {
+                    crate::av2::warp::seed_warp_bank_from_above(
+                        &self.warp_mi,
+                        self.frame_mi_w,
+                        by4,
+                        bx4,
+                        (bx4 + sb_step4).min(self.tile_col_end4),
+                        &mut self.warp_bank,
+                    )
+                } else {
+                    0
+                };
                 self.sb_decoded_rows = [0u32; 32];
                 self.decode_lr(bx4, by4)?;
                 let root_chroma = ChromaBlockCtx {
@@ -3381,7 +3390,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
             let mut inter_intra_wedge: Option<u8> = None;
             if !forced_globalmv {
                 if warp_signalled {
-                    let ctx = self.warp_mv_count(bx4, by4, bw4, bh4);
+                    let ctx = self.warp_mv_count(bx4, by4, bw4, bh4, ref_idx as i8);
                     is_warp = self.msac.decode_bool_adapt(&mut self.cdf.m.is_warp[ctx])? != 0;
                 }
                 if is_warp {
@@ -3549,7 +3558,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 let params = stack.warp[ref_warp_idx.min(MAX_WARP_REF_CANDIDATES - 1)];
                 let block_mv = {
                     let mut m = if warp_mv {
-                        self.warp_mv_precision(&params, bw4, bh4, bx4, by4, !warpmv_with_mvd)
+                        self.warp_mv_precision(&params, bw4, bh4, bx4, by4, warpmv_with_mvd)
                     } else {
                         pred_mv
                     };
@@ -5199,44 +5208,26 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
         }
     }
 
-    /// `WarpMvCount` (§7.11.4 `scan_point_warp_ctx`) for the `is_warp` context.
-    fn warp_mv_count(&self, bx4: usize, by4: usize, bw4: usize, bh4: usize) -> usize {
-        let sb_h4 = self.sb_step4.max(1);
-        let is_sb_border = by4.is_multiple_of(sb_h4);
-        let mut count = 0usize;
-        let mut scan = |delta_row: isize, delta_col: isize| {
-            let mut dcol = delta_col;
-            if delta_row < 0 && is_sb_border {
-                dcol -= (bx4 & 1) as isize;
-            }
-            let row = by4 as isize + delta_row;
-            let col = bx4 as isize + dcol;
-            if row < 0 || col < 0 {
-                return;
-            }
-            let (row, col) = (row as usize, col as usize);
-            if row >= self.frame_mi_h || col >= self.frame_mi_w {
-                return;
-            }
-            let info = self.warp_mi[row * self.frame_mi_w + col];
-            if info.written && info.inter && info.ref0 == 0 && info.motion_mode >= 2 {
-                count += 1;
-            }
-        };
-        scan(bh4 as isize - 1, -1);
-        scan(
-            -1,
-            if is_sb_border {
-                (bw4 as isize - 2).max(0)
-            } else {
-                bw4 as isize - 1
-            },
-        );
-        scan(0, -1);
-        if bw4 >= if is_sb_border { 4 } else { 2 } {
-            scan(-1, 0);
-        }
-        count.min(4)
+    /// `WarpMvCount` (§7.11.4) uses the current block's selected reference.
+    fn warp_mv_count(
+        &self,
+        bx4: usize,
+        by4: usize,
+        bw4: usize,
+        bh4: usize,
+        reference: i8,
+    ) -> usize {
+        crate::av2::warp::count_warp_neighbors(
+            &self.warp_mi,
+            self.frame_mi_w,
+            self.frame_mi_h,
+            self.sb_step4,
+            bx4,
+            by4,
+            bw4,
+            bh4,
+            reference,
+        )
     }
 
     /// Runs the normative `find_mv_stack` for the current block (§7.12.2).
@@ -5277,8 +5268,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
         })
     }
 
-    /// `get_warp_motion_vector` (§7.12.2.2) for an arbitrary precision; only
-    /// the eighth-pel and frame-precision variants are used by AV2 syntax.
+    /// `assign_mv` (§5.20.7.13) uses the frame precision only when a WARPMV MVD is coded.
     #[allow(clippy::too_many_arguments)]
     fn warp_mv_precision(
         &self,
@@ -5287,40 +5277,19 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
         bh4: usize,
         bx4: usize,
         by4: usize,
-        eighth_pel: bool,
+        with_mvd: bool,
     ) -> MvXY {
-        if eighth_pel {
-            return warp_motion_vector(
-                params,
-                bw4,
-                bh4,
-                bx4,
-                by4,
-                self.frame_mi_w,
-                self.frame_mi_h,
-            );
-        }
-        let bw = (bw4 * 4) as i64;
-        let bh = (bh4 * 4) as i64;
-        let x = bx4 as i64 * 4 + bw / 2 - 1;
-        let y = by4 as i64 * 4 + bh / 2 - 1;
-        let unary = 1i64 << WARPEDMODEL_PREC_BITS;
-        let xc = (params[2] as i64 - unary) * x + params[3] as i64 * y + params[0] as i64;
-        let yc = params[4] as i64 * x + (params[5] as i64 - unary) * y + params[1] as i64;
-        let mut mv_y = (round2_signed(yc, WARPEDMODEL_PREC_BITS - 2) * 2)
-            .clamp(MV_LOW as i64 + 1, MV_UPP as i64 - 1) as i32;
-        let mut mv_x = (round2_signed(xc, WARPEDMODEL_PREC_BITS - 2) * 2)
-            .clamp(MV_LOW as i64 + 1, MV_UPP as i64 - 1) as i32;
-        let low = -(((by4 + bh4) * 4 * 8) as i32) - MV_BORDER;
-        let high = ((self.frame_mi_h - by4) * 4 * 8) as i32 + MV_BORDER;
-        mv_y = mv_y.clamp(low, high);
-        let low = -(((bx4 + bw4) * 4 * 8) as i32) - MV_BORDER;
-        let high = ((self.frame_mi_w - bx4) * 4 * 8) as i32 + MV_BORDER;
-        mv_x = mv_x.clamp(low, high);
-        MvXY {
-            x: mv_x as i16,
-            y: mv_y as i16,
-        }
+        crate::av2::warp::warpmv_predictor(
+            params,
+            bw4,
+            bh4,
+            bx4,
+            by4,
+            self.frame_mi_w,
+            self.frame_mi_h,
+            self.fh.mv_precision,
+            with_mvd,
+        )
     }
 
     /// `read_warp_delta_param()` (§5.20.7.7).

@@ -1,6 +1,35 @@
 # H.266 / VVC Implementation Status (`rustmpeg-video::vvc`)
 
-## Video stabilization wave 2 (2026-11-29)
+## Video stabilization wave 3 (2026-11-29)
+
+The general decoder retains MMVD base, step and direction and derives the
+refined motion vector, including signed temporal scaling with ties toward
+zero (H.266 Eq. 567–568 and 577–578). CIIP reads the regular merge index
+(§7.3.11.7), excludes SBT (§7.3.11.5), and maps its inter contribution
+before blending (Eq. 997–998). Inter luma is forward-mapped for LMCS
+before residual reconstruction (Eq. 1213). MMVD excludes DMVR.
+
+The independent textured RA10 probe now differs by 106 of 245,760 bytes
+against VTM 24.0 and VVdeC 3.3.0-dev, down from 97,937 differing bytes.
+The five output pictures have 0, 63, 25, 18 and 0 differing bytes.
+All five flat native-depth inter probes and `d_ra8` remain exact.
+The integrated smoke matrix passes 16/20 VVC cases (12-bit VTM-only);
+the three complex RA10/LD10/LDP10 cases still reject CABAC termination,
+and textured RA10 is still non-exact. The combined AV2/VVC result is 32/36.
+
+`scripts/generate-vvc-oracle-fixtures.py` reproduces the six deterministic
+128x128 I420 10-bit five-picture probes using stock VTM 24.0 configurations.
+All six regenerated stream digests match the original probes. The smoke
+runner's `--vvc-manifest` validates their SHA-256 and decoded byte counts.
+The legacy `t8_bdpcm` probe rejects with the default decoder but decodes
+all three pictures (18,432 bytes) exactly against both external decoders
+when `SliceCodingOptions.enable_bdpcm` is explicitly enabled. The default
+legacy path does not propagate the SPS BDPCM flag into effective options.
+Automatic flag propagation and actual nonzero BDPCM modes are not fixed
+by this probe. General chroma/CTU geometry and complete DPB marking remain open.
+This is not a stable-beta designation or full conformance claim.
+
+## Historical video stabilization wave 2 (2026-11-29)
 
 The five-picture independent `d_ra8` stream is now **byte-exact** against
 VTM 24.0 and VVdeC 3.3.0-dev (122,880 bytes, SHA-256

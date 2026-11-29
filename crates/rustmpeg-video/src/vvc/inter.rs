@@ -850,6 +850,15 @@ pub fn derive_mmvd_candidate(
     let mut delta1 = Mv::default();
     let has_l0 = base.mv_field[0].is_valid();
     let has_l1 = base.mv_field[1].is_valid();
+    // Eq. (567)–(568), (577)–(578): MMVD scales a difference with
+    // ties toward zero, unlike Mv::shr_round's ties away from zero.
+    let scale_delta = |mv: Mv, scale: i32| {
+        let component = |v: i32| {
+            let product = v * scale;
+            ((product + 128 - i32::from(product >= 0)) >> 8).clamp(MV_MIN_STORAGE, MV_MAX_STORAGE)
+        };
+        Mv::new(component(mv.hor), component(mv.ver))
+    };
 
     if has_l0 && has_l1 {
         let poc0 = ref_poc_l0.unwrap_or(curr_poc - 1);
@@ -860,11 +869,11 @@ pub fn derive_mmvd_candidate(
         } else if (poc1 - curr_poc).abs() > (poc0 - curr_poc).abs() {
             delta1 = d_mv;
             let scale = get_dist_scale_factor(curr_poc, poc0, curr_poc, poc1);
-            delta0 = delta1.scaled(scale);
+            delta0 = scale_delta(delta1, scale);
         } else {
             delta0 = d_mv;
             let scale = get_dist_scale_factor(curr_poc, poc1, curr_poc, poc0);
-            delta1 = delta0.scaled(scale);
+            delta1 = scale_delta(delta0, scale);
         }
     } else if has_l0 {
         delta0 = d_mv;
@@ -4656,6 +4665,23 @@ mod tests {
 
         let mmvd = derive_mmvd_candidate(&cands, 0, 0, 0, false, 1, Some(0), None);
         assert_eq!(mmvd.mv_field[0].mv, Mv::new((3 << 4) + 4, -2 << 4));
+    }
+
+    #[test]
+    fn mmvd_temporal_scale_rounds_half_toward_zero() {
+        // Current POC 8, reference POCs 0 and 7: temporal scale 32.
+        // Quarter-pel offset 4 times 32 is 128, so Eq. 567 rounds to 0.
+        let base = InterMergeCand {
+            inter_dir: 3,
+            mv_field: [MvField::new(Mv::ZERO, 0), MvField::new(Mv::ZERO, 0)],
+            bcw_idx: BCW_DEFAULT,
+            use_alt_hpel_if: false,
+        };
+        for dir in [0, 1] {
+            let cand = derive_mmvd_candidate(&[base], 0, 0, dir, false, 8, Some(0), Some(7));
+            assert_eq!(cand.mv_field[0].mv.hor, if dir == 0 { 4 } else { -4 });
+            assert_eq!(cand.mv_field[1].mv, Mv::ZERO);
+        }
     }
 
     #[test]

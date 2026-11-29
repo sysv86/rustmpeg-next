@@ -9,6 +9,7 @@ This is a differential test, not exhaustive standards conformance.
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import itertools
 import json
 import os
@@ -142,10 +143,25 @@ def av2_cases(experimental):
         ("restoration-chroma", Format(128, 96), 3, 100, (0, 0, 0, 0, 0, 0, "chroma", 0, 0, 0)),
         ("filters-inter", Format(128, 96), 3, 100, (0, 0, 1, 1, 1, 1, "switch", 1, 1, 1)),
         ("tiles", Format(128, 128), 3, 100, (1, 1, 1, 0, 0, 0, 0, 1, 1, 0)),
+        ("warp-multisb", Format(256, 192), 3, 40, (0, 0, 0, 0, 0, 0, 0, 1, 0, 0)),
     ]
     if experimental:
         cases.append(("draft-12bit", Format(64, 64, 12), 3, 140, ()))
     return cases
+
+
+def write_zoom_source(path, fmt, count):
+    # Exercise warp-bank seeding across multiple superblock rows and columns.
+    w, h = fmt.width, fmt.height
+    with path.open("wb") as stream:
+        stream.write(f"YUV4MPEG2 W{w} H{h} F30:1 Ip A1:1 C420jpeg\n".encode())
+        for t in range(count):
+            scale = 1.0 + 0.06 * t
+            xs = [int(max(0, min(w - 1, (x - w / 2) / scale + w / 2))) for x in range(w)]
+            ys = [int(max(0, min(h - 1, (y - h / 2) / scale + h / 2))) for y in range(h)]
+            stream.write(b"FRAME\n")
+            stream.write(bytes((5 * x + 3 * y) % 180 + 40 for y in ys for x in xs))
+            stream.write(bytes([128]) * (fmt.frame_bytes - w * h))
 
 
 def vvc_cases():
@@ -175,7 +191,15 @@ def check_av2(args, directory, case=None, source=None):
         command = [args.examples / "av2_encode", source, count, fmt.width, fmt.height,
                    qp, tc, tr, deblock, fmt.chroma, cdef, ccso, gdf, rst,
                    newmv, switch, compound, fmt.depth, 0, 0, recon]
+        if case[0] == "warp-multisb":
+            zoom = directory / "zoom.y4m"
+            write_zoom_source(zoom, fmt, count)
+            command.extend((0, 1, 0, zoom))  # VBR off, warp on, OBMC off, input
         run(directory, "encode", command, args.timeout)
+        if case[0] == "warp-multisb":
+            log = (directory / "encode.log").read_text(encoding="utf-8")
+            if not any(int(n) > 0 for n in re.findall(r"warped (\d+) \(", log)):
+                raise ValueError("warp regression did not select a warped block")
     else:
         fmt = count = recon = None
     decode_attempted = False
@@ -240,7 +264,13 @@ def check_vvc(args, directory, case=None, source=None):
     oracle = directory / "vtm.yuv"
     expected_bytes = recon = None
     compare_vvdec = True
-    if case:
+    if isinstance(case, dict):
+        fmt = Format(case["width"], case["height"], case["bit_depth"], case["chroma"])
+        count = case["frames"]
+        expected_bytes = fmt.frame_bytes * count
+        if hashlib.sha256(source.read_bytes()).hexdigest() != case["sha256"]:
+            raise ValueError("external fixture SHA-256 differs from manifest")
+    elif case:
         _, fmt, count, qp, ctu, bframes = case
         prefix = directory / "encoded"
         source = prefix.with_suffix(".vvc")
@@ -256,15 +286,37 @@ def check_vvc(args, directory, case=None, source=None):
                        count, prefix, *common, "--b-frames", bframes]
             env = {"VVC_MT_TOOLS": "all", "VVC_MT_INTRA_ONLY": "0", "VVC_MT_STATIC": "0"}
         run(directory, "encode", command, args.timeout, env)
-    run(directory, "vtm", [args.vtm, "-b", source, "-o", oracle, "--SEIDecodedPictureHash=1"], args.timeout)
+    failures = []
+    passes = []
+    outputs = [("vtm", oracle, [args.vtm, "-b", source, "-o", oracle,
+                                 "--SEIDecodedPictureHash=1"])]
     if compare_vvdec:
         vvdec = directory / "vvdec.yuv"
-        run(directory, "vvdec", [args.vvdec, "-b", source, "-o", vvdec, "-t", 1], args.timeout)
-        compare_raw(oracle, vvdec, expected_bytes)
-    run(directory, "decode", [args.examples / "vvc_stateful_decode", source, output], args.timeout)
-    compare_raw(output, oracle, expected_bytes)
+        outputs.append(("vvdec", vvdec, [args.vvdec, "-b", source, "-o", vvdec, "-t", 1]))
+    outputs.append(("decode", output, [args.examples / "vvc_stateful_decode", source, output]))
+    valid = {}
+    for name, path, command in outputs:
+        try:
+            run(directory, name, command, args.timeout)
+            size = path.stat().st_size
+            if not size or (expected_bytes is not None and size != expected_bytes):
+                raise ValueError(f"decoded {size} bytes; expected {expected_bytes or 'nonempty output'}")
+            valid[name] = path
+        except (OSError, ValueError) as exc:
+            failures.append(f"{name}: {exc}")
+    pairs = [("vtm", "vvdec"), ("vtm", "decode"), ("vvdec", "decode")]
     if recon is not None:
-        compare_raw(recon, oracle, expected_bytes)
+        valid["encoder"] = recon
+        pairs.extend((("vtm", "encoder"), ("vvdec", "encoder")))
+    for first, second in pairs:
+        if first in valid and second in valid:
+            try:
+                compare_raw(valid[first], valid[second], expected_bytes)
+                passes.append(f"{first}/{second} exact")
+            except (OSError, ValueError) as exc:
+                failures.append(f"{first}/{second}: {exc}")
+    if failures:
+        raise ValueError("; ".join(passes + failures))
     return "VTM + VVdeC exact" if compare_vvdec else "VTM exact; VVdeC 12-bit outside scope"
 
 
@@ -280,6 +332,8 @@ def main():
     parser.add_argument("--vvdec", default="vvdecapp")
     parser.add_argument("--av2-input", type=Path, action="append", default=[], help="independent IVF stream")
     parser.add_argument("--vvc-input", type=Path, action="append", default=[], help="independent 8/10-bit Annex-B stream")
+    parser.add_argument("--vvc-manifest", type=Path, action="append", default=[],
+                        help="manifest from generate-vvc-oracle-fixtures.py")
     parser.add_argument("--work-dir", type=Path, default=Path(tempfile.gettempdir()))
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--case", action="append", help="run only named cases, e.g. vvc-inter-b")
@@ -297,6 +351,27 @@ def main():
         tasks.extend((f"vvc-{case[0]}", check_vvc, case, None) for case in vvc_cases())
         tasks.extend((f"vvc-external-{i}", check_vvc, None, path.resolve())
                      for i, path in enumerate(args.vvc_input, 1))
+        for manifest_path in args.vvc_manifest:
+            try:
+                entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if not isinstance(entries, list) or not entries:
+                    raise ValueError("expected a nonempty manifest array")
+                for entry in entries:
+                    name, stream = entry["case"], entry["stream"]
+                    if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or Path(stream).name != stream:
+                        raise ValueError("invalid case or stream name")
+                    fmt = Format(entry["width"], entry["height"], entry["bit_depth"], entry["chroma"])
+                    if (fmt.depth not in (8, 10) or fmt.width <= 0 or fmt.height <= 0
+                            or not 0 < fmt.frame_bytes <= 256 * 1024 * 1024
+                            or not isinstance(entry["frames"], int) or entry["frames"] <= 0
+                            or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+                        raise ValueError("invalid fixture geometry or digest")
+                    tasks.append((f"vvc-fixture-{name}", check_vvc, entry,
+                                  (manifest_path.parent / stream).resolve()))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                parser.error(f"{manifest_path}: {exc}")
+    if len({task[0] for task in tasks}) != len(tasks):
+        parser.error("duplicate case names")
     if args.case:
         unknown = set(args.case) - {task[0] for task in tasks}
         if unknown:

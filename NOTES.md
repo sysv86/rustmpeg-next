@@ -37,8 +37,10 @@ accept hexadecimal, `@file`, or standard input.
 
 ## H.266/VVC
 
-Latest stabilization: `d_ra8` is exact; native-depth reference storage,
-SAO/ALF safety fixes and broader independent testing are recorded in
+Latest stabilization: `d_ra8` and five flat native-depth inter probes are
+exact; textured RA10 differs by 106 bytes and three complex inter probes
+reject CABAC termination. Native-depth reference storage, MMVD, CIIP,
+LMCS, SAO/ALF safety fixes and broader independent testing are recorded in
 [`docs/vvc/STATUS.md`](docs/vvc/STATUS.md). Full conformance is still pending.
 
 Historical status at commit `862baa1`: full-matrix **263 passed / 3 failed / 0 skipped**
@@ -72,10 +74,11 @@ landed on 2026-10-30 and are **DONE for their recorded matrices** (2026-11-12
 final status): deblocking, CDEF, CCSO/GDF, loop restoration,
 segmentation/VAQ, NEWMV/switchable subpel, compound/wedge/CWP, warped motion,
 transform sets/WHT/DPCM, extended partitions, palette/IntraBC, and film grain.
-Stock AVM **inter** stream decoding remains **blocked** (chroma syntax desync on
-sub-8x8 chroma; not claimed as passing), and the attempted fix is preserved,
-not shipped, at `docsagents/patches/av2-avm-chroma-wip.patch`. One out-of-matrix
-256x192 QP 20 frame-1 luma divergence also remains. Release close-out status,
+The latest stabilization matrix passes all 16 AV2 cases, including three
+independent AVM probes and the generated multi-superblock warp regression.
+Scaled warp and averaged reference CDF paths remain unsupported. The historical
+256x192 QP 20 frame-1 luma divergence has not been reverified in this matrix.
+Release close-out status,
 the per-unit support table, and the exact verification commands are in
 [`docs/AV2-RELEASE.md`](docs/AV2-RELEASE.md).
 
