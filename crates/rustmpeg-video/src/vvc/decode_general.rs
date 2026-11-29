@@ -186,6 +186,8 @@ struct LumaCell {
     skip: bool,
     /// `inter_affine_flag` / `merge_subblock_flag` of the co-located CU.
     affine: bool,
+    /// `ciip_flag` of the co-located CU (treated as intra for deblock `bS` and CIIP weight).
+    ciip: bool,
     /// Top-left corner of the owning coding unit (`pu.cu != neighbour.cu`).
     cu_x: u16,
     cu_y: u16,
@@ -507,6 +509,8 @@ struct Gen<'a> {
     dec_c: Vec<bool>,
     next_tu_id: u32,
     vpdu_scale: std::collections::HashMap<(usize, usize), i32>,
+    scaling_matrix: Option<super::scaling_list::VvcScalingMatrixSet>,
+    virtual_boundaries: Option<super::wp_vb::VirtualBoundaries>,
 }
 
 #[derive(Clone, Copy)]
@@ -890,7 +894,7 @@ pub(crate) struct GeneralPicture {
 pub(crate) fn decode_general_picture(
     cabac: &[u8],
     sps: &VvcSps,
-    _pps: &VvcPps,
+    pps: &VvcPps,
     sh: &VvcSliceHeader,
     ph: &VvcPictureHeader,
     aps: &VvcActiveApsBank,
@@ -904,9 +908,9 @@ pub(crate) fn decode_general_picture(
     refs_l1: Vec<super::inter::RefFrame>,
     poc: i32,
 ) -> Result<GeneralPicture, VvcError> {
-    if sps.info.chroma_format_idc != 1 || !matches!(sps.info.bit_depth_luma, 8 | 10) {
+    if sps.info.chroma_format_idc != 1 || !matches!(sps.info.bit_depth_luma, 8 | 10 | 12) {
         return Err(VvcError::Unsupported(
-            "general coding-tree decoding is implemented for 8/10-bit 4:2:0",
+            "general coding-tree decoding is implemented for 8/10/12-bit 4:2:0",
         ));
     }
     if sps.palette_enabled || sps.ibc_enabled || sps.act_enabled {
@@ -1080,9 +1084,21 @@ pub(crate) fn decode_general_picture(
         dec_c: vec![false; cgrid_w * cgrid_h],
         next_tu_id: 0,
         vpdu_scale: std::collections::HashMap::new(),
+        scaling_matrix: if sps.explicit_scaling_list_enabled && ph.explicit_scaling_list_enabled {
+            Some(super::scaling_list::VvcScalingMatrixSet::from_aps_entries(
+                aps.scaling_list[usize::from(ph.scaling_list_aps_id & 7)].as_deref(),
+            ))
+        } else {
+            None
+        },
+        virtual_boundaries: ph.virtual_boundaries.clone(),
     };
 
-    let mut dec = BinDecoder::new(cabac).map_err(|e| VvcError::Bitstream(e.to_string()))?;
+    let tile_grid = pps.derive_tile_grid();
+    let ctu_schedule = build_ctu_tile_schedule(&tile_grid, ctu_cols, ctu_rows, ctu);
+    let substreams = split_cabac_entry_points(cabac, &sh.entry_point_offsets);
+    let mut substream_idx = 0usize;
+    let mut dec = BinDecoder::new(substreams[0]).map_err(|e| VvcError::Bitstream(e.to_string()))?;
     // `initCtxModels()` selects the P/B table from the slice type and swaps it
     // when `sh_cabac_init_flag` is set (`H.266 §9.3.2.2`, VTM
     // `CABACReader.cpp:75-88`); using the I-slice table for an inter picture
@@ -1090,114 +1106,120 @@ pub(crate) fn decode_general_picture(
     let mut ctx = CtxStore::new_for_slice(sh.slice_type, sh.cabac_init_flag, qp_y);
     let dual = sps.dual_tree_intra && sh.slice_type == super::hls::VvcSliceType::I;
 
-    for ctu_y in (0..pic_h).step_by(ctu) {
-        for ctu_x in (0..pic_w).step_by(ctu) {
-            let ctu_idx = (ctu_y / ctu) * ctu_cols + ctu_x / ctu;
-            if ctu_x == 0 {
-                g.hmvp.clear();
-            }
-            decode_sao_ctu(&mut g, &mut dec, &mut ctx, ctu_x, ctu_y, ctu_idx);
-            decode_alf_ctu(&mut g, &mut dec, &mut ctx, ctu_x, ctu_y, ctu_idx);
+    for (sched_i, &(ctu_x, ctu_y, tile_start)) in ctu_schedule.iter().enumerate() {
+        let ctu_idx = (ctu_y / ctu) * ctu_cols + ctu_x / ctu;
+        if sched_i > 0 && tile_start && substream_idx + 1 < substreams.len() {
+            dec.end_of_slice()
+                .map_err(|e| VvcError::Bitstream(e.to_string()))?;
+            substream_idx += 1;
+            dec = BinDecoder::new(substreams[substream_idx])
+                .map_err(|e| VvcError::Bitstream(e.to_string()))?;
+            ctx = CtxStore::new_for_slice(sh.slice_type, sh.cabac_init_flag, qp_y);
+            g.hmvp.clear();
+        } else if ctu_x == 0 || tile_start {
+            g.hmvp.clear();
+        }
+        decode_sao_ctu(&mut g, &mut dec, &mut ctx, ctu_x, ctu_y, ctu_idx);
+        decode_alf_ctu(&mut g, &mut dec, &mut ctx, ctu_x, ctu_y, ctu_idx);
 
-            let base = Node {
-                x: ctu_x,
-                y: ctu_y,
-                w: ctu,
-                h: ctu,
-                qt_depth: 0,
-                mtt_depth: 0,
-                bt_depth: 0,
-                part_idx: 0,
-                last_split: Split::Ctu,
-                implicit_bt_depth: 0,
-                checkd_implicit: false,
-                implicit_split: Split::None,
-                tree: TreeType::Joint,
-                mode_type: ModeType::All,
-                series: [0; 8],
-                series_len: 0,
-            };
-            if dual {
-                if ctu > 64 {
-                    let lim = limits(&g, false);
-                    let mut can = CanSplit::default();
-                    let root = Node {
-                        tree: TreeType::Luma,
-                        ..base
-                    };
-                    can_split(&g, &root, &lim, true, &mut can);
-                    let c = split_contexts(&g, &root, can);
-                    let split = decode_split(&mut dec, &mut ctx, can, c);
-                    if split != Split::Qt {
-                        return Err(VvcError::Unsupported(
-                            "dual-tree intra CTU larger than 64 without a QT split",
-                        ));
-                    }
-                    for (ox, oy) in [(0, 0), (ctu / 2, 0), (0, ctu / 2), (ctu / 2, ctu / 2)] {
-                        let x = ctu_x + ox;
-                        let y = ctu_y + oy;
-                        if x < vis_w && y < vis_h {
-                            let region = Node {
-                                x,
-                                y,
-                                w: ctu / 2,
-                                h: ctu / 2,
-                                qt_depth: 1,
-                                mtt_depth: 0,
-                                bt_depth: 0,
-                                part_idx: 0,
-                                last_split: Split::Qt,
-                                implicit_bt_depth: 0,
-                                checkd_implicit: false,
-                                implicit_split: Split::None,
-                                tree: TreeType::Luma,
-                                mode_type: ModeType::Intra,
-                                series: {
-                                    let mut series = [0u8; 8];
-                                    series[0] = Split::Qt as u8;
-                                    series
-                                },
-                                series_len: 1,
-                            };
-                            coding_tree(&mut g, &mut dec, &mut ctx, region)?;
-                            coding_tree(
-                                &mut g,
-                                &mut dec,
-                                &mut ctx,
-                                Node {
-                                    tree: TreeType::Chroma,
-                                    ..region
-                                },
-                            )?;
-                        }
-                    }
-                } else {
-                    coding_tree(
-                        &mut g,
-                        &mut dec,
-                        &mut ctx,
-                        Node {
-                            tree: TreeType::Luma,
-                            ..base
-                        },
-                    )?;
-                    coding_tree(
-                        &mut g,
-                        &mut dec,
-                        &mut ctx,
-                        Node {
-                            tree: TreeType::Chroma,
-                            ..base
-                        },
-                    )?;
-                }
-            } else {
-                let joint = Node {
-                    tree: TreeType::Joint,
+        let base = Node {
+            x: ctu_x,
+            y: ctu_y,
+            w: ctu,
+            h: ctu,
+            qt_depth: 0,
+            mtt_depth: 0,
+            bt_depth: 0,
+            part_idx: 0,
+            last_split: Split::Ctu,
+            implicit_bt_depth: 0,
+            checkd_implicit: false,
+            implicit_split: Split::None,
+            tree: TreeType::Joint,
+            mode_type: ModeType::All,
+            series: [0; 8],
+            series_len: 0,
+        };
+        if dual {
+            if ctu > 64 {
+                let lim = limits(&g, false);
+                let mut can = CanSplit::default();
+                let root = Node {
+                    tree: TreeType::Luma,
                     ..base
                 };
-                coding_tree(&mut g, &mut dec, &mut ctx, joint)?;
+                can_split(&g, &root, &lim, true, &mut can);
+                let c = split_contexts(&g, &root, can);
+                let split = decode_split(&mut dec, &mut ctx, can, c);
+                if split != Split::Qt {
+                    return Err(VvcError::Unsupported(
+                        "dual-tree intra CTU larger than 64 without a QT split",
+                    ));
+                }
+                for (ox, oy) in [(0, 0), (ctu / 2, 0), (0, ctu / 2), (ctu / 2, ctu / 2)] {
+                    let x = ctu_x + ox;
+                    let y = ctu_y + oy;
+                    if x < vis_w && y < vis_h {
+                        let region = Node {
+                            x,
+                            y,
+                            w: ctu / 2,
+                            h: ctu / 2,
+                            qt_depth: 1,
+                            mtt_depth: 0,
+                            bt_depth: 0,
+                            part_idx: 0,
+                            last_split: Split::Qt,
+                            implicit_bt_depth: 0,
+                            checkd_implicit: false,
+                            implicit_split: Split::None,
+                            tree: TreeType::Luma,
+                            mode_type: ModeType::Intra,
+                            series: {
+                                let mut series = [0u8; 8];
+                                series[0] = Split::Qt as u8;
+                                series
+                            },
+                            series_len: 1,
+                        };
+                        coding_tree(&mut g, &mut dec, &mut ctx, region)?;
+                        coding_tree(
+                            &mut g,
+                            &mut dec,
+                            &mut ctx,
+                            Node {
+                                tree: TreeType::Chroma,
+                                ..region
+                            },
+                        )?;
+                    }
+                }
+            } else {
+                coding_tree(
+                    &mut g,
+                    &mut dec,
+                    &mut ctx,
+                    Node {
+                        tree: TreeType::Luma,
+                        ..base
+                    },
+                )?;
+                coding_tree(
+                    &mut g,
+                    &mut dec,
+                    &mut ctx,
+                    Node {
+                        tree: TreeType::Chroma,
+                        ..base
+                    },
+                )?;
             }
+        } else {
+            let joint = Node {
+                tree: TreeType::Joint,
+                ..base
+            };
+            coding_tree(&mut g, &mut dec, &mut ctx, joint)?;
         }
     }
 
@@ -2785,6 +2807,69 @@ fn mc_block(
     // All motion vectors in the inter reconstruction state are kept in the
     // internal 1/16-pel precision expected by the interpolation kernels; AMVR
     // conversion happens once when the coded MVD is added to the predictor.
+    let active_wp =
+        g.sh.pred_weight_table
+            .as_ref()
+            .or(g.ph.pred_weight_table.as_ref());
+    if g.bit_depth > 8 || active_wp.is_some() {
+        let lift = |p: &super::predict::Plane, bd: u8| -> Plane16 {
+            let mut out = Plane16::new(p.width, p.height, bd);
+            for (dst, &src) in out.data.iter_mut().zip(p.data.iter()) {
+                *dst = u16::from(src);
+            }
+            out
+        };
+        let (r0_y, r0_u, r0_v, r0_poc) =
+            if (cand.inter_dir & 1) != 0 && cand.mv_field[0].ref_idx >= 0 {
+                let rf = r0[cand.mv_field[0].ref_idx as usize];
+                (
+                    Some(lift(&rf.y, g.bit_depth)),
+                    Some(lift(&rf.u, g.bit_depth)),
+                    Some(lift(&rf.v, g.bit_depth)),
+                    rf.poc,
+                )
+            } else {
+                (None, None, None, g.poc)
+            };
+        let (r1_y, r1_u, r1_v, r1_poc) =
+            if (cand.inter_dir & 2) != 0 && cand.mv_field[1].ref_idx >= 0 {
+                let rf = r1[cand.mv_field[1].ref_idx as usize];
+                (
+                    Some(lift(&rf.y, g.bit_depth)),
+                    Some(lift(&rf.u, g.bit_depth)),
+                    Some(lift(&rf.v, g.bit_depth)),
+                    rf.poc,
+                )
+            } else {
+                (None, None, None, g.poc)
+            };
+        let (py, pcb, pcr) = super::inter::predict_inter_pu_16(
+            cand,
+            r0_y.as_ref(),
+            r0_u.as_ref(),
+            r0_v.as_ref(),
+            r1_y.as_ref(),
+            r1_u.as_ref(),
+            r1_v.as_ref(),
+            g.poc,
+            r0_poc,
+            r1_poc,
+            node.x,
+            node.y,
+            node.w,
+            node.h,
+            g.bit_depth,
+            super::predict::ChromaFormatIdc::Chroma420,
+            active_wp,
+            bdof,
+            dmvr,
+        );
+        return Ok((
+            py.into_iter().map(i32::from).collect(),
+            pcb.into_iter().map(i32::from).collect(),
+            pcr.into_iter().map(i32::from).collect(),
+        ));
+    }
     Ok(super::inter::predict_inter_pu(
         cand, &r0, &r1, g.poc, node.x, node.y, node.w, node.h, bdof, dmvr,
     ))
@@ -3495,7 +3580,69 @@ fn reconstruct_inter_cu(
         return finish_inter(g, node, plan, tus);
     }
     if cu.ciip {
-        return Err(VvcError::Unsupported("inter coding unit with CIIP"));
+        // Combined Inter and Intra Prediction (`H.266 §8.5.6.7`, Eq. 995-998):
+        // blend regular-merge inter prediction with Planar intra prediction
+        // using neighbor-derived weight `wt` in `{1, 2, 3}`.
+        let is_b_ciip = g.sh.slice_type == super::hls::VvcSliceType::B;
+        let hmvp = g.hmvp.clone();
+        let col = merge_tmvp(g, node, is_b_ciip);
+        let list = derive_merge_list(g, node, &hmvp, col, is_b_ciip);
+        let cand = list
+            .get(usize::from(cu.merge_idx))
+            .copied()
+            .unwrap_or_else(|| {
+                *list
+                    .first()
+                    .unwrap_or(&super::inter::InterMergeCand::default())
+            });
+        let (iy, icb, icr) = mc_block(g, node, &cand, false, false)?;
+        let intra_plan = CuPlan {
+            intra: true,
+            mode: 0,
+            ..*plan
+        };
+        let py_intra = predict_luma(g, &intra_plan, node.x, node.y, node.w, node.h, 0);
+        let (cw, ch) = (node.w / 2, node.h / 2);
+        let pcb_intra = predict_chroma(g, &intra_plan, 1, node.x / 2, node.y / 2, cw, ch, 0);
+        let pcr_intra = predict_chroma(g, &intra_plan, 2, node.x / 2, node.y / 2, cw, ch, 0);
+        let left_intra = node.x > 0
+            && g.lcell(node.x - 1, node.y)
+                .is_some_and(|c| c.intra || c.ciip);
+        let above_intra = node.y > 0
+            && !node.y.is_multiple_of(g.ctu)
+            && g.lcell(node.x, node.y - 1)
+                .is_some_and(|c| c.intra || c.ciip);
+        let wt = ciip_weight(left_intra, above_intra);
+        let py = ciip_blend_samples(&iy, &py_intra, wt);
+        let (pcb, pcr) = if node.w >= 8 {
+            (
+                ciip_blend_samples(&icb, &pcb_intra, wt),
+                ciip_blend_samples(&icr, &pcr_intra, wt),
+            )
+        } else {
+            (icb, icr)
+        };
+        write_prediction(g, node, &py, &pcb, &pcr);
+        g.set_lcell_inter(
+            node.x,
+            node.y,
+            node.w,
+            node.h,
+            node.qt_depth,
+            cu.skip,
+            cu.affine,
+            cand.inter_dir,
+            [cand.mv_field[0].ref_idx, cand.mv_field[1].ref_idx],
+            [cand.mv_field[0].mv, cand.mv_field[1].mv],
+            cand.bcw_idx,
+        );
+        for yy in (node.y / 4)..((node.y + node.h).div_ceil(4)).min(g.tu_y_h) {
+            for xx in (node.x / 4)..((node.x + node.w).div_ceil(4)).min(g.lgrid_w) {
+                g.lgrid[yy * g.lgrid_w + xx].ciip = true;
+            }
+        }
+        push_hmvp(g, node, cand);
+        return finish_inter(g, node, plan, tus);
     }
     let is_b = g.sh.slice_type == super::hls::VvcSliceType::B;
     if cu.geo {
@@ -4740,8 +4887,26 @@ fn reconstruct_joint_cbcr(
     } else {
         (plan.qp_cb, plan.qp_cr)
     };
-    let mut res_cb = residual_of(plan, cb, false, cw, ch, qp_cb, g.bit_depth)?;
-    let mut res_cr = residual_of(plan, cr, false, cw, ch, qp_cr, g.bit_depth)?;
+    let mut res_cb = residual_of(
+        plan,
+        cb,
+        false,
+        cw,
+        ch,
+        qp_cb,
+        g.bit_depth,
+        g.scaling_matrix.as_ref(),
+    )?;
+    let mut res_cr = residual_of(
+        plan,
+        cr,
+        false,
+        cw,
+        ch,
+        qp_cr,
+        g.bit_depth,
+        g.scaling_matrix.as_ref(),
+    )?;
     let mode = if g.ph.joint_cbcr_sign {
         match cb.joint {
             1 => -3,
@@ -4865,7 +5030,16 @@ fn reconstruct_tu(g: &mut Gen<'_>, plan: &CuPlan, t: &TuData) -> Result<(), VvcE
     } else {
         plan.qp_cr
     };
-    let mut residual = residual_of(plan, t, t.component == 0, cw, ch, qp, g.bit_depth)?;
+    let mut residual = residual_of(
+        plan,
+        t,
+        t.component == 0,
+        cw,
+        ch,
+        qp,
+        g.bit_depth,
+        g.scaling_matrix.as_ref(),
+    )?;
     if t.component == 0 && plan.bdpcm_l != 0 {
         residual = predict::apply_bdpcm_inverse(&residual, cw, ch, plan.bdpcm_l == 2);
     }
@@ -4919,6 +5093,7 @@ fn residual_of(
     ch: usize,
     qp: i32,
     bit_depth: u8,
+    scaling_matrix: Option<&super::scaling_list::VvcScalingMatrixSet>,
 ) -> Result<Vec<i32>, VvcError> {
     if !t.cbf {
         return Ok(vec![0i32; cw * ch]);
@@ -4933,7 +5108,7 @@ fn residual_of(
             .map(|&l| transform::dequantize_ts(l, qp_scaled))
             .collect());
     }
-    inverse_residual(plan, t, luma, cw, ch, qp, bit_depth)
+    inverse_residual(plan, t, luma, cw, ch, qp, bit_depth, scaling_matrix)
 }
 
 fn inverse_residual(
@@ -4944,6 +5119,7 @@ fn inverse_residual(
     ch: usize,
     qp: i32,
     bit_depth: u8,
+    scaling_matrix: Option<&super::scaling_list::VvcScalingMatrixSet>,
 ) -> Result<Vec<i32>, VvcError> {
     let scan = CoeffScan::new(cw, ch);
     // `Qp′ = Qp + QpBdOffset` (H.266 Eq. 29); the dequantisers expect the
@@ -4961,7 +5137,37 @@ fn inverse_residual(
         );
     }
     let used_mts = luma && plan.mts != 0;
-    let dequant = if g_dep_quant(plan) {
+    let dequant = if let Some(sm) = scaling_matrix {
+        let mid = super::scaling_list::derive_scaling_matrix_id(
+            t.component,
+            plan.intra,
+            false,
+            cw.trailing_zeros() as usize,
+            ch.trailing_zeros() as usize,
+        );
+        if g_dep_quant(plan) {
+            super::scaling_list::dequantize_dep_quant_with_scaling_list_bd(
+                cw,
+                ch,
+                &full,
+                &scan.raster,
+                sm,
+                mid,
+                qp,
+                bit_depth,
+            )
+            .map_err(|_e| {
+                VvcError::Unsupported("unsupported transform dimensions or transform type")
+            })?
+        } else {
+            super::scaling_list::dequantize_with_scaling_list_bd(
+                cw, ch, &full, sm, mid, qp, bit_depth,
+            )
+            .map_err(|_e| {
+                VvcError::Unsupported("unsupported transform dimensions or transform type")
+            })?
+        }
+    } else if g_dep_quant(plan) {
         dct::dequantize_dep_quant_bd(cw, ch, &full, &scan.raster, qp, bit_depth).map_err(|_e| {
             VvcError::Unsupported("unsupported transform dimensions or transform type")
         })?
@@ -5766,30 +5972,11 @@ fn deblock_bs(g: &Gen<'_>, x: usize, y: usize, vertical: bool, is_tu_edge: bool)
     } else {
         (g.lcell(x, y - 1), g.lcell(x, y))
     };
-    let p_intra = p.is_some_and(|c| c.intra);
-    let q_intra = q.is_some_and(|c| c.intra);
+    let p_intra = p.is_some_and(|c| c.intra || c.ciip);
+    let q_intra = q.is_some_and(|c| c.intra || c.ciip);
     if p_intra || q_intra {
         return 2;
     }
-    let state = |c: LumaCell| -> (u8, [i8; 2], [super::inter::Mv; 2]) {
-        c.deblock.map_or((c.inter_dir, c.ref_idx, c.mv), |d| {
-            (d.inter_dir, d.ref_idx, d.mv)
-        })
-    };
-    let field = |s: (u8, [i8; 2], [super::inter::Mv; 2])| -> (super::inter::Mv, i32) {
-        for l in 0..2 {
-            if s.1[l] >= 0 {
-                return (s.2[l], g.ref_poc(l, s.1[l]).unwrap_or(0));
-            }
-        }
-        (super::inter::Mv::default(), 0)
-    };
-    let (pstate, qstate) = (
-        p.map_or((0, [-1, -1], [super::inter::Mv::default(); 2]), state),
-        q.map_or((0, [-1, -1], [super::inter::Mv::default(); 2]), state),
-    );
-    let (pmv, pref) = field(pstate);
-    let (qmv, qref) = field(qstate);
     let cbf = |cx: usize, cy: usize| {
         if cx / 4 < g.lgrid_w && cy / 4 < g.tu_y_h {
             g.tu_cbf_y[(cy / 4) * g.lgrid_w + cx / 4]
@@ -5802,11 +5989,85 @@ fn deblock_bs(g: &Gen<'_>, x: usize, y: usize, vertical: bool, is_tu_edge: bool)
     } else {
         (cbf(x, y - 1), cbf(x, y))
     };
-    let (pdir, qdir) = (pstate.0, qstate.0);
-    let (pidx, qidx) = (pstate.1, qstate.1);
-    filter::derive_boundary_strength_with_dir(
-        p_intra, q_intra, pcbf, qcbf, is_tu_edge, pdir, qdir, pidx, qidx, pmv, qmv, pref, qref,
+    if is_tu_edge && (pcbf || qcbf) {
+        return 1;
+    }
+    let state = |c: LumaCell| -> (u8, [i8; 2], [super::inter::Mv; 2]) {
+        c.deblock.map_or((c.inter_dir, c.ref_idx, c.mv), |d| {
+            (d.inter_dir, d.ref_idx, d.mv)
+        })
+    };
+    let (pstate, qstate) = (
+        p.map_or((0, [-1, -1], [super::inter::Mv::default(); 2]), state),
+        q.map_or((0, [-1, -1], [super::inter::Mv::default(); 2]), state),
+    );
+    let resolve_poc = |s: (u8, [i8; 2], [super::inter::Mv; 2]), list: usize| -> Option<i32> {
+        if (s.0 & (1 << list)) != 0 && s.1[list] >= 0 {
+            g.ref_poc(list, s.1[list])
+        } else {
+            None
+        }
+    };
+    derive_bipred_deblock_bs(
+        resolve_poc(pstate, 0),
+        resolve_poc(pstate, 1),
+        pstate.2,
+        resolve_poc(qstate, 0),
+        resolve_poc(qstate, 1),
+        qstate.2,
     )
+}
+
+/// Normative H.266 §8.8.3.5 inter boundary strength for uni/bi-predicted edges.
+fn derive_bipred_deblock_bs(
+    p_poc0: Option<i32>,
+    p_poc1: Option<i32>,
+    p_mv: [super::inter::Mv; 2],
+    q_poc0: Option<i32>,
+    q_poc1: Option<i32>,
+    q_mv: [super::inter::Mv; 2],
+) -> u8 {
+    let mv_ge8 = |a: super::inter::Mv, b: super::inter::Mv| -> bool {
+        (a.hor - b.hor).abs() >= 8 || (a.ver - b.ver).abs() >= 8
+    };
+    let p_count = usize::from(p_poc0.is_some()) + usize::from(p_poc1.is_some());
+    let q_count = usize::from(q_poc0.is_some()) + usize::from(q_poc1.is_some());
+    if p_count != q_count {
+        return 1;
+    }
+    match p_count {
+        0 => 0,
+        1 => {
+            let (pp, pm) = if let Some(poc) = p_poc0 {
+                (poc, p_mv[0])
+            } else {
+                (p_poc1.unwrap_or(0), p_mv[1])
+            };
+            let (qp, qm) = if let Some(poc) = q_poc0 {
+                (poc, q_mv[0])
+            } else {
+                (q_poc1.unwrap_or(0), q_mv[1])
+            };
+            u8::from(pp != qp || mv_ge8(pm, qm))
+        }
+        _ => {
+            let (p0, p1) = (p_poc0.unwrap_or(0), p_poc1.unwrap_or(0));
+            let (q0, q1) = (q_poc0.unwrap_or(0), q_poc1.unwrap_or(0));
+            if p0 == q0 && p1 == q1 {
+                if p0 != p1 {
+                    u8::from(mv_ge8(p_mv[0], q_mv[0]) || mv_ge8(p_mv[1], q_mv[1]))
+                } else {
+                    let direct = mv_ge8(p_mv[0], q_mv[0]) || mv_ge8(p_mv[1], q_mv[1]);
+                    let swapped = mv_ge8(p_mv[0], q_mv[1]) || mv_ge8(p_mv[1], q_mv[0]);
+                    u8::from(direct && swapped)
+                }
+            } else if p0 == q1 && p1 == q0 {
+                u8::from(mv_ge8(p_mv[0], q_mv[1]) || mv_ge8(p_mv[1], q_mv[0]))
+            } else {
+                1
+            }
+        }
+    }
 }
 
 /// Chroma boundary strength (`xGetBoundaryStrengthSingle`, COMPONENT_Cb/Cr):
@@ -5847,6 +6108,13 @@ fn apply_deblock(g: &mut Gen<'_>) {
     // Luma vertical edges.
     let mut x = 4usize;
     while x < w {
+        if g.virtual_boundaries
+            .as_ref()
+            .is_some_and(|vb| vb.is_ver_boundary(x))
+        {
+            x += 4;
+            continue;
+        }
         let mut y = 0usize;
         while y < h {
             let lc = ((y / 4) * g.tu_y_w) + (x / 4 - 1);
@@ -5888,6 +6156,13 @@ fn apply_deblock(g: &mut Gen<'_>) {
     // Luma horizontal edges.
     let mut y = 4usize;
     while y < h {
+        if g.virtual_boundaries
+            .as_ref()
+            .is_some_and(|vb| vb.is_hor_boundary(y))
+        {
+            y += 4;
+            continue;
+        }
         let mut x = 0usize;
         while x < w {
             let tc_cell = ((y / 4 - 1) * g.tu_y_w) + x / 4;
@@ -6525,6 +6800,77 @@ fn alf_chroma_block(
     }
 }
 
+/// Normative CIIP blending weight `wt` (`H.266 §8.5.6.7`, Eq. 995-997).
+fn ciip_weight(left_intra: bool, above_intra: bool) -> i32 {
+    match (left_intra, above_intra) {
+        (true, true) => 3,
+        (true, false) | (false, true) => 2,
+        (false, false) => 1,
+    }
+}
+
+/// Normative CIIP sample blending (`H.266 §8.5.6.7`, Eq. 998):
+/// `((4 - wt) * pred_inter + wt * pred_intra + 2) >> 2`.
+fn ciip_blend_samples(inter: &[i32], intra: &[i32], wt: i32) -> Vec<i32> {
+    inter
+        .iter()
+        .zip(intra.iter())
+        .map(|(&p_inter, &p_intra)| ((4 - wt) * p_inter + wt * p_intra + 2) >> 2)
+        .collect()
+}
+
+/// Build CTU decode order `(ctu_x, ctu_y, is_tile_start)` in tile-raster scan
+/// (`H.266 §6.5.1`).
+fn build_ctu_tile_schedule(
+    grid: &super::hls::VvcTileGrid,
+    ctu_cols: usize,
+    ctu_rows: usize,
+    ctu: usize,
+) -> Vec<(usize, usize, bool)> {
+    let mut schedule = Vec::with_capacity(ctu_cols * ctu_rows);
+    if grid.col_widths_ctu.len() <= 1 && grid.row_heights_ctu.len() <= 1 {
+        for r in 0..ctu_rows {
+            for c in 0..ctu_cols {
+                schedule.push((c * ctu, r * ctu, r == 0 && c == 0));
+            }
+        }
+        return schedule;
+    }
+    for tr in 0..grid.row_heights_ctu.len() {
+        let r0 = grid.row_bd_ctu[tr] as usize;
+        let r1 = (grid.row_bd_ctu[tr + 1] as usize).min(ctu_rows);
+        for tc in 0..grid.col_widths_ctu.len() {
+            let c0 = grid.col_bd_ctu[tc] as usize;
+            let c1 = (grid.col_bd_ctu[tc + 1] as usize).min(ctu_cols);
+            let mut first = true;
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    schedule.push((c * ctu, r * ctu, first));
+                    first = false;
+                }
+            }
+        }
+    }
+    schedule
+}
+
+/// Split slice CABAC payload according to `sh_entry_point_offset_minus1 + 1`
+/// (`H.266 §7.4.8.1`).
+fn split_cabac_entry_points<'a>(cabac: &'a [u8], offsets: &[u32]) -> Vec<&'a [u8]> {
+    if offsets.is_empty() {
+        return vec![cabac];
+    }
+    let mut out = Vec::with_capacity(offsets.len() + 1);
+    let mut pos = 0usize;
+    for &len in offsets {
+        let end = pos.saturating_add(len as usize).min(cabac.len());
+        out.push(&cabac[pos..end]);
+        pos = end;
+    }
+    out.push(&cabac[pos.min(cabac.len())..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6612,5 +6958,80 @@ mod tests {
         assert_eq!(lfnst_skips(4, 16), (0, 12));
         assert_eq!(lfnst_skips(16, 16), (8, 8));
         assert_eq!(lfnst_skips(64, 64), (56, 56));
+    }
+
+    /// H.266 §8.8.3.5: bi-predicted deblocking boundary strength checks both L0
+    /// and L1 reference POCs and motion vectors (direct, swapped, same-POC).
+    #[test]
+    fn bipred_deblock_bs_checks_both_lists_and_swapped_pairs() {
+        use super::super::inter::Mv;
+        let m0 = Mv::new(16, 0);
+        let m1 = Mv::new(-16, 4);
+        let m1_far = Mv::new(-16, 12); // delta_y == 8 -> bS = 1
+        assert_eq!(
+            derive_bipred_deblock_bs(Some(0), Some(4), [m0, m1], Some(0), Some(4), [m0, m1]),
+            0
+        );
+        assert_eq!(
+            derive_bipred_deblock_bs(Some(0), Some(4), [m0, m1], Some(0), Some(4), [m0, m1_far]),
+            1
+        );
+        assert_eq!(
+            derive_bipred_deblock_bs(Some(0), Some(4), [m0, m1], Some(4), Some(0), [m1, m0]),
+            0
+        );
+        assert_eq!(
+            derive_bipred_deblock_bs(Some(0), Some(4), [m0, m1], Some(0), Some(8), [m0, m1]),
+            1
+        );
+        assert_eq!(
+            derive_bipred_deblock_bs(
+                Some(0),
+                None,
+                [m0, Mv::default()],
+                Some(0),
+                Some(4),
+                [m0, m1]
+            ),
+            1
+        );
+    }
+
+    /// H.266 §8.5.6.7: CIIP weight and blending match Eq. 995-998.
+    #[test]
+    fn ciip_weight_and_blend_match_spec() {
+        assert_eq!(ciip_weight(false, false), 1);
+        assert_eq!(ciip_weight(true, false), 2);
+        assert_eq!(ciip_weight(false, true), 2);
+        assert_eq!(ciip_weight(true, true), 3);
+        let blended = ciip_blend_samples(&[100, 200], &[140, 100], 3);
+        assert_eq!(blended, vec![130, 125]);
+    }
+
+    /// H.266 §6.5.1: multi-tile CTU schedule visits each tile completely in
+    /// raster order and marks tile entry points.
+    #[test]
+    fn multi_tile_ctu_schedule_orders_by_tile_raster() {
+        let grid = super::super::hls::VvcTileGrid {
+            pic_width_in_ctus: 4,
+            pic_height_in_ctus: 2,
+            col_widths_ctu: vec![2, 2],
+            row_heights_ctu: vec![2],
+            col_bd_ctu: vec![0, 2, 4],
+            row_bd_ctu: vec![0, 2],
+            ctu_to_tile_col: vec![0, 0, 1, 1],
+            ctu_to_tile_row: vec![0, 0],
+        };
+        let sched = build_ctu_tile_schedule(&grid, 4, 2, 64);
+        assert_eq!(sched.len(), 8);
+        assert_eq!(sched[0], (0, 0, true));
+        assert_eq!(sched[1], (64, 0, false));
+        assert_eq!(sched[2], (0, 64, false));
+        assert_eq!(sched[3], (64, 64, false));
+        assert_eq!(sched[4], (128, 0, true));
+        assert_eq!(sched[7], (192, 64, false));
+
+        let parts = split_cabac_entry_points(&[1, 2, 3, 4, 5], &[2]);
+        assert_eq!(parts, vec![&[1, 2][..], &[3, 4, 5][..]]);
     }
 }
