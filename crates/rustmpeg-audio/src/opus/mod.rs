@@ -33,12 +33,15 @@
 //!
 //! [RFC 6716]: https://www.rfc-editor.org/rfc/rfc6716
 
+pub mod celt;
 mod range;
+mod range_encoder;
 pub mod silk;
 
 use thiserror::Error;
 
 pub use range::RangeDecoder;
+pub use range_encoder::RangeEncoder;
 
 /// Maximum size of one Opus frame in bytes (RFC 6716, Section 3.2.1, `[R2]`).
 pub const MAX_FRAME_BYTES: usize = 1275;
@@ -134,6 +137,9 @@ pub enum OpusError {
     /// The range decoder state is inconsistent with the requested symbol.
     #[error("range decoder error: {0}")]
     RangeDecoder(&'static str),
+    /// Invalid encoder symbol or exhausted frame budget.
+    #[error("range encoder error: {0}")]
+    RangeEncoder(&'static str),
     /// A uniformly distributed integer decoded outside its declared range,
     /// which indicates a corrupt frame (RFC 6716, Section 4.1.5).
     #[error("range decoder returned {value}, outside the declared range 0..{ft}")]
