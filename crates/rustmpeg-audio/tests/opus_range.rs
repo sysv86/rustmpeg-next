@@ -41,10 +41,44 @@ fn initialization_matches_rfc() {
     let decoder = RangeDecoder::new(&[]);
     assert_eq!(decoder.range(), 1 << 31);
     assert_eq!(decoder.tell(), 1);
+    assert_eq!(decoder.tell_frac(), 8);
 
     // A one-byte payload still renormalizes to the full initial range.
     let decoder = RangeDecoder::new(&[0x12]);
     assert_eq!(decoder.range(), 1 << 31);
+}
+
+#[test]
+fn fractional_tell_matches_known_intervals() {
+    // With the initial range of 2^31, the 3/4 interval costs
+    // ceil(8 * -log2(3/4)) = 4 eighth-bits, on top of termination.
+    let mut decoder = RangeDecoder::new(&[0]);
+    assert!(!decoder.decode_bit_logp(2).unwrap());
+    assert_eq!(decoder.tell_frac(), 12);
+    assert_eq!(decoder.tell(), 2);
+    decoder.decode_raw_bits(3).unwrap();
+    assert_eq!(decoder.tell_frac(), 36);
+
+    // The 1/4 interval consumes exactly two bits.
+    let mut decoder = RangeDecoder::new(&[255; 4]);
+    assert!(decoder.decode_bit_logp(2).unwrap());
+    assert_eq!(decoder.tell_frac(), 24);
+}
+
+#[test]
+fn arbitrary_context_and_invalid_updates_preserve_range_state() {
+    let mut decoder = RangeDecoder::new(&[0; 4]);
+    let before = decoder.range();
+    assert_eq!(decoder.decode_cumulative(17).unwrap(), 0);
+    assert!(decoder.update(1, 17, 17).is_err());
+    assert_eq!(decoder.range(), before);
+    assert_eq!(decoder.decode_cumulative(17).unwrap(), 0);
+    assert!(decoder.decode_icdf(&[128, 192, 0], 8).is_err());
+    assert!(decoder.decode_icdf(&[128, 64], 8).is_err());
+    assert_eq!(decoder.range(), before);
+    decoder.update(0, 1, 17).unwrap();
+    assert_valid(&decoder);
+    assert!(decoder.decode_cumulative(65536).is_err());
 }
 
 #[test]

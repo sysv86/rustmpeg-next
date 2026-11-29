@@ -99,6 +99,23 @@ impl<'a> RangeDecoder<'a> {
         self.nbits_total.saturating_sub(ilog(self.rng))
     }
 
+    /// Returns the conservative bit usage in units of one eighth of a bit.
+    ///
+    /// Uses the integer logarithm refinement specified in RFC 6716,
+    /// Section 4.1.6.2. CELT bit allocation requires this exact precision.
+    #[must_use]
+    pub fn tell_frac(&self) -> u32 {
+        let mut logarithm = ilog(self.rng);
+        let mut mantissa = self.rng >> (logarithm - 16);
+        for _ in 0..3 {
+            mantissa = (mantissa * mantissa) >> 15;
+            let next_bit = mantissa >> 16;
+            logarithm = 2 * logarithm + next_bit;
+            mantissa >>= next_bit;
+        }
+        self.nbits_total.saturating_mul(8).saturating_sub(logarithm)
+    }
+
     /// Decodes a single binary symbol whose probability of being `1` is
     /// `2**-logp`.
     ///
@@ -162,7 +179,9 @@ impl<'a> RangeDecoder<'a> {
     /// Decodes one symbol using an inverse cumulative distribution table.
     ///
     /// `icdf` holds `(1 << ftb) - fh[k]` for each symbol, in decreasing order,
-    /// and must end with zero; `ftb` is at most eight.  Table-based contexts
+    /// and the first zero terminates the table; `ftb` is at most eight.
+    /// Additional entries after the terminator are ignored, allowing packed
+    /// tables to be supplied as slices. Table-based contexts
     /// are the primary interface of the SILK layer (RFC 6716, Section
     /// 4.1.3.3).
     ///
@@ -175,16 +194,23 @@ impl<'a> RangeDecoder<'a> {
         if ftb > 8 {
             return Err(OpusError::RangeDecoder("icdf ftb exceeds 8"));
         }
-        if icdf.is_empty() || icdf.len() > 256 {
-            return Err(OpusError::RangeDecoder("invalid icdf table length"));
-        }
+        let end = icdf
+            .iter()
+            .take(256)
+            .position(|&entry| entry == 0)
+            .ok_or(OpusError::RangeDecoder("invalid inverse distribution"))?;
+        let icdf = &icdf[..=end];
         let ft = 1u32 << ftb;
+        if u32::from(icdf[0]) > ft {
+            return Err(OpusError::RangeDecoder("icdf entry exceeds total"));
+        }
+        if icdf.windows(2).any(|pair| pair[0] < pair[1]) {
+            return Err(OpusError::RangeDecoder("invalid inverse distribution"));
+        }
         let fs = self.decode(ft)?;
         let mut fl = 0u32;
         for (symbol, &entry) in icdf.iter().enumerate() {
-            let Some(fh) = ft.checked_sub(u32::from(entry)) else {
-                return Err(OpusError::RangeDecoder("icdf entry exceeds total"));
-            };
+            let fh = ft - u32::from(entry);
             if fs < fh {
                 self.update(fl, fh, ft)?;
                 return Ok(symbol as u8);
@@ -213,6 +239,18 @@ impl<'a> RangeDecoder<'a> {
         self.decode(1u32 << ftb)
     }
 
+    /// Returns the cumulative frequency for an arbitrary range-coded context.
+    ///
+    /// RFC 6716, Section 4.1.2 bounds the total frequency to `1..=65535`.
+    /// Follow this query with [`Self::update`] using the interval containing
+    /// the returned value.
+    pub fn decode_cumulative(&self, total: u32) -> Result<u32, OpusError> {
+        if !(1..=65535).contains(&total) {
+            return Err(OpusError::RangeDecoder("total frequency outside 1..=65535"));
+        }
+        self.decode(total)
+    }
+
     /// Applies the three-tuple `(fl, fh, ft)` of the symbol selected by a
     /// previous [`RangeDecoder::decode_bin`] call.
     ///
@@ -223,7 +261,7 @@ impl<'a> RangeDecoder<'a> {
     /// Returns [`OpusError::RangeDecoder`] if the tuple is empty or outside the
     /// current range, or if the range cannot represent it.
     pub fn update(&mut self, fl: u32, fh: u32, ft: u32) -> Result<(), OpusError> {
-        if ft == 0 || fl >= fh || fh > ft {
+        if !(1..=65536).contains(&ft) || fl >= fh || fh > ft {
             return Err(OpusError::RangeDecoder("invalid frequency tuple"));
         }
         let scale = self.rng / ft;
@@ -234,15 +272,17 @@ impl<'a> RangeDecoder<'a> {
         let Some(val) = self.val.checked_sub(high) else {
             return Err(OpusError::RangeDecoder("decoder value underflow"));
         };
-        self.val = val;
         let next_rng = if fl > 0 {
             scale * (fh - fl)
         } else {
             self.rng - high
         };
-        if next_rng == 0 {
-            return Err(OpusError::RangeDecoder("decoder range collapsed"));
+        if next_rng == 0 || val >= next_rng {
+            return Err(OpusError::RangeDecoder(
+                "frequency tuple excludes coded value",
+            ));
         }
+        self.val = val;
         self.rng = next_rng;
         self.normalize();
         Ok(())
@@ -283,7 +323,7 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// Computes `fs` for a context with total frequency `ft`.
-    fn decode(&mut self, ft: u32) -> Result<u32, OpusError> {
+    fn decode(&self, ft: u32) -> Result<u32, OpusError> {
         let scale = self.rng / ft;
         if scale == 0 {
             return Err(OpusError::RangeDecoder("total frequency exceeds range"));
