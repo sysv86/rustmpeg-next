@@ -8,7 +8,7 @@
 //! * [`core`] — no_std buffers, time, pixel/colour/frame formats, packets, and
 //!   typed errors;
 //! * [`format`] — ISOBMFF/CMAF and Matroska/WebM container support;
-//! * [`audio`] — Opus, FLAC, LPCM, and LC3 audio;
+//! * [`audio`] — Opus, FLAC, LPCM, LC3/LC3plus, and IAMF audio;
 //! * [`image`] — JPEG XL and OpenEXR;
 //! * [`video`] — AV2, H.266/VVC, and APV video codecs;
 //! * [`vulkan`] — Vulkan Compute kernels and the CPU/GPU scheduler.

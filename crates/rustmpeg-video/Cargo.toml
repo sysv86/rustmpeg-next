@@ -1,6 +1,6 @@
 [package]
 name = "rustmpeg-video"
-description = "Safe Rust software codecs AV1, AV2, H.266/VVC and APV for rustmpeg-next"
+description = "Safe Rust software codecs AV2, H.266/VVC and APV for rustmpeg-next"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

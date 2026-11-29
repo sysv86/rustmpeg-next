@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Container demuxers and muxers plus MoQ transport for rustmpeg-next.
+//! Container demuxers and muxers (ISOBMFF/CMAF and Matroska/WebM) for rustmpeg-next.
 //!
 //! The crate provides a strict EBML primitive parser, a Matroska v4 / WebM
 //! demuxer and muxer (IETF RFC 8794 and RFC 9559), and ISO base media /

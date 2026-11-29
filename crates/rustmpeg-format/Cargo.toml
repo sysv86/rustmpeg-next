@@ -1,6 +1,6 @@
 [package]
 name = "rustmpeg-format"
-description = "ISOBMFF/CMAF and Matroska demuxers/muxers plus MoQ transport for rustmpeg-next"
+description = "ISOBMFF/CMAF and Matroska/WebM demuxers and muxers for rustmpeg-next"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -40,8 +40,8 @@ SPDX_ALLOWED = {
 }
 SPDX_PREFIX = "// SPDX-License-Identifier: "
 FORBIDDEN = re.compile(r"(?:^|[^a-z])(?:a?gpl|lgpl|mpl|sspl|busl|cdla)", re.I)
-ROOT_PACKAGES = {"rustmpeg-core", "rustmpeg-format", "rustmpeg-audio",
-                 "rustmpeg-image", "rustmpeg-video", "rustmpeg-vulkan"}
+ROOT_PACKAGES = {"rustmpeg", "rustmpeg-cli", "rustmpeg-core", "rustmpeg-format",
+                 "rustmpeg-audio", "rustmpeg-image", "rustmpeg-video", "rustmpeg-vulkan"}
 
 # rustmpeg-video contains VTM-derived (BSD-3-Clause) and dav2d-derived
 # (BSD-2-Clause) source, and rustmpeg-image contains OpenEXRCore-derived

@@ -18,8 +18,6 @@ rust-version = "1.99"
 license = "Apache-2.0"
 authors = ["sysv86 (kerneldroid)"]
 repository = "https://github.com/sysv86/rustmpeg-next"
-homepage = "https://github.com/sysv86/rustmpeg-next"
-readme = "README.md"
 publish = true
 
 [workspace.dependencies]
