@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Opus, FLAC, LPCM, LC3 and IAMF audio stack for rustmpeg-next.
+//! Opus, FLAC, LPCM and LC3 audio stack for rustmpeg-next.
 //!
 //! The audio stage provides a full-cycle FLAC implementation (native and Ogg
-//! encode/decode, MD5, seeking), an LC3 decoder, raw LPCM codecs, and the
-//! bitstream and entropy layers of Opus.  See [`flac`] for FLAC, [`pcm`] for LPCM, [`opus`] for Opus
-//! packet parsing and range decoding, and [`PcmFrame`] for the planar output
+//! encode/decode, MD5, seeking), an LC3 encoder and decoder, raw LPCM codecs,
+//! and Opus packet framing, entropy decoding and SILK synthesis. See [`flac`]
+//! for FLAC, [`pcm`] for LPCM, [`opus`] for Opus, and [`PcmFrame`] for the planar output
 //! representation.
 
 #![forbid(unsafe_code)]

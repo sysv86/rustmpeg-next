@@ -7,6 +7,10 @@ Part of the [rustmpeg-next](https://github.com/sysv86/rustmpeg-next) framework.
 See the repository `README.md` for status, supported formats, and build
 instructions.
 
+The [audio verification status](../../docs/AUDIO-STATUS.md) records the measured
+stable-beta scopes for FLAC, LPCM and Bluetooth LC3, reproducible oracle tests,
+and the remaining Opus, LC3plus and IAMF/OAR work.
+
 ## FLAC
 
 Native and Ogg FLAC encode and decode are implemented: STREAMINFO with the

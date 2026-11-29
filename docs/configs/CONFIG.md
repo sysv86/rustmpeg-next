@@ -311,12 +311,12 @@ cargo run -p rustmpeg-audio --example flac_decode -- <input.flac|input.oga> <out
 cargo run -p rustmpeg-audio --example flac_encode -- <out.flac> \
     [bits] [channels] [samples] [block_size] [level] [ogg]
 
-# Interleaved s16le -> liblc3 lc3bin
+# Interleaved s16le or s24le -> liblc3 lc3bin
 cargo run -p rustmpeg-audio --example lc3_encode -- \
-    <in.s16le> <out.lc3> <sample_rate> <7500|10000> <channels> <nbytes>
+    <in.pcm> <out.lc3> <sample_rate> <7500|10000> <channels> <nbytes> [16|24]
 
-# liblc3 lc3bin -> interleaved s16le
-cargo run -p rustmpeg-audio --example lc3_decode -- <in.lc3> <out.s16le>
+# liblc3 lc3bin -> interleaved s16le or s24le
+cargo run -p rustmpeg-audio --example lc3_decode -- <in.lc3> <out.pcm> [16|24]
 ```
 
 `flac_encode` defaults: `bits 16`, `channels 2`, `samples 48000`,
@@ -325,9 +325,12 @@ example. The seventh argument selects Ogg when it is the literal string `ogg`.
 `<out>.raw` uses the same interleaved little-endian layout that `flac -d
 --force-raw-format --endian=little --sign=signed` produces.
 
-`lc3_encode` frame duration is `7500` or `10000` microseconds; `nbytes` is the
-payload size per frame. The lc3bin header is the liblc3 18-byte little-endian
-header.
+`lc3_encode` frame configuration is `7500` or `10000` microseconds; `nbytes`
+is the payload size per channel per frame. The optional PCM depth defaults to
+16 bits. Supported rates are 8, 16, 24, 32, 44.1 and 48 kHz. At 44.1 kHz the
+codec frame contains 360 or 480 samples, as at 48 kHz. The lc3bin header is the
+liblc3 18-byte little-endian header. See [audio verification](../AUDIO-STATUS.md)
+for the measured scope and oracle commands.
 
 ## Image examples
 

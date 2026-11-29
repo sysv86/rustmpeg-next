@@ -42,6 +42,7 @@ printed reason when neither resolves.
 | [`OPENEXR.md`](OPENEXR.md) | OpenEXR v2 decoder and encoder (OpenEXRCore-derived, BSD-3-Clause; `None`, `Rle`, `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Zstd`, tiled, deep, multipart) |
 | [`OPUS-DECODER-PLAN.md`](OPUS-DECODER-PLAN.md) | Opus packet/range layer and SILK decoder: implemented stages and remaining waves |
 | [`FLAC-ENCODER.md`](FLAC-ENCODER.md) | FLAC encoder scope, the LPC analysis fixes, measured sizes against `flac -8`, and what is still missing |
+| [`AUDIO-STATUS.md`](AUDIO-STATUS.md) | Audio beta scopes, independent oracle results and remaining conformance gates |
 
 Status at a glance:
 
@@ -58,8 +59,9 @@ Status at a glance:
   [`../AGENTS.md`](../AGENTS.md#codec-subagent-protocol) for the release gates.
 - **APV** — implemented intra encoder and decoder, CPU only.
 - **JPEG XL & OpenEXR** — implemented JPEG XL v2 decoder and clean-room encoder (`ModularLossless` + `VarDctLossy`), OpenEXR v2 decoder and encoder (OpenEXRCore-derived, BSD-3-Clause; `None`, `Rle`, `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Zstd`, scanline/tiled/deep/multipart), and `moxcms` ICCv4/CICP color management in `rustmpeg-image`.
-- **Audio** — FLAC and LC3 complete; LPCM complete; Opus packet/SILK implemented,
-  CELT/hybrid/PLC pending.
+- **Audio** — FLAC, LPCM and Bluetooth LC3 stable beta within their
+  [verified scopes](AUDIO-STATUS.md); Opus packet/SILK implemented, full Opus
+  conformance pending. LC3plus and IAMF/OAR are not complete.
 - **Containers** — Matroska v4/WebM and ISOBMFF/CMAF implemented; MoQ planned.
 
 ## Containers, configuration, and operations
