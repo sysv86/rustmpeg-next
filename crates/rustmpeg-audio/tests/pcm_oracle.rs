@@ -73,7 +73,11 @@ fn input_bytes(format: PcmFormat, channels: u8) -> Vec<u8> {
                     scale - 2,
                     scale - 1,
                 ][index] as i32;
-                input.extend_from_slice(&value.to_le_bytes()[..format.bytes_per_sample()]);
+                if format.is_big_endian() {
+                    input.extend_from_slice(&value.to_be_bytes()[4 - format.bytes_per_sample()..]);
+                } else {
+                    input.extend_from_slice(&value.to_le_bytes()[..format.bytes_per_sample()]);
+                }
             }
         }
     }
@@ -87,6 +91,9 @@ fn all_raw_formats_match_ffmpeg() {
         (PcmFormat::S16Le, "s16le"),
         (PcmFormat::S24Le, "s24le"),
         (PcmFormat::S32Le, "s32le"),
+        (PcmFormat::S16Be, "s16be"),
+        (PcmFormat::S24Be, "s24be"),
+        (PcmFormat::S32Be, "s32be"),
         (PcmFormat::F32Le, "f32le"),
         (PcmFormat::F64Le, "f64le"),
     ];

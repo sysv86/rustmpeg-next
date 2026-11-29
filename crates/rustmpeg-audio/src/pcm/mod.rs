@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Raw linear PCM codecs (`pcm_s16le`, `pcm_s24le`, `pcm_s32le`, `pcm_f32le`,
-//! `pcm_f64le`).
+//! `pcm_f64le`, `pcm_s16be`, `pcm_s24be`, `pcm_s32be`).
 //!
 //! Integer formats decode to [`PcmFrame`] with native-width signed samples, so a
 //! 24-bit stream produces values in `-8388608..=8388607` rather than values
@@ -10,8 +10,8 @@
 //! The module also provides loss-preserving conversion helpers between the two
 //! representations ([`PcmFrame::to_float`] and [`FloatFrame::to_integer`]).
 //!
-//! Only the little-endian interleaved layouts are supported, matching the
-//! formats listed in the project codec matrix.
+//! Interleaved integer layouts support both byte orders, as required by IAMF
+//! section 3.13.4. Floating-point layouts are little-endian.
 
 use thiserror::Error;
 
@@ -33,6 +33,12 @@ pub enum PcmFormat {
     F32Le,
     /// IEEE 754 binary64 little-endian.
     F64Le,
+    /// Signed 16-bit big-endian.
+    S16Be,
+    /// Signed 24-bit big-endian.
+    S24Be,
+    /// Signed 32-bit big-endian.
+    S32Be,
 }
 
 impl PcmFormat {
@@ -40,9 +46,9 @@ impl PcmFormat {
     #[must_use]
     pub const fn bits_per_sample(self) -> u8 {
         match self {
-            Self::S16Le => 16,
-            Self::S24Le => 24,
-            Self::S32Le => 32,
+            Self::S16Le | Self::S16Be => 16,
+            Self::S24Le | Self::S24Be => 24,
+            Self::S32Le | Self::S32Be => 32,
             Self::F32Le => 32,
             Self::F64Le => 64,
         }
@@ -52,9 +58,9 @@ impl PcmFormat {
     #[must_use]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
-            Self::S16Le => 2,
-            Self::S24Le => 3,
-            Self::S32Le => 4,
+            Self::S16Le | Self::S16Be => 2,
+            Self::S24Le | Self::S24Be => 3,
+            Self::S32Le | Self::S32Be => 4,
             Self::F32Le => 4,
             Self::F64Le => 8,
         }
@@ -64,6 +70,12 @@ impl PcmFormat {
     #[must_use]
     pub const fn is_float(self) -> bool {
         matches!(self, Self::F32Le | Self::F64Le)
+    }
+
+    /// Returns `true` for big-endian integer layouts.
+    #[must_use]
+    pub const fn is_big_endian(self) -> bool {
+        matches!(self, Self::S16Be | Self::S24Be | Self::S32Be)
     }
 }
 
@@ -278,7 +290,7 @@ impl PcmData {
     }
 }
 
-/// Decodes a buffer of interleaved little-endian PCM.
+/// Decodes a buffer of interleaved PCM in the specified byte order.
 pub fn decode_pcm(bytes: &[u8], params: &PcmParams) -> Result<PcmData, PcmError> {
     params.validate()?;
     if bytes.len() > MAX_PCM_BYTES {
@@ -294,7 +306,12 @@ pub fn decode_pcm(bytes: &[u8], params: &PcmParams) -> Result<PcmData, PcmError>
     let samples = bytes.len() / block_align;
     let channels = usize::from(params.channels);
     match params.format {
-        PcmFormat::S16Le | PcmFormat::S24Le | PcmFormat::S32Le => {
+        PcmFormat::S16Le
+        | PcmFormat::S24Le
+        | PcmFormat::S32Le
+        | PcmFormat::S16Be
+        | PcmFormat::S24Be
+        | PcmFormat::S32Be => {
             let bytes_per_sample = params.format.bytes_per_sample();
             let mut planes = vec![Vec::with_capacity(samples); channels];
             for frame in bytes.chunks_exact(block_align) {
@@ -302,7 +319,12 @@ pub fn decode_pcm(bytes: &[u8], params: &PcmParams) -> Result<PcmData, PcmError>
                     let offset = channel * bytes_per_sample;
                     let mut value = 0i32;
                     for byte in 0..bytes_per_sample {
-                        value |= i32::from(frame[offset + byte]) << (8 * byte);
+                        let shift = if params.format.is_big_endian() {
+                            8 * (bytes_per_sample - 1 - byte)
+                        } else {
+                            8 * byte
+                        };
+                        value |= i32::from(frame[offset + byte]) << shift;
                     }
                     if bytes_per_sample < 4 {
                         let sign = 8 * bytes_per_sample as u32;
@@ -348,46 +370,14 @@ pub fn decode_pcm(bytes: &[u8], params: &PcmParams) -> Result<PcmData, PcmError>
     }
 }
 
-/// Encodes decoded PCM into an interleaved little-endian buffer.
+/// Encodes decoded PCM into an interleaved buffer in the specified byte order.
 ///
 /// Integer data can only be encoded into an integer format of the same bit
 /// depth; use [`PcmFrame::to_float`] or [`FloatFrame::to_integer`] to convert
 /// first.  Floating-point data can be encoded into either float format.
 pub fn encode_pcm(data: &PcmData, format: PcmFormat) -> Result<Vec<u8>, PcmError> {
     match data {
-        PcmData::Integer(frame) => {
-            if format.is_float() {
-                return Err(PcmError::Conversion(
-                    "integer PCM requires an integer format",
-                ));
-            }
-            if frame.bits_per_sample != format.bits_per_sample() {
-                return Err(PcmError::Conversion(
-                    "integer PCM bit depth does not match the output format",
-                ));
-            }
-            validate_integer_frame(frame)?;
-            let channels = usize::from(frame.channels);
-            let samples = frame.block_size();
-            let bytes_per_sample = format.bytes_per_sample();
-            if samples
-                .saturating_mul(channels)
-                .saturating_mul(bytes_per_sample)
-                > MAX_PCM_BYTES
-            {
-                return Err(PcmError::LimitExceeded);
-            }
-            let mut out = Vec::with_capacity(samples * channels * bytes_per_sample);
-            for index in 0..samples {
-                for plane in &frame.planes {
-                    let sample = plane[index];
-                    for byte in 0..bytes_per_sample {
-                        out.push((sample >> (8 * byte)) as u8);
-                    }
-                }
-            }
-            Ok(out)
-        }
+        PcmData::Integer(frame) => encode_integer_pcm(frame, format),
         PcmData::Float(frame) => {
             if !format.is_float() {
                 return Err(PcmError::Conversion(
@@ -417,6 +407,46 @@ pub fn encode_pcm(data: &PcmData, format: PcmFormat) -> Result<Vec<u8>, PcmError
             Ok(out)
         }
     }
+}
+
+/// Encodes borrowed integer PCM without cloning its planes.
+pub(crate) fn encode_integer_pcm(frame: &PcmFrame, format: PcmFormat) -> Result<Vec<u8>, PcmError> {
+    if format.is_float() {
+        return Err(PcmError::Conversion(
+            "integer PCM requires an integer format",
+        ));
+    }
+    if frame.bits_per_sample != format.bits_per_sample() {
+        return Err(PcmError::Conversion(
+            "integer PCM bit depth does not match the output format",
+        ));
+    }
+    validate_integer_frame(frame)?;
+    let channels = usize::from(frame.channels);
+    let samples = frame.block_size();
+    let bytes_per_sample = format.bytes_per_sample();
+    if samples
+        .saturating_mul(channels)
+        .saturating_mul(bytes_per_sample)
+        > MAX_PCM_BYTES
+    {
+        return Err(PcmError::LimitExceeded);
+    }
+    let mut out = Vec::with_capacity(samples * channels * bytes_per_sample);
+    for index in 0..samples {
+        for plane in &frame.planes {
+            let sample = plane[index];
+            for byte in 0..bytes_per_sample {
+                let shift = if format.is_big_endian() {
+                    8 * (bytes_per_sample - 1 - byte)
+                } else {
+                    8 * byte
+                };
+                out.push((sample >> shift) as u8);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

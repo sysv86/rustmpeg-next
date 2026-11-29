@@ -11,6 +11,7 @@
 
 pub mod flac;
 mod frame;
+pub mod iamf;
 pub mod lc3;
 pub mod opus;
 pub mod pcm;
