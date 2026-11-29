@@ -29,6 +29,9 @@ pub enum ObuError {
     /// This codec configuration cannot be dispatched to LPCM.
     #[error("unsupported IAMF codec identifier {0:?}")]
     UnsupportedCodec([u8; 4]),
+    /// Audio element uses a feature outside the supported subset.
+    #[error("unsupported IAMF audio element: {0}")]
+    UnsupportedElement(&'static str),
     /// Invalid LPCM configuration or samples.
     #[error(transparent)]
     Pcm(#[from] PcmError),

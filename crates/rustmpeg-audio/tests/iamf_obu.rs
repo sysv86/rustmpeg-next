@@ -4,6 +4,7 @@
 use rustmpeg_audio::iamf::obu::{
     AudioFrame, MAX_OBU_BYTES, Obu, ObuError, ObuType, Trim, TypeFlag, read_leb128,
 };
+use rustmpeg_audio::iamf::{element::AudioElement, sequence::LpcmSequenceDecoder};
 
 fn leb(mut value: u32) -> Vec<u8> {
     let mut out = Vec::new();
@@ -31,6 +32,99 @@ fn descriptor(id: u32, samples: u32, depth: u8, little: bool, rate: u32) -> Vec<
     body.extend([0, 0, u8::from(little), depth]);
     body.extend(rate.to_be_bytes());
     obu(0, &body)
+}
+
+fn element(id: u32, config: u32, streams: &[u32], layout: u8, coupled: u8) -> Vec<u8> {
+    let mut body = leb(id);
+    body.push(0);
+    body.extend(leb(config));
+    body.extend(leb(streams.len() as u32));
+    for &stream in streams {
+        body.extend(leb(stream));
+    }
+    body.extend([0, 0x20, layout << 4, streams.len() as u8, coupled]);
+    obu(8, &body)
+}
+
+#[test]
+fn base_channel_elements_validate_coupled_stream_counts() {
+    let expected = [
+        (0, 1),
+        (1, 0),
+        (2, 2),
+        (3, 2),
+        (4, 2),
+        (3, 2),
+        (4, 2),
+        (5, 2),
+        (2, 2),
+        (1, 0),
+    ];
+    for (layout, (coupled, mono)) in expected.into_iter().enumerate() {
+        let ids: Vec<u32> = (100..100 + coupled + mono).collect();
+        let data = element(42, 7, &ids, layout as u8, coupled as u8);
+        let parsed = AudioElement::parse(Obu::parse(&data).unwrap().0).unwrap();
+        assert_eq!(parsed.id, 42);
+        assert_eq!(parsed.codec_config_id, 7);
+        assert_eq!(parsed.substreams().len(), ids.len());
+        for (index, substream) in parsed.substreams().iter().enumerate() {
+            assert_eq!(substream.id, ids[index]);
+            assert_eq!(
+                substream.channels,
+                if index < coupled as usize { 2 } else { 1 }
+            );
+        }
+        let wrong = element(42, 7, &ids, layout as u8, (coupled + 1) as u8);
+        assert!(AudioElement::parse(Obu::parse(&wrong).unwrap().0).is_err());
+        let body = Obu::parse(&data).unwrap().0.payload();
+        for length in 0..body.len() {
+            assert!(AudioElement::parse(Obu::parse(&obu(8, &body[..length])).unwrap().0).is_err());
+        }
+    }
+    let duplicate = element(42, 7, &[1, 1, 2, 3], 2, 2);
+    assert!(AudioElement::parse(Obu::parse(&duplicate).unwrap().0).is_err());
+}
+
+#[test]
+fn sequence_routes_by_id_and_counts_samples_transactionally() {
+    let mut decoder = LpcmSequenceDecoder::new();
+    let push = |decoder: &mut LpcmSequenceDecoder, bytes: &[u8]| {
+        decoder.push(Obu::parse(bytes).unwrap().0)
+    };
+    let cfg = descriptor(7, 2, 16, true, 48000);
+    let stereo = element(1, 7, &[18], 1, 1);
+    let mono = element(2, 7, &[3], 0, 0);
+    assert!(push(&mut decoder, &cfg).is_err());
+    push(&mut decoder, &obu(0xf8, b"iamf\x00\x00")).unwrap();
+    assert!(push(&mut decoder, &stereo).is_err());
+    push(&mut decoder, &cfg).unwrap();
+    assert!(push(&mut decoder, &cfg).is_err());
+    push(&mut decoder, &stereo).unwrap();
+    assert!(push(&mut decoder, &element(99, 7, &[18], 0, 0)).is_err());
+    push(&mut decoder, &mono).unwrap();
+    assert!(push(&mut decoder, &obu(0x28, &[19, 0, 0])).is_err());
+    let a = push(&mut decoder, &obu(0x28, &[18, 1, 0, 2, 0, 3, 0, 4, 0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!((a.element_id, a.substream_id), (1, 18));
+    assert_eq!(a.frame.planes, [vec![1, 3], vec![2, 4]]);
+    assert_eq!((a.frame.frame_number, a.frame.sample_number), (0, 0));
+    let b = push(&mut decoder, &obu(9 << 3, &[5, 0, 6, 0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!((b.element_id, b.substream_id), (2, 3));
+    assert_eq!(b.frame.planes, [vec![5, 6]]);
+    assert_eq!(b.frame.sample_number, 0);
+    assert!(push(&mut decoder, &obu(0x28, &[18, 0])).is_err());
+    let c = push(
+        &mut decoder,
+        &obu(0x2a, &[0, 1, 18, 7, 0, 8, 0, 9, 0, 10, 0]),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(c.frame.planes, [vec![9], vec![10]]);
+    assert_eq!((c.frame.frame_number, c.frame.sample_number), (1, 3));
+    assert!(push(&mut decoder, &element(3, 7, &[4], 0, 0)).is_err());
 }
 
 #[test]
@@ -472,9 +566,26 @@ fn ffmpeg_generated_iamf_pcm_matches_source_and_external_decoder() {
                     let mut sequence = 0;
                     let mut frames = 0;
                     let mut actual = Vec::new();
+                    let mut linked_decoder = LpcmSequenceDecoder::new();
+                    let mut linked_frames = 0;
+                    let mut linked_samples = Vec::new();
                     while !bytes.is_empty() {
                         let (obu, remainder) = Obu::parse(bytes).unwrap();
                         bytes = remainder;
+                        if let Some(linked) = linked_decoder.push(obu).unwrap() {
+                            assert_eq!(linked.frame.channels, channels);
+                            assert_eq!(linked.frame.frame_number, linked_frames as u64);
+                            assert_eq!(
+                                linked.frame.sample_number,
+                                (linked_frames * SAMPLES) as u64
+                            );
+                            for sample in 0..linked.frame.block_size() {
+                                for plane in &linked.frame.planes {
+                                    linked_samples.push(plane[sample]);
+                                }
+                            }
+                            linked_frames += 1;
+                        }
                         match obu.obu_type() {
                             ObuType::SequenceHeader => {
                                 obu.sequence_header().unwrap();
@@ -507,6 +618,8 @@ fn ffmpeg_generated_iamf_pcm_matches_source_and_external_decoder() {
                     }
                     assert_eq!(sequence, 1);
                     assert_eq!(frames, FRAMES);
+                    assert_eq!(linked_frames, FRAMES);
+                    assert_eq!(linked_samples, values, "linked {format} {rate} {channels}");
                     assert_eq!(actual, values, "{format} {rate} {channels}");
                     cases += 1;
                 }

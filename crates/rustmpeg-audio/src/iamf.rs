@@ -3,10 +3,13 @@
 //!
 //! This module handles the `ipcm` decoder configuration and frame payloads.
 //! The [`obu`] module handles OBU framing and the LPCM descriptor and frame
-//! subset. Audio elements, mix presentations and spatial rendering are not
-//! implemented. The caller supplies the decoded channel count.
+//! subset. [`element`] and [`sequence`] resolve the supported single-layer
+//! channel elements and their native LPCM substreams. Mix presentations and
+//! spatial rendering are not implemented.
 
+pub mod element;
 pub mod obu;
+pub mod sequence;
 
 use crate::{PcmData, PcmError, PcmFormat, PcmFrame, PcmParams, decode_pcm};
 
