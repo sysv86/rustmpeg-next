@@ -3266,6 +3266,36 @@ fn affine_params_from_amvp(
     }
 }
 
+/// Uni-prediction GPM candidates derived from the regular Merge list
+/// (`PU::getGeoMergeCandidates`, VTM `UnitTools.cpp:4412-4508`).
+fn derive_gpm_candidates(
+    list: &[super::inter::InterMergeCand],
+) -> Vec<super::inter::InterMergeCand> {
+    let mut out = Vec::with_capacity(list.len().min(6));
+    for (i, src) in list.iter().enumerate() {
+        if out.len() >= 6 {
+            break;
+        }
+        let parity = i & 1;
+        let list_idx = if src.inter_dir & (1 << parity) != 0 {
+            parity
+        } else if src.inter_dir & (1 << (1 - parity)) != 0 {
+            1 - parity
+        } else {
+            continue;
+        };
+        let mut c = super::inter::InterMergeCand {
+            inter_dir: 1 << list_idx,
+            mv_field: [super::inter::MvField::default(); 2],
+            bcw_idx: super::inter::BCW_DEFAULT,
+            use_alt_hpel_if: src.use_alt_hpel_if,
+        };
+        c.mv_field[list_idx] = src.mv_field[list_idx];
+        out.push(c);
+    }
+    out
+}
+
 /// Resolve the motion vector(s) of an inter coding unit, run motion
 /// compensation into `pred_{y,u,v}` and reconstruct the residual on top.
 fn reconstruct_inter_cu(
@@ -3363,22 +3393,23 @@ fn reconstruct_inter_cu(
         let hmvp = g.hmvp.clone();
         let col = merge_tmvp(g, node, is_b);
         let list = derive_merge_list(g, node, &hmvp, col, is_b);
-        let pick = |idx: u8| {
-            list.get(usize::from(idx)).copied().unwrap_or_else(|| {
-                *list
-                    .first()
-                    .unwrap_or(&super::inter::InterMergeCand::default())
-            })
-        };
-        let c0 = pick(cu.geo_cand[0]);
-        let c1 = pick(cu.geo_cand[1]);
+        let gpm = derive_gpm_candidates(&list);
+        let fallback = || super::inter::InterMergeCand::default();
+        let c0 = gpm
+            .get(usize::from(cu.geo_cand[0]))
+            .copied()
+            .unwrap_or_else(fallback);
+        let c1 = gpm
+            .get(usize::from(cu.geo_cand[1]))
+            .copied()
+            .unwrap_or_else(fallback);
         let (y0, u0, v0) = mc_block(g, node, &c0, false, false)?;
         let (y1, u1, v1) = mc_block(g, node, &c1, false, false)?;
         let (cw, ch) = (node.w / 2, node.h / 2);
         let py =
-            super::inter::predict_gpm_block(&y0, &y1, node.w, node.h, cu.geo_split_dir, true, 1, 1);
-        let pcb = super::inter::predict_gpm_block(&u0, &u1, cw, ch, cu.geo_split_dir, false, 2, 2);
-        let pcr = super::inter::predict_gpm_block(&v0, &v1, cw, ch, cu.geo_split_dir, false, 2, 2);
+            super::inter::predict_gpm_block(&y0, &y1, node.w, node.h, cu.geo_split_dir, true, 0, 0);
+        let pcb = super::inter::predict_gpm_block(&u0, &u1, cw, ch, cu.geo_split_dir, false, 1, 1);
+        let pcr = super::inter::predict_gpm_block(&v0, &v1, cw, ch, cu.geo_split_dir, false, 1, 1);
         let cand = c0;
         write_prediction(g, node, &py, &pcb, &pcr);
         g.set_lcell_inter(

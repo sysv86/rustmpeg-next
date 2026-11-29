@@ -127,6 +127,14 @@ pub const BILINEAR_FILTER_PREC4: [[i32; 2]; 16] = [
 /// The corresponding L0 weight is `8 - BCW_WEIGHTS[bcw_idx]`.
 pub const BCW_WEIGHTS: [i32; 5] = [-2, 3, 4, 5, 10];
 
+/// GPM weight-mask mirror modes (`g_angle2mirror`, `Rom.cpp:712`).
+const GEO_NUM_ANGLES_DIV4: usize = 8;
+
+/// GPM weight-mask mirror modes (`g_angle2mirror`, `Rom.cpp:712`).
+const GEO_ANGLE_TO_MIRROR: [u8; 32] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2,
+];
+
 /// Geometric Partitioning Mode (GPM) displacement lookup table `g_dis[32]` (`Rom.cpp:710-711`).
 pub const GEO_DIS: [i32; 32] = [
     8, 8, 8, 8, 4, 4, 2, 1, 0, -1, -2, -4, -4, -8, -8, -8, -8, -8, -8, -8, -4, -4, -2, -1, 0, 1, 2,
@@ -1676,53 +1684,57 @@ pub fn predict_gpm_block(
     w: usize,
     h: usize,
     split_dir: u8,
-    is_luma: bool,
+    _is_luma: bool,
     scale_x: usize,
     scale_y: usize,
 ) -> Vec<i32> {
-    let table = derive_gpm_params_table();
-    let param = table[(split_dir as usize) & 63];
-    let angle = param.angle_idx as usize;
-    let distance = param.distance_idx as i32;
-
-    let luma_w = (w << scale_x) as i32;
-    let luma_h = (h << scale_y) as i32;
-
-    let mut offset_x = -(luma_w >> 1);
-    let mut offset_y = -(luma_h >> 1);
+    // Reproduce VTM's GPM weights (`initGeoTemplate` builds one mask per
+    // angle2mask value using the first angle 0..8 that maps to it, and
+    // `xWeightedGeoBlk` mirrors/translates that mask for the split's angle).
+    const MASK: i32 = 112; // GEO_WEIGHT_MASK_SIZE for GEO_MAX_CU_SIZE = 64
+    const MAX_CU: i32 = 64;
+    const MASK_OFFSET: i32 = (2 * MAX_CU - MASK) >> 1;
+    let param = derive_gpm_params_table()[usize::from(split_dir) & 63];
+    let angle = i32::from(param.angle_idx);
+    let distance = i32::from(param.distance_idx);
+    let mask_id = GEO_ANGLE_TO_MASK[angle as usize];
+    let base_angle = (0..=(GEO_NUM_ANGLES_DIV4))
+        .find(|a| GEO_ANGLE_TO_MASK[*a] == mask_id)
+        .unwrap_or(0);
+    let base_dx = base_angle;
+    let base_dy = (base_angle + 8) % 32;
+    let rho = GEO_DIS[base_dx] * 2 * MAX_CU + GEO_DIS[base_dy] * 2 * MAX_CU;
+    let (luma_w, luma_h) = ((w << scale_x) as i32, (h << scale_y) as i32);
+    let mut off_x = (MASK - luma_w) >> 1;
+    let mut off_y = (MASK - luma_h) >> 1;
     if distance > 0 {
-        let angle_mod = angle % 16;
-        if angle_mod == 8 || (angle_mod != 0 && luma_h >= luma_w) {
+        let am = angle % 16;
+        if am == 8 || (am != 0 && luma_h >= luma_w) {
             let d = (distance * luma_h) >> 3;
-            offset_y += if angle < 16 { d } else { -d };
+            off_y += if angle < 16 { d } else { -d };
         } else {
             let d = (distance * luma_w) >> 3;
-            offset_x += if angle < 16 { d } else { -d };
+            off_x += if angle < 16 { d } else { -d };
         }
     }
-
-    let dist_x = angle;
-    let dist_y = (dist_x + 8) % 32;
+    let mirror = GEO_ANGLE_TO_MIRROR[angle as usize];
     let mut out = vec![0i32; w * h];
-    let step_x = 1i32 << scale_x;
-    let step_y = 1i32 << scale_y;
-
     for y in 0..h {
-        let ly = (y as i32) * step_y;
-        let lookup_y = (((ly + offset_y) << 1) + 1) * GEO_DIS[dist_y];
         for x in 0..w {
-            let lx = (x as i32) * step_x;
-            let sx_i = ((lx + offset_x) << 1) + 1;
-            let weight_idx = sx_i * GEO_DIS[dist_x] + lookup_y;
+            let sx = x as i32 * (1i32 << scale_x);
+            let sy = y as i32 * (1i32 << scale_y);
+            let (mx, my) = match mirror {
+                2 => (off_x + sx, MASK - 1 - off_y - sy),
+                1 => (MASK - 1 - off_x - sx, off_y + sy),
+                _ => (off_x + sx, off_y + sy),
+            };
+            let sx_i = ((mx + MASK_OFFSET) << 1) + 1;
+            let lookup_y = (((my + MASK_OFFSET) << 1) + 1) * GEO_DIS[base_dy];
+            let weight_idx = sx_i * GEO_DIS[base_dx] + lookup_y - rho;
             let w0 = ((32 + weight_idx + 4) >> 3).clamp(0, 8);
             let w1 = 8 - w0;
-            let p0 = pred0[y * w + x];
-            let p1 = pred1[y * w + x];
-            if is_luma {
-                out[y * w + x] = ((w0 * p0 + w1 * p1 + 4) >> 3).clamp(0, 255);
-            } else {
-                out[y * w + x] = ((w0 * p0 + w1 * p1 + 4) >> 3).clamp(0, 255);
-            }
+            out[y * w + x] =
+                ((w0 * pred0[y * w + x] + w1 * pred1[y * w + x] + 4) >> 3).clamp(0, 255);
         }
     }
     out
