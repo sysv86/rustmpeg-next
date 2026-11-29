@@ -1345,6 +1345,151 @@ pub fn apply_bdof_luma(pred0: &[i32], pred1: &[i32], w: usize, h: usize) -> Vec<
     }
     dst
 }
+/// BDOF kernel with VTM raw-reference one-pixel border samples.
+pub fn apply_bdof_luma_ext_neigh(
+    pred0: &[i32],
+    pred1: &[i32],
+    ext0: &[i32],
+    ext1: &[i32],
+    w: usize,
+    h: usize,
+) -> Vec<i32> {
+    let ext_w = w + 2;
+    let ext_h = h + 2;
+    let pad_buf = |src: &[i32], ext: Option<&[i32]>| -> Vec<i32> {
+        let mut p = vec![0i32; ext_w * ext_h];
+        for y in 0..h {
+            let sy = y + 1;
+            p[sy * ext_w] = ext.map_or(src[y * w], |e| e[sy * ext_w]);
+            for x in 0..w {
+                p[sy * ext_w + x + 1] = src[y * w + x];
+            }
+            p[sy * ext_w + w + 1] = ext.map_or(src[y * w + w - 1], |e| e[sy * ext_w + w + 1]);
+        }
+        for x in 0..ext_w {
+            let rep_top = if x == 0 {
+                src[0]
+            } else if x <= w {
+                src[x - 1]
+            } else {
+                src[w - 1]
+            };
+            p[x] = ext.map_or(rep_top, |e| e[x]);
+            let rep_bot = if x == 0 {
+                src[(h - 1) * w]
+            } else if x <= w {
+                src[(h - 1) * w + x - 1]
+            } else {
+                src[(h - 1) * w + w - 1]
+            };
+            p[(h + 1) * ext_w + x] = ext.map_or(rep_bot, |e| e[(h + 1) * ext_w + x]);
+        }
+        p
+    };
+    let p0 = pad_buf(pred0, None);
+    let p1 = pad_buf(pred1, None);
+    let g0 = pad_buf(pred0, Some(ext0));
+    let g1 = pad_buf(pred1, Some(ext1));
+
+    let compute_grads = |p: &[i32]| -> (Vec<i32>, Vec<i32>) {
+        let mut gx = vec![0i32; ext_w * ext_h];
+        let mut gy = vec![0i32; ext_w * ext_h];
+        for y in 1..=h {
+            for x in 1..=w {
+                let idx = y * ext_w + x;
+                gx[idx] = (p[idx + 1] >> 6) - (p[idx - 1] >> 6);
+                gy[idx] = (p[idx + ext_w] >> 6) - (p[idx - ext_w] >> 6);
+            }
+            gx[y * ext_w] = gx[y * ext_w + 1];
+            gx[y * ext_w + w + 1] = gx[y * ext_w + w];
+            gy[y * ext_w] = gy[y * ext_w + 1];
+            gy[y * ext_w + w + 1] = gy[y * ext_w + w];
+        }
+        for x in 0..ext_w {
+            gx[x] = gx[ext_w + x];
+            gx[(h + 1) * ext_w + x] = gx[h * ext_w + x];
+            gy[x] = gy[ext_w + x];
+            gy[(h + 1) * ext_w + x] = gy[h * ext_w + x];
+        }
+        (gx, gy)
+    };
+
+    let (gx0, gy0) = compute_grads(&g0);
+    let (gx1, gy1) = compute_grads(&g1);
+
+    let head_room = IF_INTERNAL_PREC - 8; // 6
+    let shift_num = head_room + 1; // 7
+    let offset = (1i32 << (shift_num - 1)) + 2 * IF_INTERNAL_OFFS;
+    let limit = 15i32;
+
+    let mut dst = vec![0i32; w * h];
+    for yu in 0..(h >> 2) {
+        for xu in 0..(w >> 2) {
+            let mut sum_abs_gx = 0i32;
+            let mut sum_abs_gy = 0i32;
+            let mut sum_dix = 0i32;
+            let mut sum_diy = 0i32;
+            let mut sum_sign_gy_gx = 0i32;
+
+            for dy in 0..6 {
+                let py = yu * 4 + dy;
+                for dx in 0..6 {
+                    let px = xu * 4 + dx;
+                    let idx = py * ext_w + px;
+                    let tmp_gx = (gx0[idx] + gx1[idx]) >> 1;
+                    let tmp_gy = (gy0[idx] + gy1[idx]) >> 1;
+                    let tmp_di = (p1[idx] >> 4) - (p0[idx] >> 4);
+                    sum_abs_gx += tmp_gx.abs();
+                    sum_abs_gy += tmp_gy.abs();
+                    sum_dix += if tmp_gx < 0 {
+                        -tmp_di
+                    } else if tmp_gx == 0 {
+                        0
+                    } else {
+                        tmp_di
+                    };
+                    sum_diy += if tmp_gy < 0 {
+                        -tmp_di
+                    } else if tmp_gy == 0 {
+                        0
+                    } else {
+                        tmp_di
+                    };
+                    sum_sign_gy_gx += if tmp_gy < 0 {
+                        -tmp_gx
+                    } else if tmp_gy == 0 {
+                        0
+                    } else {
+                        tmp_gx
+                    };
+                }
+            }
+
+            let tmpx = if sum_abs_gx == 0 {
+                0
+            } else {
+                right_shift_msb(4 * sum_dix, sum_abs_gx).clamp(-limit, limit)
+            };
+            let tmp_data = (sum_sign_gy_gx * tmpx) >> 1;
+            let tmpy = if sum_abs_gy == 0 {
+                0
+            } else {
+                right_shift_msb(4 * sum_diy - tmp_data, sum_abs_gy).clamp(-limit, limit)
+            };
+
+            for dy in 0..4 {
+                let y = yu * 4 + dy;
+                for dx in 0..4 {
+                    let x = xu * 4 + dx;
+                    let idx = (y + 1) * ext_w + (x + 1);
+                    let b = tmpx * (gx0[idx] - gx1[idx]) + tmpy * (gy0[idx] - gy1[idx]);
+                    dst[y * w + x] = ((p0[idx] + p1[idx] + b + offset) >> shift_num).clamp(0, 255);
+                }
+            }
+        }
+    }
+    dst
+}
 
 fn dmvr_subpel_1d(s0: i64, s1: i64, s2: i64) -> i32 {
     let den = s1 + s2 - 2 * s0;
@@ -1771,6 +1916,22 @@ pub fn predict_inter_pu(
 
         let sym_poc = (curr_poc - r0.poc) == -(curr_poc - r1.poc);
 
+        if f0.is_valid() && f1.is_valid() && r0.poc == r1.poc && f0.mv == f1.mv {
+            let py = interpolate_luma_block(
+                &r0.y,
+                bx as isize,
+                by as isize,
+                w,
+                h,
+                f0.mv,
+                false,
+                cand.use_alt_hpel_if,
+                false,
+            );
+            let u0 = interpolate_chroma_block_420(&r0.u, cx, cy, cw, ch, f0.mv, false);
+            let v0 = interpolate_chroma_block_420(&r0.v, cx, cy, cw, ch, f0.mv, false);
+            return (py, u0, v0);
+        }
         let (mv0, mv1) = if enable_dmvr
             && sym_poc
             && cand.bcw_idx == BCW_DEFAULT
@@ -1812,13 +1973,45 @@ pub fn predict_inter_pu(
         let pred_y = if enable_bdof
             && sym_poc
             && cand.bcw_idx == BCW_DEFAULT
+            && !r0.is_long_term
+            && !r1.is_long_term
             && w >= 8
             && h >= 8
             && w <= 16
             && h <= 16
             && w * h >= 128
         {
-            apply_bdof_luma(&y0, &y1, w, h)
+            {
+                let border = |plane: &Plane, mv: Mv| -> Vec<i32> {
+                    let ew = w + 2;
+                    let eh = h + 2;
+                    let mut ext = vec![0i32; ew * eh];
+                    let fx = (mv.hor >> 4) as isize;
+                    let fy = (mv.ver >> 4) as isize;
+                    let xo = isize::from((mv.hor & 15) < 8);
+                    let yo = isize::from((mv.ver & 15) < 8);
+                    let raw = |px: isize, py: isize| {
+                        (sample_clamped(plane, px, py) << 6) - IF_INTERNAL_OFFS
+                    };
+                    for i in 0..ew {
+                        ext[i] = raw(bx as isize + fx - xo + i as isize, by as isize + fy - yo);
+                        ext[(eh - 1) * ew + i] = raw(
+                            bx as isize + fx - xo + i as isize,
+                            by as isize + fy + (h + 1) as isize - yo,
+                        );
+                    }
+                    for r in 0..h {
+                        let row = (r + 1) * ew;
+                        let py = by as isize + fy + 1 - yo + r as isize;
+                        ext[row] = raw(bx as isize + fx - xo, py);
+                        ext[row + ew - 1] = raw(bx as isize + fx - xo + (ew - 1) as isize, py);
+                    }
+                    ext
+                };
+                let e0 = border(&r0.y, mv0);
+                let e1 = border(&r1.y, mv1);
+                apply_bdof_luma_ext_neigh(&y0, &y1, &e0, &e1, w, h)
+            }
         } else {
             weighted_average_bi(&y0, &y1, cand.bcw_idx)
         };

@@ -3657,7 +3657,12 @@ fn reconstruct_inter_cu(
     // Motion compensation (`InterPrediction::motionCompensation`).
     // VTM `xPredInterBi`: BDOF is disabled for symmetric MVD CUs
     // (`!pu.cu->smvdMode`), even when the POC/ref setup is symmetric.
-    let bdof = g.sps.bdof_enabled && !g.ph.bdof_disabled && cu.smvd == 0;
+    let bdof = g.sps.bdof_enabled
+        && !g.ph.bdof_disabled
+        && cu.smvd == 0
+        && !cu.affine
+        && !cu.ciip
+        && !cu.mmvd;
     let dmvr = g.sps.dmvr_enabled && !g.ph.dmvr_disabled && cu.merge;
     let (py, pcb, pcr) = mc_block(g, node, &cand, bdof, dmvr)?;
     write_prediction(g, node, &py, &pcb, &pcr);
