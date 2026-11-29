@@ -106,7 +106,12 @@ yet meet the standard's complete conformance requirements.
 
 ## Wave 3 — CELT (foundations implemented)
 
-Goal: decode CELT-only packets. PVQ, partial allocation and energy arithmetic, and reference IMDCT/overlap-add are implemented; packet-level decoding is not yet available.
+Goal: decode CELT-only packets. Header and coarse-energy entropy, TF/spread,
+allocation controls, caller-resolved partition validation, PVQ/shape helpers,
+and fast IMDCT/overlap-add are implemented. The bounded oracle checks in
+[AUDIO-STATUS.md](AUDIO-STATUS.md) verify 879 packet final ranges; they do not
+establish general CELT waveform conformance. Exact skip/fine allocation,
+recursive shape entropy and full packet synthesis remain unfinished.
 
 Deliverables:
 
@@ -147,4 +152,5 @@ range state matches.
   `NOTICE`.
 - Test vectors: official Opus test vectors are used only as data; their source
   and license are recorded with the fixtures.
-- No C/C++ toolchain, no FFI, no `unsafe`.
+- No C/C++ toolchain, FFI or `unsafe` in the Rust codec. Optional external
+verification uses the installed libopus public API in a separate Python process.

@@ -9,8 +9,8 @@ verified implementation scopes separately from remaining standards coverage.
 | LPCM | Stable beta for supported interleaved formats | 128 byte-exact external comparisons |
 | Bluetooth LC3 | Stable beta for the measured interoperability scope | 1,920 bidirectional comparison cases; official encoder qualification pending |
 | Opus | In development | Pure SILK decoder: 30/30 RFC 8251 waveform comparisons; experimental NB encoder and CELT primitives; full Opus pending |
-| LC3plus | Planned | Separate ETSI codec extensions are not implemented |
-| IAMF/OAR | Partial | Bounded OBU framing, linked LPCM descriptors and native substream decoding; no complete immersive presentation renderer |
+| LC3plus | Partial primitives | HR spectral refinement and normal 2.5/5 ms TNS/transform geometry; no complete frame codec |
+| IAMF/OAR | Partial | Bounded OBU framing, linked LPCM/FLAC descriptors and native lossless substream decoding; no complete immersive presentation renderer |
 
 Stable beta here refers to the specified implementation scope and measured
 interoperability, not formal certification or full coverage of each standard.
@@ -49,7 +49,7 @@ The 44.1 kHz mode uses the 48 kHz codec configuration as specified in LC3
 sections 2.4 and 3.2.2 (360/480 samples per frame, with actual playback duration
 determined by the 44.1 kHz sample clock). A malformed stereo channel no longer
 advances the synthesis history of the other channel. Basic decoder packet-loss
-concealment is implemented; LC3plus extensions are not.
+concealment is implemented; full LC3plus frame modes are not.
 
 ```sh
 cargo build -p rustmpeg-audio --release --example lc3_encode --example lc3_decode
@@ -79,6 +79,20 @@ Neither was available in the verification environment. No official encoder
 ODG or SIG certification claim is made. Native 32-bit PCM, more than two
 channels per API instance, and LC3plus high-resolution and short-frame modes
 remain outside the verified scope.
+
+## LC3plus
+
+ETSI TS 103 634 V1.6.1 §5.8.2 high-resolution spectral quantization,
+residual candidate budget, twenty-pass residual refinement and noise seed
+are implemented as separate primitives. Normal 2.5/5 ms geometry and
+TNS lattice analysis/synthesis follow §§5.2.4, 5.3.9 and 5.4.6. Twelve
+focused tests include 720 valid TNS roundtrips and independent LPC
+convolution and binary refinement comparisons.
+
+No LC3plus frame configuration is enabled. Exact optimized MDCT windows
+and band limits require normative numeric data; short-mode SNS, TNS
+analysis/entropy, spectral coding, gain, LTPF, PLC and HR packing/synthesis
+remain unfinished. This is not a complete LC3plus encoder or decoder.
 
 ## Opus
 
@@ -119,8 +133,13 @@ Small budgets may reject inputs instead of silently degrading the stream.
 
 ```sh
 cargo run --release -p rustmpeg-audio --example opus_silk_encode -- input.s16le output.bit 60
-opus_demo -d 8000 1 output.bit output.raw
+python3 scripts/check-opus-silk-encoder.py
 ```
+
+The external encoder gate uses the installed libopus public decoder API in a
+separate Python process to verify sample counts and actual final ranges. It
+passes all 18 generated cases (900 packet ranges). No reference library is
+linked into the Rust codec.
 
 Passing entropy/framing fixtures alone is not proof of waveform conformance.
 Full Opus stable beta requires the RFC 6716 section 6 quality and final-range
@@ -131,14 +150,21 @@ integer, and raw-bit coding with transactional budget validation. Tests check
 known short bitstreams, exhaustive small intervals, raw-tail overlap, and
 randomized range-state agreement. This primitive is not an audio encoder.
 
-CELT primitives implement signed-L1 PVQ cardinality and unranking, fine/final
-energy refinement, coarse prediction with caller-supplied models, partial
-allocation arithmetic, direct IMDCT, low-overlap synthesis, and de-emphasis.
-Twelve tests include independent cardinality and transform checks. The complete
-entropy models, bit allocation, band processing, stereo and transient handling,
-packet decoding and hybrid mode are still missing.
+CELT primitives implement header flags, coarse/fine/final energy,
+TF/spread syntax, static and dynamic allocation controls, caller-resolved
+partition validation, signed-L1 PVQ, shape transforms and spreading, folding,
+anti-collapse and stereo helpers, mixed-radix IMDCT and overlap-add.
+The normative numeric data is isolated with RFC 6716 Appendix A provenance.
 
-## IAMF LPCM
+Bounded packet-level evidence: 77 exact silent final ranges from official
+RFC 8251 CELT vectors and 802 generated two-byte narrowband payloads (401
+silent, 401 active). Another 18,678 official non-silent prefixes traversed
+without error; their final ranges were not verified. Complete skip/fine
+allocation, general recursive shape entropy, pitch postfilter, packet
+synthesis and hybrid decoding are still missing. The primitives are not a
+complete packet decoder and no CELT waveform-conformance claim is made.
+
+## IAMF lossless
 
 The `iamf::IamfLpcmConfig` adapter implements the six-byte `ipcm` codec-specific
 configuration and mono/stereo frame payload format from the IAMF specification
@@ -152,8 +178,17 @@ from the declared layout and maintains independent frame/sample counters.
 FFmpeg n9.1 generated 60 mono/stereo IAMF configurations (five rates, three
 integer depths, both byte orders and two channel counts); all 180 decoded
 frames match the source PCM exactly, including descriptor-linked decoding.
-Scalable/expanded, scene/object elements, presentation rendering and full
-sequence/profile conformance remain unimplemented.
+The FLAC adapter additionally parses codec metadata per §3.13.3 and decodes
+one complete independent FLAC frame per OBU with both CRCs and descriptor
+constraints checked. The linked `LosslessSequenceDecoder` routes LPCM and
+FLAC substreams; the previous `LpcmSequenceDecoder` name remains an alias.
+FFmpeg n9.1 generated 66 mono/stereo FLAC configurations (11 standard rates,
+three integer depths, including experimental 32-bit FLAC); all 198 frames
+match the original samples and the external decoder exactly. The supported
+FLAC subset requires independent channel assignments as specified by IAMF.
+
+Scalable/expanded, scene/object elements, Opus substreams, presentation
+rendering and full sequence/profile conformance remain unimplemented.
 
 ```sh
 cargo test -p rustmpeg-audio --test iamf_obu -- --ignored --nocapture
@@ -164,9 +199,10 @@ cargo test -p rustmpeg-audio --test iamf_obu -- --ignored --nocapture
 - [FLAC, RFC 9639](https://www.rfc-editor.org/rfc/rfc9639)
 - [Opus, RFC 6716](https://www.rfc-editor.org/rfc/rfc6716) and [updates, RFC 8251](https://www.rfc-editor.org/rfc/rfc8251)
 - [Bluetooth LC3 v1.0.1](https://www.bluetooth.com/specifications/specs/low-complexity-communication-codec-1-0-1/)
+- [ETSI TS 103 634 V1.6.1](https://www.etsi.org/deliver/etsi_ts/103600_103699/103634/01.06.01_60/ts_103634v010601p.pdf)
 - [IAMF specification](https://aomediacodec.github.io/iamf/)
 
 New algorithms and tests in this verification cycle are independent work;
-reference executables were used externally. Existing attributed tables retain
-their provenance. No runtime C dependencies or external test vectors were
+reference executables were used externally. Existing attributed tables retain their provenance; new isolated CELT
+mode data is attributed in THIRD_PARTY.md and NOTICE. No runtime C dependencies or external test vectors were
 added to the repository.
