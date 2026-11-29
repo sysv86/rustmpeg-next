@@ -3338,17 +3338,48 @@ fn reconstruct_inter_cu(
                 cu.bcw,
             )
         };
-        let cand = super::inter::InterMergeCand {
-            inter_dir: if is_b_slice { 3 } else { 1 },
-            mv_field: [
-                super::inter::MvField::new(super::inter::Mv::default(), 0),
-                super::inter::MvField::new(super::inter::Mv::default(), 0),
-            ],
-            bcw_idx: 2,
-            use_alt_hpel_if: false,
-        };
-        let (py, pcb, pcr) = mc_block(g, node, &cand, false, false)?;
-        write_prediction(g, node, &py, &pcb, &pcr);
+        // VTM derives one affine MV per 4x4 subblock and runs interpolation
+        // on that subblock. A single CU-wide zero-MV prediction loses the
+        // affine field and, in B slices, averages the wrong references.
+        for gy in (node.y / 4)..((node.y + node.h).div_ceil(4)).min(g.tu_y_h) {
+            for gx in (node.x / 4)..((node.x + node.w).div_ceil(4)).min(g.lgrid_w) {
+                let sub = Node {
+                    x: gx * 4,
+                    y: gy * 4,
+                    w: 4,
+                    h: 4,
+                    ..*node
+                };
+                let m = round_to_amvr(params.mv_at(sub.x, sub.y), cu.imv);
+                let mv_field = [
+                    if params.ref_idx[0] >= 0 && params.inter_dir & 1 != 0 {
+                        super::inter::MvField::new(m, params.ref_idx[0])
+                    } else {
+                        super::inter::MvField::default()
+                    },
+                    if params.ref_idx[1] >= 0 && params.inter_dir & 2 != 0 {
+                        super::inter::MvField::new(
+                            super::inter::Mv::new(-m.hor, -m.ver),
+                            params.ref_idx[1],
+                        )
+                    } else {
+                        super::inter::MvField::default()
+                    },
+                ];
+                let cand = super::inter::InterMergeCand {
+                    inter_dir: if params.inter_dir != 0 {
+                        params.inter_dir
+                    } else {
+                        1
+                    },
+                    mv_field,
+                    bcw_idx: 2,
+                    use_alt_hpel_if: false,
+                };
+                let (py, pcb, pcr) = mc_block(g, &sub, &cand, false, false)?;
+                write_prediction(g, &sub, &py, &pcb, &pcr);
+            }
+        }
         for gy in (node.y / 4)..((node.y + node.h).div_ceil(4)).min(g.tu_y_h) {
             for gx in (node.x / 4)..((node.x + node.w).div_ceil(4)).min(g.lgrid_w) {
                 let cell = &mut g.lgrid[gy * g.lgrid_w + gx];
