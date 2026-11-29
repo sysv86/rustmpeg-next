@@ -5,7 +5,7 @@
 //! This module implements the OpenEXR v2/v3 binary container, attribute catalog,
 //! single-part and multi-part scanline, tiled (`OneLevel`, `MipmapLevels`, `RipmapLevels`),
 //! deep scanline, and deep tiled pipelines, Luminance/Chroma (`Y` + `RY` + `BY`) ↔ `RGB`
-//! reconstruction, `displayWindow` framing, Mipmap/Ripmap generation, and 11
+//! reconstruction, `displayWindow` framing, Mipmap/Ripmap generation, and 13
 //! compression codecs:
 //! - [`ExrCompression::None`] (`0`) — uncompressed,
 //! - [`ExrCompression::Rle`] (`1`) — byte-split delta prediction + PackBits RLE,
@@ -17,6 +17,8 @@
 //! - [`ExrCompression::B44a`] (`7`) — 4x4 half-float block compression with 3-byte (`0xfc`) flat-field mode,
 //! - [`ExrCompression::Dwaa`] (`8`) — DreamWorks 8x8 DCT + perceptual LUT + BT.709 CSC + hybrid `Huf`/`zlib`/`RLE` (32 scanlines),
 //! - [`ExrCompression::Dwab`] (`9`) — DreamWorks 8x8 DCT + perceptual LUT + BT.709 CSC + hybrid `Huf`/`zlib`/`RLE` (256 scanlines),
+//! - [`ExrCompression::Htj2k256`] (`10`) — lossless High-Throughput JPEG 2000 (ITU-T T.814, 256 scanlines),
+//! - [`ExrCompression::Htj2k32`] (`11`) — lossless High-Throughput JPEG 2000 (ITU-T T.814, 32 scanlines),
 //! - [`ExrCompression::Zstd`] (`13`) — 16-bit/32-bit channel sort + row delta + Blosc byte shuffle + RFC 8878 Zstandard (1 scanline, flat & deep).
 
 pub mod compression;
@@ -26,6 +28,8 @@ pub mod dwa;
 pub mod encoder;
 pub mod half;
 pub mod header;
+pub mod htj2k;
+mod htj2k_tables;
 pub mod luma_chroma;
 pub mod zstd;
 

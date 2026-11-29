@@ -61,6 +61,7 @@ pub struct CmsProfile {
     inner: ColorProfile,
     channels: usize,
     layout: Layout,
+    color_desc: ColorDescription,
 }
 
 impl CmsProfile {
@@ -74,10 +75,12 @@ impl CmsProfile {
         let inner = ColorProfile::new_from_slice(icc_bytes)
             .map_err(|err| CmsError::InvalidProfile(err.to_string()))?;
         let (layout, channels) = color_space_to_layout(inner.color_space)?;
+        let color_desc = color_description_from_profile(&inner);
         Ok(Self {
             inner,
             channels,
             layout,
+            color_desc,
         })
     }
 
@@ -88,6 +91,13 @@ impl CmsProfile {
             inner: ColorProfile::new_srgb(),
             channels: 3,
             layout: Layout::Rgb,
+            color_desc: ColorDescription {
+                range: ColorRange::Full,
+                primaries: ColorPrimaries::Bt709,
+                transfer: TransferFunction::Srgb,
+                matrix: MatrixCoefficients::Identity,
+                chroma_location: rustmpeg_core::ChromaLocation::Left,
+            },
         }
     }
 
@@ -98,6 +108,13 @@ impl CmsProfile {
             inner: ColorProfile::new_display_p3(),
             channels: 3,
             layout: Layout::Rgb,
+            color_desc: ColorDescription {
+                range: ColorRange::Full,
+                primaries: ColorPrimaries::DisplayP3,
+                transfer: TransferFunction::Srgb,
+                matrix: MatrixCoefficients::Identity,
+                chroma_location: rustmpeg_core::ChromaLocation::Left,
+            },
         }
     }
 
@@ -108,6 +125,13 @@ impl CmsProfile {
             inner: ColorProfile::new_bt2020(),
             channels: 3,
             layout: Layout::Rgb,
+            color_desc: ColorDescription {
+                range: ColorRange::Full,
+                primaries: ColorPrimaries::Bt2020,
+                transfer: TransferFunction::Sdr,
+                matrix: MatrixCoefficients::Identity,
+                chroma_location: rustmpeg_core::ChromaLocation::Left,
+            },
         }
     }
 
@@ -118,6 +142,13 @@ impl CmsProfile {
             inner: ColorProfile::new_gray_with_gamma(2.2),
             channels: 1,
             layout: Layout::Gray,
+            color_desc: ColorDescription {
+                range: ColorRange::Full,
+                primaries: ColorPrimaries::Bt709,
+                transfer: TransferFunction::Srgb,
+                matrix: MatrixCoefficients::Identity,
+                chroma_location: rustmpeg_core::ChromaLocation::Left,
+            },
         }
     }
 
@@ -146,13 +177,7 @@ impl CmsProfile {
     /// Maps this profile to an approximate [`ColorDescription`].
     #[must_use]
     pub const fn to_color_description(&self) -> ColorDescription {
-        ColorDescription {
-            range: ColorRange::Full,
-            primaries: ColorPrimaries::Bt709,
-            transfer: TransferFunction::Srgb,
-            matrix: MatrixCoefficients::Identity,
-            chroma_location: rustmpeg_core::ChromaLocation::Left,
-        }
+        self.color_desc
     }
 }
 
@@ -261,6 +286,32 @@ impl CmsTransform {
     }
 }
 
+fn color_description_from_profile(profile: &ColorProfile) -> ColorDescription {
+    let mut primaries = ColorPrimaries::Bt709;
+    let mut transfer = TransferFunction::Srgb;
+    if let Some(cicp) = profile.cicp {
+        primaries = match cicp.color_primaries {
+            moxcms::CicpColorPrimaries::Bt2020 => ColorPrimaries::Bt2020,
+            moxcms::CicpColorPrimaries::Smpte432 => ColorPrimaries::DisplayP3,
+            _ => ColorPrimaries::Bt709,
+        };
+        transfer = match cicp.transfer_characteristics {
+            moxcms::TransferCharacteristics::Linear => TransferFunction::Linear,
+            moxcms::TransferCharacteristics::Smpte2084 => TransferFunction::Pq,
+            moxcms::TransferCharacteristics::Hlg => TransferFunction::Hlg,
+            moxcms::TransferCharacteristics::Bt709 => TransferFunction::Sdr,
+            _ => TransferFunction::Srgb,
+        };
+    }
+    ColorDescription {
+        range: ColorRange::Full,
+        primaries,
+        transfer,
+        matrix: MatrixCoefficients::Identity,
+        chroma_location: rustmpeg_core::ChromaLocation::Left,
+    }
+}
+
 fn color_space_to_layout(color_space: DataColorSpace) -> Result<(Layout, usize), CmsError> {
     match color_space {
         DataColorSpace::Xyz
@@ -304,5 +355,60 @@ mod tests {
                 assert!((a - b).abs() < 1e-3, "diff too large: {a} vs {b}");
             }
         }
+    }
+
+    #[test]
+    fn built_in_profiles_report_accurate_color_descriptions() {
+        let srgb = CmsProfile::new_srgb();
+        assert_eq!(srgb.to_color_description().primaries, ColorPrimaries::Bt709);
+        assert_eq!(srgb.to_color_description().transfer, TransferFunction::Srgb);
+
+        let p3 = CmsProfile::new_display_p3();
+        assert_eq!(
+            p3.to_color_description().primaries,
+            ColorPrimaries::DisplayP3
+        );
+
+        let bt2020 = CmsProfile::new_bt2020();
+        assert_eq!(
+            bt2020.to_color_description().primaries,
+            ColorPrimaries::Bt2020
+        );
+        assert_eq!(
+            bt2020.to_color_description().transfer,
+            TransferFunction::Sdr
+        );
+
+        let round = CmsProfile::from_color_description(p3.to_color_description());
+        assert_eq!(
+            round.to_color_description().primaries,
+            ColorPrimaries::DisplayP3
+        );
+    }
+
+    #[test]
+    fn gray_to_srgb_transform_and_error_checks() {
+        let gray = CmsProfile::new_gray();
+        let srgb = CmsProfile::new_srgb();
+        let xf = CmsTransform::new(&gray, &srgb, CmsRenderingIntent::Relative).expect("gray->srgb");
+        assert_eq!(xf.input_channels(), 1);
+        assert_eq!(xf.output_channels(), 3);
+
+        let mut short_planes = vec![vec![0.5f32; 4]];
+        assert!(matches!(
+            xf.transform_planar(&mut short_planes),
+            Err(CmsError::BufferMismatch(_))
+        ));
+
+        let mut planes = vec![vec![0.0, 0.5, 1.0], vec![0.0; 3], vec![0.0; 3]];
+        assert_eq!(xf.transform_planar(&mut planes).expect("transform"), 3);
+        for i in 0..3 {
+            assert!((planes[0][i] - planes[1][i]).abs() < 1e-4);
+            assert!((planes[0][i] - planes[2][i]).abs() < 1e-4);
+        }
+        assert!(matches!(
+            CmsProfile::from_icc(&[0u8; 16]),
+            Err(CmsError::InvalidProfile(_))
+        ));
     }
 }

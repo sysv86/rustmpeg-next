@@ -754,3 +754,169 @@ fn high_integer_palette_preserves_mixed_channel_depths() {
     assert_eq!(decoded.frames, image.frames);
     assert_eq!(decoded.extra_channel_info, image.extra_channel_info);
 }
+
+#[test]
+fn vardct_associated_alpha_roundtrip() {
+    let w = 32usize;
+    let h = 24usize;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    let mut alpha_f = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let a = ((x * 8 + y * 4) % 256) as u8;
+            let af = f32::from(a) / 255.0;
+            let r = (200.0 * af).round() as u8;
+            let g = (120.0 * af).round() as u8;
+            let b = (60.0 * af).round() as u8;
+            rgba.extend_from_slice(&[r, g, b, a]);
+            alpha_f.push(af);
+        }
+    }
+    let mut frame = JxlFrame::new_u8(w as u32, h as u32, JxlPixelLayout::Rgba, rgba).unwrap();
+    frame.extra_channels = vec![float_plane(&alpha_f)];
+    let mut image = JxlImage::from_single_frame(frame);
+    image.extra_channel_info = vec![ExtraChannelInfo {
+        ty: ExtraChannelType::Alpha {
+            alpha_associated: true,
+        },
+        bit_depth: BitDepthHeader::IntegerSample { bits_per_sample: 8 },
+        dim_shift: 0,
+        name: "Alpha".into(),
+    }];
+
+    let encoded = JxlEncoder::new(JxlConfig::lossy_v2(90.0))
+        .encode(&image)
+        .unwrap();
+    let decoded = JxlDecoder::new().decode(&encoded).unwrap();
+    assert_eq!(decoded.extra_channel_info[0].alpha_associated(), Some(true));
+    // Alpha plane is coded losslessly in VarDCT mode.
+    assert_eq!(decoded.frames[0].extra_channels[0], float_plane(&alpha_f));
+}
+
+#[test]
+fn modular_near_lossless_with_explicit_extra_channels() {
+    let w = 24usize;
+    let h = 16usize;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    let mut alpha_f = Vec::with_capacity(w * h);
+    let mut depth_f = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x * 11 + y * 5) % 256) as u8;
+            let g = ((x * 7 + y * 13) % 256) as u8;
+            let b = ((x * 3 + y * 17) % 256) as u8;
+            let a = ((x * 9 + y * 6) % 256) as u8;
+            let d = ((x * 5 + y * 11) % 256) as u8;
+            rgba.extend_from_slice(&[r, g, b, a]);
+            alpha_f.push(f32::from(a) / 255.0);
+            depth_f.push(f32::from(d) / 255.0);
+        }
+    }
+    let mut frame =
+        JxlFrame::new_u8(w as u32, h as u32, JxlPixelLayout::Rgba, rgba.clone()).unwrap();
+    frame.extra_channels = vec![float_plane(&alpha_f), float_plane(&depth_f)];
+    let mut image = JxlImage::from_single_frame(frame);
+    image.extra_channel_info = vec![
+        ExtraChannelInfo::default(),
+        ExtraChannelInfo {
+            ty: ExtraChannelType::Depth,
+            bit_depth: BitDepthHeader::IntegerSample { bits_per_sample: 8 },
+            dim_shift: 0,
+            name: "Depth".into(),
+        },
+    ];
+
+    let cfg = JxlConfig {
+        modular_max_error: 2,
+        ..JxlConfig::lossless_v2()
+    };
+    let encoded = JxlEncoder::new(cfg).encode(&image).unwrap();
+    let decoded = JxlDecoder::new().decode(&encoded).unwrap();
+    assert_eq!(decoded.frames[0].extra_channels.len(), 2);
+    for (orig, dec) in rgba.iter().zip(&decoded.frames[0].data) {
+        assert!(orig.abs_diff(*dec) <= 3);
+    }
+}
+
+#[test]
+fn spot_color_extra_plane_roundtrip() {
+    let w = 20usize;
+    let h = 16usize;
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    let mut spot = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            rgb.extend_from_slice(&[(x * 12) as u8, (y * 15) as u8, 80]);
+            let s = if (6..14).contains(&x) && (4..12).contains(&y) {
+                1.0f32
+            } else {
+                0.0f32
+            };
+            spot.push(s);
+        }
+    }
+    let mut frame = JxlFrame::new_u8(w as u32, h as u32, JxlPixelLayout::Rgb, rgb.clone()).unwrap();
+    frame.extra_channels = vec![float_plane(&spot)];
+    let mut image = JxlImage::from_single_frame(frame);
+    image.extra_channel_info = vec![ExtraChannelInfo {
+        ty: ExtraChannelType::SpotColour {
+            red: 0.9,
+            green: 0.2,
+            blue: 0.1,
+            solidity: 0.8,
+        },
+        bit_depth: BitDepthHeader::IntegerSample { bits_per_sample: 8 },
+        dim_shift: 0,
+        name: "SpotRed".into(),
+    }];
+
+    let encoded = JxlEncoder::new(JxlConfig::lossless_v2())
+        .encode(&image)
+        .unwrap();
+    let unrendered = JxlDecoder::new()
+        .with_render_spot_colors(false)
+        .decode(&encoded)
+        .unwrap();
+    assert_eq!(unrendered.frames[0].data, rgb);
+    assert_eq!(unrendered.frames[0].extra_channels[0], float_plane(&spot));
+    let rendered = JxlDecoder::new().decode(&encoded).unwrap();
+    assert_ne!(rendered.frames[0].data, rgb);
+}
+
+#[test]
+fn vardct_high_depth_uint32_roundtrip() {
+    let w = 24usize;
+    let h = 24usize;
+    let bits = 20u8;
+    let max = (1u32 << bits) - 1;
+    let mut samples = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            samples.push(((x as u64 * u64::from(max)) / (w as u64 - 1)) as u32);
+            samples.push(((y as u64 * u64::from(max)) / (h as u64 - 1)) as u32);
+            samples.push(max / 2);
+        }
+    }
+    let frame = JxlFrame::new_u32(w as u32, h as u32, JxlPixelLayout::Rgb, bits, &samples).unwrap();
+    let image = JxlImage::from_single_frame(frame);
+    let encoded = JxlEncoder::new(JxlConfig::lossy_v2(90.0))
+        .encode(&image)
+        .unwrap();
+    let decoded = JxlDecoder::new().decode(&encoded).unwrap();
+    assert_eq!(decoded.bit_depth, JxlBitDepth::Uint32(bits));
+    let dec_samples: Vec<u32> = decoded.frames[0]
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(dec_samples.len(), samples.len());
+    let mae = samples
+        .iter()
+        .zip(&dec_samples)
+        .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+        .sum::<f64>()
+        / (samples.len() as f64 * f64::from(max));
+    assert!(mae < 0.02, "normalized MAE {mae} too large for {bits}-bit");
+}

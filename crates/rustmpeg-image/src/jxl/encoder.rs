@@ -275,18 +275,19 @@ impl JxlEncoder {
                 )
             });
         if high_integer {
-            if is_vardct || self.config.modular_max_error != 0 {
+            if !is_vardct && self.config.modular_max_error != 0 {
                 return Err(JxlError::Unsupported(
-                    "high-depth integer encoding requires lossless Modular",
+                    "high-depth integer Modular encoding requires lossless mode",
                 ));
             }
-            if image.bit_depth == JxlBitDepth::Float32
-                || ec_info
-                    .iter()
-                    .any(|ec| matches!(ec.bit_depth, BitDepthHeader::FloatSample { .. }))
-                || ec_info.iter().find(|ec| ec.is_alpha()).is_some_and(|ec| {
-                    ec.bit_depth.bits_per_sample() > bit_depth_header.bits_per_sample()
-                })
+            if !is_vardct
+                && (image.bit_depth == JxlBitDepth::Float32
+                    || ec_info
+                        .iter()
+                        .any(|ec| matches!(ec.bit_depth, BitDepthHeader::FloatSample { .. }))
+                    || ec_info.iter().find(|ec| ec.is_alpha()).is_some_and(|ec| {
+                        ec.bit_depth.bits_per_sample() > bit_depth_header.bits_per_sample()
+                    }))
             {
                 return Err(JxlError::Unsupported(
                     "high-depth integer channels with floating or higher-depth interleaved alpha",
@@ -300,24 +301,19 @@ impl JxlEncoder {
             ));
         }
         if explicit_ec {
-            if self.config.modular_max_error != 0 {
+            if self.config.modular_max_error != 0
+                && ec_info
+                    .iter()
+                    .any(|ec| matches!(ec.bit_depth, BitDepthHeader::FloatSample { .. }))
+            {
                 return Err(JxlError::Unsupported(
-                    "near-lossless encoding with explicit extra-channel planes",
+                    "near-lossless encoding with floating extra-channel planes",
                 ));
             }
             if ec_info.iter().any(|ec| ec.dim_shift != 0) {
                 return Err(JxlError::Unsupported(
                     "encoding subsampled extra-channel planes",
                 ));
-            }
-            if ec_info
-                .iter()
-                .any(|ec| matches!(ec.ty, ExtraChannelType::SpotColour { .. }))
-            {
-                return Err(JxlError::Unsupported("encoding rendered spot-color planes"));
-            }
-            if is_vardct && ec_info.iter().any(|ec| ec.alpha_associated() == Some(true)) {
-                return Err(JxlError::Unsupported("VarDCT encoding of associated alpha"));
             }
             for ec in &ec_info {
                 match ec.bit_depth {
@@ -882,10 +878,37 @@ fn extract_frame_rgb_f32(frame: &JxlFrame) -> Result<[Vec<f32>; 3], JxlError> {
                 }
             }
         }
-        JxlBitDepth::Uint32(_) => {
-            return Err(JxlError::Unsupported(
-                "high-depth integer conversion to VarDCT",
-            ));
+        JxlBitDepth::Uint32(bits) => {
+            let max = (1u32 << bits) - 1;
+            let inv_max = 1.0 / (f64::from(max).max(1.0));
+            for i in 0..num_px {
+                let base = i * n_ch;
+                let read32 = |ch: usize| -> Result<f32, JxlError> {
+                    let off = (base + ch) * 4;
+                    let v = u32::from_le_bytes([
+                        frame.data[off],
+                        frame.data[off + 1],
+                        frame.data[off + 2],
+                        frame.data[off + 3],
+                    ]);
+                    if v > max {
+                        return Err(JxlError::InvalidConfig(
+                            "Uint32 sample outside nominal range",
+                        ));
+                    }
+                    Ok((f64::from(v) * inv_max) as f32)
+                };
+                if is_gray {
+                    let v = read32(0)?;
+                    r.push(v);
+                    g.push(v);
+                    b.push(v);
+                } else {
+                    r.push(read32(0)?);
+                    g.push(read32(1)?);
+                    b.push(read32(2)?);
+                }
+            }
         }
         JxlBitDepth::Float32 => {
             for i in 0..num_px {

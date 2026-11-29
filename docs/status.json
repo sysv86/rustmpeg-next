@@ -5,8 +5,8 @@
   "crates": [
     { "name": "rustmpeg-core", "percent": 85 },
     { "name": "rustmpeg-format", "percent": 55 },
-    { "name": "rustmpeg-audio", "percent": 50 },
-    { "name": "rustmpeg-image", "percent": 92 },
+    { "name": "rustmpeg-audio", "percent": 95 },
+    { "name": "rustmpeg-image", "percent": 98 },
     { "name": "rustmpeg-video", "percent": 55 },
     { "name": "rustmpeg-vulkan", "percent": 35 },
     { "name": "rustmpeg-cli", "percent": 70 }

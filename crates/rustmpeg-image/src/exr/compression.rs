@@ -100,9 +100,15 @@ pub fn decompress_chunk_data(
                 scenario,
             )
         }
-        ExrCompression::Htj2k256 | ExrCompression::Lj2k | ExrCompression::Htj2k32 => {
-            Err(ExrError::UnsupportedCompression(compression))
-        }
+        ExrCompression::Htj2k256 | ExrCompression::Htj2k32 => super::htj2k::htj2k_decompress_chunk(
+            packed,
+            expected_uncompressed_size,
+            channels,
+            region_width,
+            y_start,
+            num_lines,
+        ),
+        ExrCompression::Lj2k => Err(ExrError::UnsupportedCompression(compression)),
     }
 }
 
@@ -170,6 +176,13 @@ pub fn compress_chunk_data(
                 scenario,
             )?
         }
+        ExrCompression::Htj2k256 | ExrCompression::Htj2k32 => super::htj2k::htj2k_compress_chunk(
+            uncompressed,
+            channels,
+            region_width,
+            y_start,
+            num_lines,
+        )?,
         other => return Err(ExrError::UnsupportedCompression(other)),
     };
 

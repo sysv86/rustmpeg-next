@@ -1,6 +1,6 @@
 # JPEG XL (ISO/IEC 18181-1 & 18181-2)
 
-Status: **first stable beta for the verified feature subset (v2 decoder + clean-room encoder, CPU + `std::simd`)**. `rustmpeg-image::jxl`
+Status: **stable for the verified feature subset (v2 decoder + clean-room encoder, CPU + `std::simd`)**. `rustmpeg-image::jxl`
 provides a JPEG XL decoder and a clean-room Apache-2.0 encoder written from scratch
 in safe Rust (`#![forbid(unsafe_code)]`) with `moxcms` ICCv4/CICP color management.
 The AGPL-3.0 `jxl-encoder` crate is strictly excluded by license policy and was not

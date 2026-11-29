@@ -689,16 +689,17 @@ struct InternalDecodedFrame {
 }
 
 fn requires_exact_integer(meta: &ImageMetadata) -> bool {
-    std::iter::once(meta.bit_depth)
-        .chain(meta.ec_info.iter().map(|ec| ec.bit_depth))
-        .any(|d| {
-            matches!(
-                d,
-                BitDepthHeader::IntegerSample {
-                    bits_per_sample: 17..=31
-                }
-            )
-        })
+    !meta.xyb_encoded
+        && std::iter::once(meta.bit_depth)
+            .chain(meta.ec_info.iter().map(|ec| ec.bit_depth))
+            .any(|d| {
+                matches!(
+                    d,
+                    BitDepthHeader::IntegerSample {
+                        bits_per_sample: 17..=31
+                    }
+                )
+            })
 }
 
 fn validate_exact_integer_frame(header: &FrameHeader, image: &ImageHeader) -> Result<(), JxlError> {
@@ -3318,7 +3319,19 @@ fn pack_float_channels(
         .ok_or(JxlError::LimitExceeded("output pixel buffer overflow"))?;
 
     match bit_depth {
-        JxlBitDepth::Uint32(_) => Err(JxlError::Unsupported("rendered high-depth integer output")),
+        JxlBitDepth::Uint32(bits) => {
+            let storage_max = (1u64 << bits) - 1;
+            let mut out = Vec::with_capacity(total_bytes);
+            for i in 0..num_px {
+                for (c, ch) in channels.iter().enumerate() {
+                    let max_v = u64::from(nominal_max(c));
+                    let raw = (f64::from(ch.data[i].clamp(0.0, 1.0)) * max_v as f64).round() as u64;
+                    let v32 = ((raw * storage_max + max_v / 2) / max_v).min(storage_max) as u32;
+                    out.extend_from_slice(&v32.to_le_bytes());
+                }
+            }
+            Ok(out)
+        }
         JxlBitDepth::Uint8(_) => {
             let mut out = Vec::with_capacity(total_bytes);
             for i in 0..num_px {

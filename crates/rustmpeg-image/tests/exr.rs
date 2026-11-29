@@ -853,3 +853,103 @@ fn test_cross_oracle_openexr_3_5_2_if_present() {
         }
     }
 }
+
+#[test]
+fn test_htj2k_scanline_tiled_and_adversarial_mutations() {
+    let w = 40u32;
+    let h = 28u32;
+    let planes = vec![
+        ExrChannelPlane {
+            desc: ExrChannelDesc::new("A", ExrSampleType::Half),
+            width: w,
+            height: h,
+            data: ExrChannelData::Half(vec![f32_to_f16(1.0); (w * h) as usize]),
+        },
+        ExrChannelPlane {
+            desc: ExrChannelDesc::new("B", ExrSampleType::Half),
+            width: w,
+            height: h,
+            data: ExrChannelData::Half(
+                (0..(w * h))
+                    .map(|i| f32_to_f16(((i % w) as f32) * 0.05 - 0.5))
+                    .collect(),
+            ),
+        },
+        ExrChannelPlane {
+            desc: ExrChannelDesc::new("G", ExrSampleType::Half),
+            width: w,
+            height: h,
+            data: ExrChannelData::Half(
+                (0..(w * h))
+                    .map(|i| f32_to_f16(((i / w) as f32) * 0.08))
+                    .collect(),
+            ),
+        },
+        ExrChannelPlane {
+            desc: ExrChannelDesc::new("R", ExrSampleType::Half),
+            width: w,
+            height: h,
+            data: ExrChannelData::Half(
+                (0..(w * h))
+                    .map(|i| f32_to_f16(((i ^ (i >> 3)) & 63) as f32 * 0.04))
+                    .collect(),
+            ),
+        },
+    ];
+
+    let mut seeds = Vec::new();
+    for codec in [ExrCompression::Htj2k256, ExrCompression::Htj2k32] {
+        let part = ExrPart::from_planar_channels(w, h, codec, planes.clone()).unwrap();
+        let bytes = ExrEncoder::default()
+            .encode(&ExrImage::from_single_part(part))
+            .unwrap();
+        let dec = ExrDecoder::default().decode(&bytes).unwrap();
+        assert_eq!(dec.parts[0].channels, planes);
+        seeds.push(bytes);
+
+        // Tiled OneLevel with HTJ2K
+        let mut tiled = ExrPart::from_planar_channels(w, h, codec, planes.clone()).unwrap();
+        tiled.header.part_type = ExrPartType::TiledImage;
+        tiled.header.tiles = Some(ExrTileDesc {
+            x_size: 16,
+            y_size: 16,
+            level_mode: ExrLevelMode::OneLevel,
+            rounding_mode: ExrLevelRoundingMode::RoundDown,
+        });
+        let tbytes = ExrEncoder::default()
+            .encode(&ExrImage::from_single_part(tiled))
+            .unwrap();
+        let tdec = ExrDecoder::default().decode(&tbytes).unwrap();
+        assert_eq!(tdec.parts[0].channels, planes);
+        seeds.push(tbytes);
+    }
+
+    // Deterministic adversarial mutations across encoded HTJ2K streams must never panic.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state
+    };
+    let dec = ExrDecoder::default();
+    for i in 0..512usize {
+        let mut buf = seeds[i % seeds.len()].clone();
+        let ops = (next_u64() % 4) as usize + 1;
+        for _ in 0..ops {
+            if buf.is_empty() {
+                break;
+            }
+            let pos = (next_u64() as usize) % buf.len();
+            match next_u64() % 3 {
+                0 => buf[pos] ^= 1u8 << (next_u64() % 8),
+                1 => buf[pos] = (next_u64() & 0xFF) as u8,
+                _ => {
+                    let new_len = (next_u64() as usize) % (buf.len() + 1);
+                    buf.truncate(new_len);
+                }
+            }
+        }
+        let _ = dec.decode(&buf);
+    }
+}

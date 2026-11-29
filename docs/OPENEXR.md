@@ -1,10 +1,10 @@
 # OpenEXR (`rustmpeg-image::exr`) — Architecture, Normative Specification, and Verification
 
-Status: **implemented (v2 decoder + encoder; algorithms and constant tables derived in part from OpenEXR 3.5.2 `OpenEXRCore`, BSD-3-Clause)** in `crates/rustmpeg-image/src/exr/`.
+Status: **stable (v3 decoder + encoder, 13 compression codecs including clean-room ITU-T T.814 `HTJ2K256`/`HTJ2K32`; non-HTJ2K container/codec tables derived in part from OpenEXR 3.5.2 `OpenEXRCore`, BSD-3-Clause)** in `crates/rustmpeg-image/src/exr/`.
 
 ## 1. Scope and Module Layout
 
-`rustmpeg-image::exr` implements the OpenEXR v2/v3 container format, full attribute catalog, single-part and multi-part scanline, tiled (`OneLevel`, `MipmapLevels`, `RipmapLevels`), deep scanline (`deepscanline`), and deep tiled (`deeptile`) pipelines, 11 compression codecs (`None`, `Rle`, `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Zstd`), Luminance/Chroma (`Y` + `RY` + `BY`) subsampled reconstruction and encoding, `displayWindow` vs `dataWindow` framing, and automatic mipmap/ripmap pyramid generation under `#![forbid(unsafe_code)]` and the `Apache-2.0 AND BSD-3-Clause` package license, with zero external C/C++ dependencies. The OpenEXRCore-derived scope is recorded in [`../THIRD_PARTY.md`](../THIRD_PARTY.md).
+`rustmpeg-image::exr` implements the OpenEXR v2/v3 container format, full attribute catalog, single-part and multi-part scanline, tiled (`OneLevel`, `MipmapLevels`, `RipmapLevels`), deep scanline (`deepscanline`), and deep tiled (`deeptile`) pipelines, 13 compression codecs (`None`, `Rle`, `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Htj2k256`, `Htj2k32`, `Zstd`), Luminance/Chroma (`Y` + `RY` + `BY`) subsampled reconstruction and encoding, `displayWindow` vs `dataWindow` framing, and automatic mipmap/ripmap pyramid generation under `#![forbid(unsafe_code)]` and the `Apache-2.0 AND BSD-3-Clause` package license, with zero external C/C++ dependencies. The OpenEXRCore-derived scope is recorded in [`../THIRD_PARTY.md`](../THIRD_PARTY.md). `htj2k.rs` and `htj2k_tables.rs` are clean-room Apache-2.0 implementations derived directly from Rec. ITU-T T.814 / ISO/IEC 15444-15:2019 (including Annex C CxtVLC tables) and verified black-box against OpenEXR 3.5.4 (`libOpenEXRCore` + `exrinfo -s`) via `scripts/check-exr-oracle.py` (33/33 bidirectional checks, 0 ULP across all lossless/HTJ2K/B44/PXR24/Zstd codecs).
 
 | File | Responsibility | Normative / Reference Grounding |
 | :-- | :-- | :-- |
@@ -108,9 +108,9 @@ Verified against the external `$ORACLE`/`openexr-kit` conformance corpus (config
   - Decodes all 13 files in `openexr-kit/conformance/generated/` (`b44a_half_rgba.exr`, `deep_scanline_none.exr`, `deep_scanline_rle.exr`, `deep_scanline_zips.exr`, `deep_scanline_zstd.exr`, `deep_tiled_zips.exr`, `deep_tiled_zips_odd.exr`, `htj2k256_half_rgba.exr`, `htj2k32_half_rgba.exr`, `lj2k_half_rgba.exr` (rejected with `UnsupportedCompression`), `multipart_flat_deep.exr`, `uint_rgb_zip.exr`, `zstd_half_rgba.exr`).
   - Validates all 37 files in `openexr-kit/conformance/openexr-testsuite/` (including `comp_dwaa_v1.exr`, `comp_dwaa_v2.exr`, `comp_dwab_v1.exr`, `comp_dwab_v2.exr`, rejecting all malformed bounds/EOF/type-mismatch files, and returning `ExrError::UnsupportedCompression` only on `htj2k`/`lj2k`).
 
-## 4. Remaining Codecs for Wave v3 (`HTJ2K256`, `HTJ2K32`, `LJ2K`)
+## 4. Remaining Codec (`LJ2K`)
 
-In accordance with repository policy (zero guessed formulas), the JPEG 2000 family codecs (`HTJ2K256 = 10`, `HTJ2K32 = 11`, `LJ2K = 12`) return `ExrError::UnsupportedCompression` in v2 and require a standalone pure-Rust ITU-T T.814 / ISO/IEC 15444-15 High-Throughput JPEG 2000 block coder (`MEL`, `VLC`, `MagSgn`, 5/3 reversible wavelet, and the OpenEXR `0xFF6F` `omjp` channel-map marker segment from `OpenEXRCore/internal_ht.c` and `openjph`).
+`HTJ2K256` (`10`) and `HTJ2K32` (`11`) are implemented in `crates/rustmpeg-image/src/exr/htj2k.rs` and `htj2k_tables.rs` (ITU-T T.814 lossless HT cleanup pass, 5/3 reversible DWT, RCT, NLT Type 3 sign-magnitude mapping, strict permutation channel-map validation) and verified 0 ULP bidirectionally against OpenEXR 3.5.4 (`scripts/check-exr-oracle.py`). Only lossy JPEG 2000 (`LJ2K = 12`, irreversible 9/7 DWT + OpenEXR 3.5 LUT) returns `ExrError::UnsupportedCompression`.
 
 ## 5. Provenance and Licensing
 

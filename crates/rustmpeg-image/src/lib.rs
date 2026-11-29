@@ -6,10 +6,11 @@
 //! * [`jxl`] — ISO/IEC 18181-1 (core codestream) and ISO/IEC 18181-2 (file format)
 //!   JPEG XL v2 decoder and encoder (Modular lossless/near-lossless and VarDCT lossy);
 //! * [`exr`] — OpenEXR v2/v3 decoder and encoder (OpenEXRCore-derived algorithms and
-//!   tables, BSD-3-Clause) supporting single-part and
-//!   multi-part scanline, tiled (`OneLevel`, `MipmapLevels`, `RipmapLevels`), deep
-//!   scanline, and deep tiled images across `None`, `Rle`, `Zips`, `Zip`, `Piz`,
-//!   `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, and `Zstd` codecs;
+//!   tables, BSD-3-Clause; clean-room Apache-2.0 ITU-T T.814 HTJ2K module) supporting
+//!   single-part and multi-part scanline, tiled (`OneLevel`, `MipmapLevels`,
+//!   `RipmapLevels`), deep scanline, and deep tiled images across `None`, `Rle`,
+//!   `Zips`, `Zip`, `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Htj2k256`,
+//!   `Htj2k32`, and `Zstd` codecs;
 //! * [`cms`] — pure-Rust ICCv4 and CICP color management built on `moxcms`.
 //!
 //! Legacy formats (JPEG/JFIF, PNG, GIF, WebP, HEIC, AVIF) and legacy JPEG bitstream
