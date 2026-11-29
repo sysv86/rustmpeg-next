@@ -1,5 +1,36 @@
 # H.266 / VVC Implementation Status (`rustmpeg-video::vvc`)
 
+## Decoder expansion wave (2026-11-29, verified at commit `25824ee`)
+
+Three patches from `rustmpeg-vvc-h266-patches (1).zip` were applied on top of
+`2d11825` with the contributor rewritten to the project noreply address. They
+add normative scaling lists (`scaling_list.rs`), weighted prediction and
+virtual boundaries (`wp_vb.rs`), ISOBMFF `vvcC` writing
+(`rustmpeg-format/src/isobmff/vvc.rs`), multi-sublayer VPS handling, 10-bit
+DMVR precision, inter deblock boundary strength, CIIP and bi-prediction in the
+general coding tree, 12-bit and multi-tile decode. These were previously
+typed rejections or missing paths; no new dependency, `unsafe` or native build
+step was introduced.
+
+Verification actually run in an isolated worktree:
+
+| Gate | Command | Result |
+| :--- | :--- | :--- |
+| Build | `cargo build --release --examples` | pass |
+| Format | `cargo fmt --all -- --check` | pass |
+| Check | `cargo check --workspace` | pass |
+| Lint | `cargo clippy --workspace --all-targets -- -D warnings` | pass |
+| Tests | `cargo test --workspace` | pass (859 passed, 0 failed) |
+| License | `python3 scripts/check-licenses.py` | OK |
+| Full matrix | `REPO=$REPO ... run_conformance_full.sh` | **263 passed / 3 failed / 0 skipped** |
+| Strict harness | 25 cases x VTM 24.0 + VVdeC 3.3 | **50/50** |
+
+The matrix failures are unchanged: `b12_420` (VVdeC has no 12-bit oracle),
+`ctu16` (CTU size 16 cannot be signalled), and `d_ra8` (all five pictures now
+decode, but pixel values still differ from VTM). The conformance numbers are
+therefore unchanged from the previous baseline; no byte-exact claim is made for
+`d_ra8`.
+
 ## Current verification baseline (commit `862baa1`)
 
 This is the canonical baseline for this snapshot. Numbered sections below are
