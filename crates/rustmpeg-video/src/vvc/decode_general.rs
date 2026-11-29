@@ -209,6 +209,7 @@ struct ChromaCell {
     cu_w: u16,
     cu_h: u16,
     qt_depth: u8,
+    intra: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -490,6 +491,8 @@ struct Gen<'a> {
     tu_y: Vec<u32>,
     /// Whether the luma TU covering each 4x4 cell has a coded residual.
     tu_cbf_y: Vec<bool>,
+    tu_cbf_u: Vec<bool>,
+    tu_cbf_v: Vec<bool>,
     tu_u: Vec<u32>,
     tu_v: Vec<u32>,
     tu_y_w: usize,
@@ -651,6 +654,7 @@ impl<'a> Gen<'a> {
                     cu_w: w as u16,
                     cu_h: h as u16,
                     qt_depth: qt,
+                    intra: true,
                 };
             }
         }
@@ -1064,6 +1068,8 @@ pub(crate) fn decode_general_picture(
         tu_c_h: cgrid_h.div_ceil(2),
         tu_y: vec![u32::MAX; lgrid_w * lgrid_h],
         tu_cbf_y: vec![false; lgrid_w * lgrid_h],
+        tu_cbf_u: vec![false; cgrid_w * cgrid_h],
+        tu_cbf_v: vec![false; cgrid_w * cgrid_h],
         tu_u: vec![u32::MAX; cgrid_w.div_ceil(2) * cgrid_h.div_ceil(2)],
         tu_v: vec![u32::MAX; cgrid_w.div_ceil(2) * cgrid_h.div_ceil(2)],
         tu_wy: vec![0; lgrid_w * lgrid_h],
@@ -5702,6 +5708,16 @@ fn mark_tu(g: &mut Gen<'_>, t: &TuData) {
             }
         }
     } else {
+        let cbf_map = if t.component == 1 {
+            &mut g.tu_cbf_u
+        } else {
+            &mut g.tu_cbf_v
+        };
+        for yy in (y / 2)..((y + h).div_ceil(2)).min(g.cgrid_h) {
+            for xx in (x / 2)..((x + w).div_ceil(2)).min(g.cgrid_w) {
+                cbf_map[yy * g.cgrid_w + xx] = t.cbf;
+            }
+        }
         for yy in y..(y + h).min(g.cgrid_h) {
             for xx in x..(x + w).min(g.cgrid_w) {
                 g.dec_c[yy * g.cgrid_w + xx] = true;
@@ -5786,6 +5802,33 @@ fn deblock_bs(g: &Gen<'_>, x: usize, y: usize, vertical: bool, is_tu_edge: bool)
     filter::derive_boundary_strength_with_dir(
         p_intra, q_intra, pcbf, qcbf, is_tu_edge, pdir, qdir, pidx, qidx, pmv, qmv, pref, qref,
     )
+}
+
+/// Chroma boundary strength (`xGetBoundaryStrengthSingle`, COMPONENT_Cb/Cr):
+/// 2 for intra, 1 for a coded chroma residual, otherwise 0.
+fn deblock_bs_chroma(g: &Gen<'_>, x: usize, y: usize, vertical: bool, comp: usize) -> u8 {
+    let (pc, qc) = if vertical {
+        (
+            g.cgrid.get((y / 2) * g.cgrid_w + x / 2 - 1),
+            g.cgrid.get((y / 2) * g.cgrid_w + x / 2),
+        )
+    } else {
+        (
+            g.cgrid.get((y / 2 - 1) * g.cgrid_w + x / 2),
+            g.cgrid.get((y / 2) * g.cgrid_w + x / 2),
+        )
+    };
+    if pc.is_some_and(|c| c.intra) || qc.is_some_and(|c| c.intra) {
+        return 2;
+    }
+    let cbf = if comp == 1 { &g.tu_cbf_u } else { &g.tu_cbf_v };
+    let at = |cx: usize, cy: usize| cx < g.cgrid_w && cy < g.cgrid_h && cbf[cy * g.cgrid_w + cx];
+    let (pcbf, qcbf) = if vertical {
+        (at(x / 2 - 1, y / 2), at(x / 2, y / 2))
+    } else {
+        (at(x / 2, y / 2 - 1), at(x / 2, y / 2))
+    };
+    u8::from(pcbf || qcbf)
 }
 
 fn apply_deblock(g: &mut Gen<'_>) {
@@ -5892,13 +5935,13 @@ fn apply_deblock(g: &mut Gen<'_>) {
         } else {
             (g.sh.cr_beta_offset_div2 as i8, g.sh.cr_tc_offset_div2 as i8)
         };
-        let (plane, wmap, hmap, cmap, cw, ch, tuw, tuh) = if comp == 1 {
+        let (wmap, hmap, cmap, cw, ch, tuw, tuh) = if comp == 1 {
             (
-                &mut g.u, &g.tu_wc, &g.tu_hc, &g.tu_u, cvis_w, cvis_h, g.tu_c_w, g.tu_c_h,
+                &g.tu_wc, &g.tu_hc, &g.tu_u, cvis_w, cvis_h, g.tu_c_w, g.tu_c_h,
             )
         } else {
             (
-                &mut g.v, &g.tu_wc, &g.tu_hc, &g.tu_v, cvis_w, cvis_h, g.tu_c_w, g.tu_c_h,
+                &g.tu_wc, &g.tu_hc, &g.tu_v, cvis_w, cvis_h, g.tu_c_w, g.tu_c_h,
             )
         };
         // Chroma edges live on a 2-sample grid (4 luma samples at 4:2:0) and
@@ -5918,6 +5961,8 @@ fn apply_deblock(g: &mut Gen<'_>) {
                 let lc = (y / 2) * tuw + (x / 2 - 1);
                 let rc = (y / 2) * tuw + x / 2;
                 if cmap[lc] != u32::MAX && cmap[rc] != u32::MAX && cmap[lc] != cmap[rc] {
+                    let bs = deblock_bs_chroma(g, x, y, true, comp);
+                    let plane = if comp == 1 { &mut g.u } else { &mut g.v };
                     let (lp, lq) = chroma_lens(wmap[lc], wmap[rc], false);
                     let mut lines = [[0i32; 8]; 2];
                     for (i, line) in lines.iter_mut().enumerate() {
@@ -5931,7 +5976,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                     filter::deblock_chroma_edge(
                         &mut lines,
                         i32::from(qp),
-                        2,
+                        bs,
                         beta_c,
                         tc_c,
                         lp,
@@ -5962,6 +6007,8 @@ fn apply_deblock(g: &mut Gen<'_>) {
                 let tc_cell = ((y / 2 - 1) * tuw) + x / 2;
                 let bc = (y / 2) * tuw + x / 2;
                 if cmap[tc_cell] != u32::MAX && cmap[bc] != u32::MAX && cmap[tc_cell] != cmap[bc] {
+                    let bs = deblock_bs_chroma(g, x, y, false, comp);
+                    let plane = if comp == 1 { &mut g.u } else { &mut g.v };
                     let (lp, lq) =
                         chroma_lens(hmap[tc_cell], hmap[bc], y.is_multiple_of(g.ctu / 2));
                     let mut lines = [[0i32; 8]; 2];
@@ -5976,7 +6023,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                     filter::deblock_chroma_edge(
                         &mut lines,
                         i32::from(qp),
-                        2,
+                        bs,
                         beta_c,
                         tc_c,
                         lp,
