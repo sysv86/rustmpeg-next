@@ -563,24 +563,73 @@ impl GeneralDpb {
 
     pub(crate) fn set_capacity(&mut self, max_size: usize) {
         self.max_size = max_size.max(1);
-        let excess = self.frames.len().saturating_sub(self.max_size);
-        self.frames.drain(..excess);
     }
 
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
     }
 
-    pub(crate) fn insert(&mut self, frame: GeneralRefFrame) {
+    fn insert(&mut self, frame: GeneralRefFrame) -> Result<(), super::VvcError> {
         let frame = std::sync::Arc::new(frame);
         if let Some(index) = self.frames.iter().position(|f| f.poc == frame.poc) {
             self.frames[index] = frame;
-            return;
+            return Ok(());
         }
         if self.frames.len() >= self.max_size {
-            self.frames.remove(0);
+            return Err(super::VvcError::Bitstream(
+                "reference DPB capacity exceeded".into(),
+            ));
         }
         self.frames.push(frame);
+        Ok(())
+    }
+
+    /// H.266 §8.3.3: keep every short-term reference named by either complete
+    /// RPL, including inactive entries. Output pictures are stored separately.
+    /// Apply the marking after successful reconstruction, since the current
+    /// picture already holds immutable views of all its active references.
+    pub(crate) fn finish_picture(
+        &mut self,
+        curr_poc: i32,
+        rpls: &[VvcRefPicListStruct; 2],
+        frame: Option<GeneralRefFrame>,
+    ) -> Result<(), super::VvcError> {
+        let mut retained = Vec::new();
+        for rpl in rpls {
+            let mut poc = curr_poc;
+            for entry in &rpl.entries {
+                let VvcRefPicEntry::ShortTerm { delta_poc } = *entry else {
+                    return Err(super::VvcError::Unsupported(
+                        "general-tree long-term reference marking",
+                    ));
+                };
+                poc = poc
+                    .checked_add(delta_poc)
+                    .ok_or_else(|| super::VvcError::Bitstream("reference POC overflow".into()))?;
+                retained.push(poc);
+            }
+        }
+        let count = self
+            .frames
+            .iter()
+            .filter(|f| retained.contains(&f.poc))
+            .count();
+        let extra = usize::from(frame.as_ref().is_some_and(|f| {
+            !self
+                .frames
+                .iter()
+                .any(|old| old.poc == f.poc && retained.contains(&old.poc))
+        }));
+        if count + extra > self.max_size {
+            return Err(super::VvcError::Bitstream(
+                "reference DPB capacity exceeded".into(),
+            ));
+        }
+        self.frames.retain(|f| retained.contains(&f.poc));
+        if let Some(frame) = frame {
+            self.insert(frame)?;
+        }
+        Ok(())
     }
 
     /// H.266 §8.3.2 Eq. (209): each STRP delta is relative to the preceding
@@ -4444,7 +4493,7 @@ mod tests {
     fn general_dpb_retains_native_samples_and_ordered_rpl_metadata() {
         let mut dpb = GeneralDpb::new(4);
         for (poc, base) in [(0, 401), (4, 803), (2, 603)] {
-            dpb.insert(general_test_reference(poc, base));
+            dpb.insert(general_test_reference(poc, base)).unwrap();
         }
         let rpl = VvcRefPicListStruct {
             ltrp_in_header_flag: false,
@@ -4505,13 +4554,55 @@ mod tests {
         assert_eq!(u, [804; 16]);
         assert_eq!(v, [805; 16]);
 
-        dpb.insert(general_test_reference(4, 901));
+        dpb.insert(general_test_reference(4, 901)).unwrap();
         assert_eq!(dpb.active_list(3, &rpl, 1).unwrap()[0].y.data[0], 901);
         assert_eq!(refs[0].y.data[0], 803); // existing view remains immutable
         dpb.set_capacity(1);
+        let keep = VvcRefPicListStruct {
+            ltrp_in_header_flag: false,
+            entries: vec![VvcRefPicEntry::ShortTerm { delta_poc: -1 }],
+        };
+        dpb.finish_picture(3, &[keep, VvcRefPicListStruct::default()], None)
+            .unwrap();
         assert!(dpb.active_list(3, &rpl, 1).is_err());
         dpb.clear();
         assert!(dpb.active_list(3, &rpl, 1).is_err());
+    }
+
+    #[test]
+    fn general_dpb_marks_complete_rpls_without_evicting_live_references() {
+        let mut dpb = GeneralDpb::new(3);
+        for poc in [0, 2, 4] {
+            dpb.insert(general_test_reference(poc, 500)).unwrap();
+        }
+        let list = |deltas: &[i32]| VvcRefPicListStruct {
+            ltrp_in_header_flag: false,
+            entries: deltas
+                .iter()
+                .map(|&delta_poc| VvcRefPicEntry::ShortTerm { delta_poc })
+                .collect(),
+        };
+        let lists = [list(&[-1, -2]), list(&[-1])];
+        // Current POC 3 references POC 2 actively and POC 0 in an inactive entry.
+        let view = dpb.active_list(3, &lists[0], 1).unwrap();
+        dpb.finish_picture(3, &lists, Some(general_test_reference(3, 700)))
+            .unwrap();
+        assert_eq!(
+            dpb.frames.iter().map(|f| f.poc).collect::<Vec<_>>(),
+            [0, 2, 3]
+        );
+        assert!(std::sync::Arc::ptr_eq(&view[0], &dpb.frames[1]));
+        // A non-reference current picture is not retained; all three old refs survive.
+        let lists = [list(&[-1, -1, -2]), VvcRefPicListStruct::default()];
+        assert!(
+            dpb.finish_picture(4, &lists, Some(general_test_reference(4, 800)))
+                .is_err()
+        );
+        dpb.finish_picture(4, &lists, None).unwrap();
+        assert_eq!(
+            dpb.frames.iter().map(|f| f.poc).collect::<Vec<_>>(),
+            [0, 2, 3]
+        );
     }
 
     #[test]

@@ -1,6 +1,35 @@
 # H.266 / VVC Implementation Status (`rustmpeg-video::vvc`)
 
-## Video stabilization wave 3 (2026-11-29)
+## Video stabilization wave 4 (2026-11-29)
+
+The general coding-tree decoder now records the intra CU origin and caps the
+luma deblocking filter length next to subblock-predicted CUs at a CU boundary
+(H.266 §8.8.3.4, Eq. 1229–1230 and 1240–1241). Textured RA10 is exact
+against both VTM 24.0 and VVdeC 3.3.0-dev in all five pictures (245,760 bytes,
+SHA-256 `ae4f3e3d6453b8825650f1fe99fb8b0a5c0b8db1d904f9df89aa6f01fd4571fe`).
+
+The native-depth DPB retains references named in both complete short-term
+RPLs, including inactive entries, instead of evicting the oldest picture.
+Non-reference pictures are not inserted; capacity and POC overflow are
+reported explicitly. POC derivation excludes non-reference and leading
+pictures from the previous temporal-ID-zero anchor (§8.3.1, §8.3.3).
+Long-term marking and complete CRA/GDR recovery semantics remain open.
+
+The default legacy decoder now propagates the SPS BDPCM enable flag, and
+the SPS and GCI signal compatible constraints. The three-picture `t8_bdpcm`
+probe is exact against both oracles without explicitly enabling options.
+Nonzero BDPCM modes in the legacy path still return Unsupported.
+The previously recorded 125-file subset was rechecked with the marking and
+BDPCM changes: 123 dual-oracle exact and two VTM-only 12-bit aliases.
+
+All nine independently generated VTM 10-bit inter probes pass, including
+the new 17-picture flat RA, LD and LDP streams. The integrated matrix passes
+21/24 VVC cases, including the VTM-only 12-bit row. Complex RA10/LD10/LDP10
+still reject CABAC termination; candidate AMVR/BCW changes without proven
+reconstruction equality were not retained. General chroma/CTU geometry
+remains limited. Stable beta is not established.
+
+## Historical video stabilization wave 3 (2026-11-29)
 
 The general decoder retains MMVD base, step and direction and derives the
 refined motion vector, including signed temporal scaling with ties toward

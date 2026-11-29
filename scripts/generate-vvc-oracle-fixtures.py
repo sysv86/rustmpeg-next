@@ -15,9 +15,9 @@ import struct
 import subprocess
 
 
-def write_source(path, textured):
+def write_source(path, textured, frames=5):
     with path.open("wb") as output:
-        for t in range(5):
+        for t in range(frames):
             for plane, size in enumerate((128, 64, 64)):
                 if not textured:
                     output.write(struct.pack("<H", (676, 783, 369)[plane]) * size**2)
@@ -39,24 +39,29 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     flat = args.out / "flat10.yuv"
     texture = args.out / "texture10.yuv"
+    long_flat = args.out / "flat10-17.yuv"
     write_source(flat, False)
     write_source(texture, True)
+    write_source(long_flat, False, 17)
     cases = (
-        ("flat_ra10", "randomaccess", 0, flat),
-        ("flat_ld10", "lowdelay", 0, flat),
-        ("flat_ldp10", "lowdelay_P", 0, flat),
-        ("flat_ld10_aud", "lowdelay", 1, flat),
-        ("flat_ldp10_aud", "lowdelay_P", 1, flat),
-        ("texture_ra10", "randomaccess", 0, texture),
+        ("flat_ra10", "randomaccess", 0, flat, 5),
+        ("flat_ld10", "lowdelay", 0, flat, 5),
+        ("flat_ldp10", "lowdelay_P", 0, flat, 5),
+        ("flat_ld10_aud", "lowdelay", 1, flat, 5),
+        ("flat_ldp10_aud", "lowdelay_P", 1, flat, 5),
+        ("texture_ra10", "randomaccess", 0, texture, 5),
+        ("flat_ra17", "randomaccess", 0, long_flat, 17),
+        ("flat_ld17", "lowdelay", 0, long_flat, 17),
+        ("flat_ldp17", "lowdelay_P", 0, long_flat, 17),
     )
     manifest = []
-    for name, mode, aud, source in cases:
+    for name, mode, aud, source, frames in cases:
         config = args.config_dir / f"encoder_{mode}_vtm.cfg"
         stream = args.out / f"{name}.vvc"
         recon = args.out / f"{name}.recon.yuv"
         cmd = [args.vtmenc, "-c", str(config), "-i", str(source),
                "-b", str(stream), "-o", str(recon), "-wdt", "128", "-hgt", "128",
-               "-fr", "30", "-f", "5", "-q", "26", "--InputBitDepth=10",
+               "-fr", "30", "-f", str(frames), "-q", "26", "--InputBitDepth=10",
                "--InternalBitDepth=10", "--OutputBitDepth=10", "--InputChromaFormat=420",
                f"--AccessUnitDelimiter={aud}"]
         with (args.out / f"{name}.log").open("w", encoding="utf-8") as log:
@@ -64,12 +69,12 @@ def main():
             log.flush()
             subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT,
                            timeout=180)
-        if not stream.stat().st_size or recon.stat().st_size != 245760:
+        if not stream.stat().st_size or recon.stat().st_size != frames * 49152:
             raise ValueError(f"{name}: missing bitstream or incorrect reconstruction size")
         manifest.append({"case": name, "stream": stream.name,
                          "sha256": hashlib.sha256(stream.read_bytes()).hexdigest(),
                          "width": 128, "height": 128, "bit_depth": 10,
-                         "chroma": "420", "frames": 5, "aud": bool(aud)})
+                         "chroma": "420", "frames": frames, "aud": bool(aud)})
         print(stream, flush=True)
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n",
                                            encoding="utf-8")

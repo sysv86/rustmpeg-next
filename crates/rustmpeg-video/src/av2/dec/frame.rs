@@ -243,7 +243,7 @@ pub fn decode_frame<BD: BitDepth>(
     prev_segmap: Option<&SegmentMap>,
 ) -> Result<DecodedFrameParts<BD::Pixel>> {
     let (rec, seg_map, ccso_map, _) =
-        decode_frame_with_context(bd, seq, fh, tiles, dpb, n_cols, prev_segmap, None)?;
+        decode_frame_with_context(bd, seq, fh, tiles, dpb, n_cols, prev_segmap, (None, None))?;
     Ok((rec, seg_map, ccso_map))
 }
 
@@ -256,18 +256,28 @@ pub(super) fn decode_frame_with_context<BD: BitDepth>(
     dpb: &ReferenceDpb<BD::Pixel>,
     n_cols: usize,
     prev_segmap: Option<&SegmentMap>,
-    prev_cdf: Option<&CdfContext>,
+    ref_cdfs: (Option<&CdfContext>, Option<&CdfContext>),
 ) -> Result<DecodedFrameContext<BD::Pixel>> {
     validate_tools(seq, fh)?;
     let inherits_cdf = fh.primary_ref_frame != crate::av2::headers::PRIMARY_REF_NONE
         && fh.no_cross_frame_context == 0;
     let initial_cdf = if inherits_cdf {
-        if seq.avg_cdf && seq.avg_cdf_type == 0 {
-            return Err(Av2Error::Unsupported("reference CDF blending".to_string()));
-        }
-        prev_cdf
+        let mut initial = ref_cdfs
+            .0
             .copied()
-            .ok_or_else(|| Av2Error::BitstreamError("missing primary reference CDF".to_string()))?
+            .ok_or_else(|| Av2Error::BitstreamError("missing primary reference CDF".to_string()))?;
+        // §5.18.3 set_primary_ref_frame_and_ctx: TIP output and inactive BRU
+        // frames do not reach this ordinary tile decoder.
+        if seq.avg_cdf
+            && seq.avg_cdf_type == 0
+            && fh.secondary_ref_frame != crate::av2::headers::PRIMARY_REF_NONE
+        {
+            let secondary = ref_cdfs.1.ok_or_else(|| {
+                Av2Error::BitstreamError("missing secondary reference CDF".to_string())
+            })?;
+            update_frame_cdf(&mut initial, Some(secondary));
+        }
+        initial
     } else {
         CdfContext::new(fh.quant.yac)
     };
@@ -720,38 +730,47 @@ pub(super) fn decode_frame_with_context<BD: BitDepth>(
     Ok((rec, seg_map, ccso_blks, saved_cdf))
 }
 
-// §7.5: retain the probabilities and adaptation rate, decay each symbol count.
-// Mode and motion-vector rows store the count separately; coefficient rows
-// use a packed adaptation word with padding to their declared row stride.
+// §7.5 decay or §6.17.2 blend each CDF row. Mode and motion-vector rows
+// store the count separately; coefficient rows can pack the adaptation word.
 trait CdfRows {
-    fn decay_counts(&mut self);
+    fn update_rows(&mut self, secondary: Option<&Self>);
 }
 
 impl<const N: usize> CdfRows for [u16; N] {
-    fn decay_counts(&mut self) {
-        self[N - 1] = (3 * self[N - 1]) >> 2;
+    fn update_rows(&mut self, secondary: Option<&Self>) {
+        if let Some(other) = secondary {
+            crate::av2::cdf::blend_cdf_row(self, other);
+        } else {
+            self[N - 1] = (3 * self[N - 1]) >> 2;
+        }
     }
 }
 
 impl<T: CdfRows, const N: usize> CdfRows for [T; N] {
-    fn decay_counts(&mut self) {
-        for row in self {
-            row.decay_counts();
+    fn update_rows(&mut self, secondary: Option<&Self>) {
+        for (i, row) in self.iter_mut().enumerate() {
+            row.update_rows(secondary.map(|other| &other[i]));
         }
     }
 }
 
 fn decay_frame_cdf(cdf: &mut CdfContext) {
+    update_frame_cdf(cdf, None);
+}
+
+fn update_frame_cdf(cdf: &mut CdfContext, secondary: Option<&CdfContext>) {
     use crate::av2::cdf::{CdfModeContext, CdfMvContext};
-    macro_rules! decay_fields {
-        ($kind:ident, $obj:expr, $($field:ident),+ $(,)?) => {{
+    macro_rules! update_fields {
+        ($kind:ident, $obj:expr, $secondary:expr, $($field:ident),+ $(,)?) => {{
             let $kind { $($field),+ } = $obj;
-            $($field.decay_counts();)+
+            let other = $secondary;
+            $($field.update_rows(other.map(|other| &other.$field));)+
         }};
     }
-    decay_fields!(
+    update_fields!(
         CdfModeContext,
         &mut cdf.m,
+        secondary.map(|other| &other.m),
         y_mode_set,
         y_mode_index,
         y_mode_offset,
@@ -883,10 +902,14 @@ fn decay_frame_cdf(cdf: &mut CdfContext) {
         cwp_idx,
         fsc_mode
     );
-    for mv in [&mut cdf.mv, &mut cdf.dmv] {
-        decay_fields!(
+    for (mv, other_mv) in [
+        (&mut cdf.mv, secondary.map(|other| &other.mv)),
+        (&mut cdf.dmv, secondary.map(|other| &other.dmv)),
+    ] {
+        update_fields!(
             CdfMvContext,
             mv,
+            other_mv,
             use_most_probable_precision,
             pb_mv_precision,
             use_amvd,
@@ -939,14 +962,42 @@ fn decay_frame_cdf(cdf: &mut CdfContext) {
         (4560, 4656, 8, 5),
         (4656, 4676, 4, 3),
     ] {
-        for row in cdf.coef.data[start..end].chunks_exact_mut(stride) {
-            if row.len() >= n + 2 && row[n] <= 124 {
-                row[n + 1] = (3 * row[n + 1]) >> 2;
-            } else {
-                let count = row[n] & 0xff;
-                row[n] = (row[n] & 0xff00) | ((3 * count) >> 2);
-            }
+        for (i, row) in cdf.coef.data[start..end]
+            .chunks_exact_mut(stride)
+            .enumerate()
+        {
+            let other =
+                secondary.map(|s| &s.coef.data[start + i * stride..start + (i + 1) * stride]);
+            update_coef_row(row, other, n);
         }
+    }
+}
+
+fn update_coef_row(row: &mut [u16], secondary: Option<&[u16]>, n: usize) {
+    // Match the representation selected by the entropy decoder. A packed row
+    // stores the parameter in the upper byte and the count in the lower byte.
+    let separate = row.len() >= n + 2 && row[n] <= 124;
+    let count = if separate { row[n + 1] } else { row[n] & 0xff };
+    let count = if let Some(other) = secondary {
+        let other_count = if other.len() >= n + 2 && other[n] <= 124 {
+            other[n + 1]
+        } else {
+            other[n] & 0xff
+        };
+        // §6.17.2: blend probabilities in inverse form before rounding.
+        for (primary, saved) in row[..n].iter_mut().zip(&other[..n]) {
+            let inv = 32768 - u32::from(*primary);
+            let saved_inv = 32768 - u32::from(*saved);
+            *primary = (32768 - ((7 * inv + saved_inv + 4) >> 3)) as u16;
+        }
+        (7 * count + other_count + 4) >> 3
+    } else {
+        (3 * count) >> 2
+    };
+    if separate {
+        row[n + 1] = count;
+    } else {
+        row[n] = (row[n] & 0xff00) | count;
     }
 }
 
@@ -6315,6 +6366,59 @@ mod shared_chroma_tests {
             &[100, 1000, 10000, 20000, (93 << 8) | 24, 0, 0, 0]
         );
         assert_eq!(cdf.coef.eob_base_y_tok_hf(0, 0), &[100, 20000, 0, 14]);
+    }
+
+    #[test]
+    fn reference_cdf_blending_preserves_primary_rates_and_coefficient_padding() {
+        let mut primary = CdfContext::new(100);
+        let mut secondary = CdfContext::new(140);
+        primary.m.y_mode_set = [1000, 10000, 20000, 93, 32];
+        secondary.m.y_mode_set = [1004, 14000, 24000, 31, 0];
+        primary.mv.joint_shell_set = [22000, 25, 19];
+        secondary.mv.joint_shell_set = [14000, 31, 3];
+        primary.dmv.joint_shell_set = [11000, 25, 1];
+        secondary.dmv.joint_shell_set = [19000, 31, 9];
+        primary
+            .coef
+            .skip(0, 0, 0)
+            .copy_from_slice(&[10000, (31 << 8) | 17]);
+        secondary
+            .coef
+            .skip(0, 0, 0)
+            .copy_from_slice(&[18000, (93 << 8) | 1]);
+        primary.coef.eob_bin_16(0).copy_from_slice(&[
+            100,
+            1000,
+            10000,
+            20000,
+            (93 << 8) | 32,
+            0,
+            0,
+            0,
+        ]);
+        secondary
+            .coef
+            .eob_bin_16(0)
+            .copy_from_slice(&[500, 1800, 18000, 28000, 31, 0, 0, 0]);
+        primary
+            .coef
+            .eob_base_y_tok_hf(0, 0)
+            .copy_from_slice(&[100, 20000, 0, 19]);
+        secondary
+            .coef
+            .eob_base_y_tok_hf(0, 0)
+            .copy_from_slice(&[900, 28000, (31 << 8) | 3, 0]);
+        update_frame_cdf(&mut primary, Some(&secondary));
+        // A half-probability tie rounds down; a half-count tie rounds up.
+        assert_eq!(primary.m.y_mode_set, [1000, 10500, 20500, 93, 28]);
+        assert_eq!(primary.mv.joint_shell_set, [21000, 25, 17]);
+        assert_eq!(primary.dmv.joint_shell_set, [12000, 25, 2]);
+        assert_eq!(primary.coef.skip(0, 0, 0), &[11000, (31 << 8) | 15]);
+        assert_eq!(
+            primary.coef.eob_bin_16(0),
+            &[150, 1100, 11000, 21000, (93 << 8) | 28, 0, 0, 0]
+        );
+        assert_eq!(primary.coef.eob_base_y_tok_hf(0, 0), &[200, 21000, 0, 17]);
     }
 
     #[test]

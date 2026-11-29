@@ -1,6 +1,21 @@
 # Verification Debt (`rustmpeg-next` H.266/VVC)
 
-## Stabilization wave 3 (2026-11-29)
+## Stabilization wave 4 (2026-11-29)
+
+The integrated smoke matrix passes 39/42 cases: all 18 AV2 cases and 21/24
+VVC cases. Complex VVC RA10/LD10/LDP10 still reject CABAC termination.
+Textured RA10 and the BDPCM enable-flag probe now match both VVC oracles.
+Short-term DPB marking, POC anchor handling and three 17-picture native-depth
+inter probes are verified. AV2 single-tile reference CDF averaging is verified
+on two independent four-picture flat streams; gradient and resolution-changing
+streams remain blockers outside the passing matrix. See the latest
+[VVC status](docs/vvc/STATUS.md) and [AV2 status](docs/AV2-RELEASE.md).
+These are scoped differential results, not full conformance or stable beta.
+Pre-merge workspace gates passed: 1,019 tests passed, zero failed, 21 ignored;
+all 15 explicitly executed AV2 oracle tests passed. Check, clippy, formatting,
+and license audit also passed.
+
+## Historical stabilization wave 3 (2026-11-29)
 
 The integrated smoke matrix passes 32/36 cases: all 16 AV2 cases and 16
 of 20 VVC cases. The remaining VVC failures are three CABAC termination

@@ -37,9 +37,9 @@ accept hexadecimal, `@file`, or standard input.
 
 ## H.266/VVC
 
-Latest stabilization: `d_ra8` and five flat native-depth inter probes are
-exact; textured RA10 differs by 106 bytes and three complex inter probes
-reject CABAC termination. Native-depth reference storage, MMVD, CIIP,
+Latest stabilization: `d_ra8`, textured RA10, the BDPCM enable-flag probe and
+eight flat native-depth inter probes are exact; three complex inter probes
+reject CABAC termination. Short-term DPB marking, POC anchors, native-depth reference storage, MMVD, CIIP,
 LMCS, SAO/ALF safety fixes and broader independent testing are recorded in
 [`docs/vvc/STATUS.md`](docs/vvc/STATUS.md). Full conformance is still pending.
 
@@ -74,9 +74,10 @@ landed on 2026-10-30 and are **DONE for their recorded matrices** (2026-11-12
 final status): deblocking, CDEF, CCSO/GDF, loop restoration,
 segmentation/VAQ, NEWMV/switchable subpel, compound/wedge/CWP, warped motion,
 transform sets/WHT/DPCM, extended partitions, palette/IntraBC, and film grain.
-The latest stabilization matrix passes all 16 AV2 cases, including three
+The latest stabilization matrix passes all 18 AV2 cases, including five
 independent AVM probes and the generated multi-superblock warp regression.
-Scaled warp and averaged reference CDF paths remain unsupported. The historical
+Single-tile reference CDF averaging is verified on flat streams; scaled warp,
+multi-tile averaging and non-exact gradient inter remain blockers. The historical
 256x192 QP 20 frame-1 luma divergence has not been reverified in this matrix.
 Release close-out status,
 the per-unit support table, and the exact verification commands are in

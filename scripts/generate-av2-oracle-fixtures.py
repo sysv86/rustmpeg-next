@@ -3,7 +3,7 @@
 """Generate deterministic AV2 external-oracle fixtures using stock AVM v1.0.0.
 
 No AVM implementation source or binary fixture is included in the repository.
-The warp fixture intentionally exercises a known reconstruction blocker.
+The warp and averaged-CDF fixtures exercise independent decoder paths.
 """
 
 import argparse
@@ -51,19 +51,32 @@ def write_source(path, width, height, frames):
                     for y in range(height//2) for x in range(width//2)))
 
 
+def write_flat_source(path, width, height, frames):
+    with path.open("wb") as output:
+        output.write(f"YUV4MPEG2 W{width} H{height} F30:1 Ip A1:1 C420jpeg\n".encode())
+        for t in range(frames):
+            output.write(b"FRAME\n")
+            output.write(bytes([64 + 8*t]) * (width * height))
+            output.write(bytes([115 + t]) * (width * height // 4))
+            output.write(bytes([142 - t]) * (width * height // 4))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--avmenc", required=True, help="external AVM v1.0.0 encoder")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    for name, width, height, frames, warp in (
-            ("edge", 64, 64, 1, 0), ("inter", 256, 192, 3, 0),
-            ("warp", 256, 192, 3, 1)):
+    for name, width, height, frames, warp, avg_cdf in (
+            ("edge", 64, 64, 1, 0, 0), ("inter", 256, 192, 3, 0, 0),
+            ("warp", 256, 192, 3, 1, 0),
+            ("avg64", 64, 64, 4, 0, 1), ("avg256", 256, 192, 4, 0, 1)):
         source = args.out / f"{name}.y4m"
         stream = args.out / f"{name}.ivf"
-        write_source(source, width, height, frames)
-        cmd = [args.avmenc, *AVM_FLAGS, f"--limit={frames}",
+        (write_flat_source if avg_cdf else write_source)(source, width, height, frames)
+        flags = ([flag for flag in AVM_FLAGS if not flag.startswith("--enable-avg-cdf=")]
+                 + ["--enable-avg-cdf=1", "--avg-cdf-type=0"] if avg_cdf else AVM_FLAGS)
+        cmd = [args.avmenc, *flags, f"--limit={frames}",
                f"--enable-warped-motion={warp}", f"--enable-warp-delta={warp}",
                "-o", str(stream), str(source)]
         with (args.out / f"{name}.log").open("w", encoding="utf-8") as log:

@@ -100,11 +100,11 @@ python3 scripts/check-video-conformance.py \
 The runner checks decoded frame sizes and counts, compares reconstruction bytes,
 and preserves commands, outputs, and a JSON report in a fresh scratch directory.
 `--av2-input` and `--vvc-input` accept independent IVF and 8/10-bit Annex-B
-streams. To generate the independent AV2 key/inter/warp probes, run
+streams. To generate the five independent AV2 key/inter/warp/averaged-CDF probes, run
 `python3 scripts/generate-av2-oracle-fixtures.py --avmenc "$AVMENC" --out "$WORK/av2-fixtures"`
 with AVM v1.0.0; supply each resulting IVF separately to `--av2-input`.
-To reproduce the six independent 10-bit VVC inter probes (flat RA, LD and LDP,
-LD/LDP with AUD, and textured RA), run
+To reproduce the nine independent 10-bit VVC inter probes (five-picture flat
+RA, LD and LDP, LD/LDP with AUD, textured RA, and 17-picture flat RA/LD/LDP), run
 `python3 scripts/generate-vvc-oracle-fixtures.py --vtmenc "$VTMENC" --config-dir "$VTM_CFG" --out "$WORK/vvc-fixtures"`
 with VTM 24.0 and its stock encoder configurations. Pass
 `--vvc-manifest "$WORK/vvc-fixtures/manifest.json"` to the differential runner

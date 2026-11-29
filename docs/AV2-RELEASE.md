@@ -1,6 +1,33 @@
 # AV2 release close-out (units 1–13)
 
-## Stabilization wave 3 (2026-11-29)
+## Stabilization wave 4 (2026-11-29)
+
+Reference CDF selection and averaging (`avg_cdf_type=0`) follow AV2 v1.0.0
+§5.18.3 and §6.17.2 for the supported ordinary tile path. The decoder retains
+full display order hints and reference-picture identity for selection, blends
+distinct inherited CDFs with the normative 7:1 weighting and rounding, and
+preserves adaptation state and padding. The two independent four-picture
+flat I420 AVM probes (64x64 and 256x192) are exact against both dav2d
+`cef3280` and AVM `e0e3aa8`; the ignored regression additionally verifies
+distinct selected reference CDFs with differing inherited state. Their
+avg-disabled companion streams also match both oracles.
+
+All 18 integrated AV2 smoke cases pass (13 generated and five independent
+AVM streams). The fixture generator reproduces the averaged-CDF streams
+byte-for-byte. The Y4M writer rejects incompatible frame dimensions, format
+and plane lengths before writing a frame marker; the decode example uses
+the decoded first-picture geometry, not the IVF nominal dimensions.
+
+Remaining blockers: gradient four-picture probes still differ at picture
+four, with avg off/on respectively 380/250 bytes at 64x64 and
+17,875/16,824 bytes at 256x192. Scaled warp and multi-tile CDF averaging
+remain unsupported. Independently encoded resolution-changing probes
+(256x192 followed by 205x154, warp enabled/disabled) failed chroma syntax
+in picture four before the Y4M guard; this is not evidence of scaled-MC
+conformance. Other textured probes had disagreeing external oracles and
+are not counted as passes. Stable beta is not established.
+
+## Historical stabilization wave 3 (2026-11-29)
 
 All 16 AV2 smoke cases (13 generated and three independent AVM streams)
 are byte-exact against dav2d `cef3280` and AVM `e0e3aa8`. The independent

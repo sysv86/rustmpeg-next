@@ -609,6 +609,8 @@ impl<'a> Gen<'a> {
                     mip,
                     split64,
                     isp,
+                    cu_x: x as u16,
+                    cu_y: y as u16,
                     ..LumaCell::default()
                 };
             }
@@ -6062,6 +6064,37 @@ fn luma_lens(size_p: u16, size_q: u16) -> (usize, usize) {
     (side(size_p), side(size_q))
 }
 
+/// H.266 §8.8.3.4, Eq. 1229–1230 and 1240–1241: limit filter
+/// lengths next to a coding-block edge with subblock prediction.
+fn subblock_boundary_lens(
+    (lp, lq): (usize, usize),
+    p: Option<LumaCell>,
+    q: Option<LumaCell>,
+    x: usize,
+    y: usize,
+    vertical: bool,
+) -> (usize, usize) {
+    let Some(q) = q else { return (lp, lq) };
+    let (pos, origin) = if vertical {
+        (x, usize::from(q.cu_x))
+    } else {
+        (y, usize::from(q.cu_y))
+    };
+    if pos != origin {
+        return (lp, lq);
+    }
+    // A length greater than five implies a transform dimension of at least
+    // 32, hence more than one subblock along this axis.
+    (
+        if p.is_some_and(|c| c.affine) {
+            lp.min(5)
+        } else {
+            lp
+        },
+        if q.affine { lq.min(5) } else { lq },
+    )
+}
+
 /// `maxFilterLengthP`/`maxFilterLengthQ` of a chroma block edge (H.266 §8.8.3.3).
 ///
 /// Both sides must span at least eight chroma samples for the strong filter; on a
@@ -6242,7 +6275,14 @@ fn apply_deblock(g: &mut Gen<'_>) {
             let lc = ((y / 4) * g.tu_y_w) + (x / 4 - 1);
             let rc = (y / 4) * g.tu_y_w + x / 4;
             if g.tu_y[lc] != u32::MAX && g.tu_y[rc] != u32::MAX && g.tu_y[lc] != g.tu_y[rc] {
-                let (lp, lq) = luma_lens(g.tu_wy[lc], g.tu_wy[rc]);
+                let (lp, lq) = subblock_boundary_lens(
+                    luma_lens(g.tu_wy[lc], g.tu_wy[rc]),
+                    g.lcell(x - 1, y),
+                    g.lcell(x, y),
+                    x,
+                    y,
+                    true,
+                );
                 let mut lines = [[0i32; 16]; 4];
                 for (i, line) in lines.iter_mut().enumerate() {
                     let yy = (y + i).min(h - 1);
@@ -6293,7 +6333,14 @@ fn apply_deblock(g: &mut Gen<'_>) {
                 && g.tu_y[bc] != u32::MAX
                 && g.tu_y[tc_cell] != g.tu_y[bc]
             {
-                let (lp, lq) = luma_lens(g.tu_hy[tc_cell], g.tu_hy[bc]);
+                let (lp, lq) = subblock_boundary_lens(
+                    luma_lens(g.tu_hy[tc_cell], g.tu_hy[bc]),
+                    g.lcell(x, y - 1),
+                    g.lcell(x, y),
+                    x,
+                    y,
+                    false,
+                );
                 let mut lines = [[0i32; 16]; 4];
                 for (i, line) in lines.iter_mut().enumerate() {
                     let xx = (x + i).min(w - 1);
@@ -6988,6 +7035,38 @@ fn split_cabac_entry_points<'a>(cabac: &'a [u8], offsets: &[u32]) -> Vec<&'a [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subblock_prediction_caps_deblock_lengths_at_cu_edges() {
+        let predicted = LumaCell {
+            affine: true,
+            cu_x: 32,
+            cu_y: 0,
+            ..Default::default()
+        };
+        let intra = LumaCell {
+            intra: true,
+            cu_x: 0,
+            cu_y: 64,
+            ..Default::default()
+        };
+        assert_eq!(
+            subblock_boundary_lens((7, 7), Some(predicted), Some(intra), 40, 64, false),
+            (5, 7)
+        );
+        assert_eq!(
+            subblock_boundary_lens((7, 7), Some(intra), Some(predicted), 32, 24, true),
+            (7, 5)
+        );
+        assert_eq!(
+            subblock_boundary_lens((7, 7), Some(predicted), Some(predicted), 40, 24, true),
+            (7, 7)
+        );
+        assert_eq!(
+            subblock_boundary_lens((3, 1), Some(predicted), Some(intra), 40, 64, false),
+            (3, 1)
+        );
+    }
 
     #[test]
     fn regular_merge_payload_retains_mmvd_and_ciip_indices() {

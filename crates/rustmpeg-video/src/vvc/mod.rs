@@ -1869,24 +1869,22 @@ impl VvcDecoder {
         poc_lsb_bits: u8,
         max_num_reorder_pics: u32,
         ph: &hls::VvcPictureHeader,
-        is_idr: bool,
+        nal_type: VvcNalType,
         temporal_id: u8,
-    ) -> i32 {
-        let max_poc_lsb = 1i32 << poc_lsb_bits;
-        let poc_lsb = (ph.poc_lsb as i32) & (max_poc_lsb - 1);
-        let poc = if is_idr {
-            if ph.poc_msb_present {
-                ph.poc_msb as i32 * max_poc_lsb + poc_lsb
-            } else {
-                poc_lsb
-            }
+    ) -> Result<i32, VvcError> {
+        let max_poc_lsb = 1i64 << poc_lsb_bits;
+        let poc_lsb = i64::from(ph.poc_lsb) & (max_poc_lsb - 1);
+        let clvss = matches!(nal_type, VvcNalType::IdrWRadl | VvcNalType::IdrNLp)
+            || (self.prev_pic_poc.is_none() && nal_type.is_irap());
+        let poc = if ph.poc_msb_present {
+            i64::from(ph.poc_msb) * max_poc_lsb + poc_lsb
+        } else if clvss {
+            poc_lsb
         } else {
-            let prev = self.prev_tid0_poc;
+            let prev = i64::from(self.prev_tid0_poc);
             let prev_lsb = prev & (max_poc_lsb - 1);
             let prev_msb = prev - prev_lsb;
-            let msb = if ph.poc_msb_present {
-                ph.poc_msb as i32 * max_poc_lsb
-            } else if poc_lsb < prev_lsb && prev_lsb - poc_lsb >= max_poc_lsb / 2 {
+            let msb = if poc_lsb < prev_lsb && prev_lsb - poc_lsb >= max_poc_lsb / 2 {
                 prev_msb + max_poc_lsb
             } else if poc_lsb > prev_lsb && poc_lsb - prev_lsb > max_poc_lsb / 2 {
                 prev_msb - max_poc_lsb
@@ -1895,12 +1893,19 @@ impl VvcDecoder {
             };
             msb + poc_lsb
         };
-        if temporal_id == 0 {
+        let poc = i32::try_from(poc).map_err(|_| {
+            VvcError::Bitstream("picture order count outside signed 32-bit range".into())
+        })?;
+        // H.266 §8.3.1: prevTid0Pic excludes non-reference and leading pictures.
+        if temporal_id == 0
+            && !ph.non_ref_pic
+            && !matches!(nal_type, VvcNalType::Rasl | VvcNalType::Radl)
+        {
             self.prev_tid0_poc = poc;
         }
         self.output_delay = max_num_reorder_pics as usize;
         self.prev_pic_poc = Some(poc);
-        poc
+        Ok(poc)
     }
 
     /// Queue one decoded picture and return the next picture to output.
@@ -2150,9 +2155,9 @@ impl VvcDecoder {
                                     poc_lsb_bits,
                                     max_reorder,
                                     ph,
-                                    matches!(nal_type, VvcNalType::IdrWRadl | VvcNalType::IdrNLp),
+                                    nal_type,
                                     nal.temporal_id,
-                                ),
+                                )?,
                             _ => poc_lsb,
                         }
                     };
@@ -2170,6 +2175,7 @@ impl VvcDecoder {
                         eff_opts.enable_mip |= full_sps.mip_enabled;
                         eff_opts.enable_mrl |= full_sps.mrl_enabled;
                         eff_opts.enable_isp |= full_sps.isp_enabled;
+                        eff_opts.enable_bdpcm |= full_sps.bdpcm_enabled;
                         eff_opts.enable_jccr |= full_sps.joint_cbcr_enabled;
                         eff_opts.dep_quant |= full_sps.dep_quant_enabled;
                         eff_opts.sign_data_hiding |= full_sps.sign_data_hiding_enabled;
@@ -2314,7 +2320,7 @@ impl VvcDecoder {
                             )?;
                             let wy = gp.y.width as u32;
                             let hy = gp.y.height as u32;
-                            self.general_dpb.insert(inter::GeneralRefFrame {
+                            let reference = (!ph.non_ref_pic).then(|| inter::GeneralRefFrame {
                                 poc: slice_poc,
                                 is_long_term: false,
                                 y: gp.y.clone(),
@@ -2326,6 +2332,8 @@ impl VvcDecoder {
                                 ],
                                 mv_grid: gp.mv_grid,
                             });
+                            self.general_dpb
+                                .finish_picture(slice_poc, &sh.rpl, reference)?;
                             let mut vf = VvcFrame::new(wy, hy, bd, ChromaFormatIdc::Chroma420);
                             vf.y.data = gp.y.data;
                             vf.u.data = gp.u.data;
@@ -3180,6 +3188,51 @@ impl VvcRateController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_order_count_ignores_non_reference_and_leading_anchors() {
+        let mut decoder = VvcDecoder::new();
+        let mut ph = hls::VvcPictureHeader {
+            poc_lsb: 10,
+            ..Default::default()
+        };
+        assert_eq!(
+            decoder
+                .derive_picture_order_count(4, 0, &ph, VvcNalType::Cra, 0)
+                .unwrap(),
+            10
+        );
+        ph.poc_lsb = 2;
+        ph.non_ref_pic = true;
+        assert_eq!(
+            decoder
+                .derive_picture_order_count(4, 0, &ph, VvcNalType::Trail, 0)
+                .unwrap(),
+            18
+        );
+        ph.non_ref_pic = false;
+        assert_eq!(
+            decoder
+                .derive_picture_order_count(4, 0, &ph, VvcNalType::Radl, 0)
+                .unwrap(),
+            18
+        );
+        ph.poc_lsb = 8;
+        assert_eq!(
+            decoder
+                .derive_picture_order_count(4, 0, &ph, VvcNalType::Trail, 0)
+                .unwrap(),
+            8
+        );
+        ph.poc_msb_present = true;
+        ph.poc_msb = u32::MAX;
+        assert!(
+            decoder
+                .derive_picture_order_count(4, 0, &ph, VvcNalType::Trail, 0)
+                .is_err()
+        );
+        assert_eq!(decoder.prev_tid0_poc, 8);
+    }
 
     #[test]
     fn decoded_pictures_are_output_in_picture_order_count_order() {
@@ -4100,6 +4153,30 @@ mod tests {
         let err = decode_annexb_to_i420(&[stream.as_slice()])
             .expect_err("conflicting duplicate PPS must fail");
         assert!(matches!(err, VvcError::Bitstream(_)), "{err}");
+    }
+
+    #[test]
+    fn stateful_decoder_reads_bdpcm_enable_flag_from_sps() {
+        let opts = VvcEncoderOptions {
+            slice_options: SliceCodingOptions {
+                full_intra_modes: true,
+                enable_bdpcm: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut encoder = VvcMultiToolEncoder::new(opts).expect("encoder");
+        let au = encoder.encode_i420(&gradient(64, 64)).expect("encode");
+        let auto = VvcDecoder::new()
+            .decode_annexb_stream(&[au.data.as_slice()])
+            .expect("decode using SPS flags");
+        let explicit = VvcDecoder::with_options(opts.slice_options)
+            .decode_annexb_stream(&[au.data.as_slice()])
+            .expect("decode using explicit options");
+        assert_eq!(auto.len(), 1);
+        assert_eq!(auto[0].y, explicit[0].y);
+        assert_eq!(auto[0].u, explicit[0].u);
+        assert_eq!(auto[0].v, explicit[0].v);
     }
 
     #[test]

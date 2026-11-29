@@ -265,13 +265,17 @@ impl<P: Pixel> Decoder<P> {
     }
 
     fn previous_cdf(&self, fh: &FrameHeader) -> Option<&CdfContext> {
-        if fh.primary_ref_frame == PRIMARY_REF_NONE
+        self.reference_cdf(fh, fh.primary_ref_frame)
+    }
+
+    fn reference_cdf(&self, fh: &FrameHeader, reference: u8) -> Option<&CdfContext> {
+        if reference == PRIMARY_REF_NONE
             || fh.no_cross_frame_context != 0
-            || fh.primary_ref_frame >= fh.n_ref_frames
+            || reference >= fh.n_ref_frames
         {
             return None;
         }
-        let slot = *fh.refidx.get(fh.primary_ref_frame as usize)?;
+        let slot = *fh.refidx.get(reference as usize)?;
         self.cdf_contexts
             .get(usize::try_from(slot).ok()?)?
             .as_deref()
@@ -337,6 +341,9 @@ impl<P: Pixel> Decoder<P> {
                     present: true,
                     qidx,
                     poc: poc as i32,
+                    display_order_hint: fh.display_order_hint,
+                    showable: fh.show_immediate != 0 || fh.show_implicit != 0,
+                    frame_counter: self.frames_decoded,
                     ns: restoration_ns,
                     width: fh.width,
                     height: fh.height,
@@ -384,7 +391,10 @@ impl Decoder<u8> {
             &self.dpb,
             group.n_cols,
             prev_segmap,
-            self.previous_cdf(&group.fh),
+            (
+                self.previous_cdf(&group.fh),
+                self.reference_cdf(&group.fh, group.fh.secondary_ref_frame),
+            ),
         )?;
         let out = self.finish_frame(rec, grain, &group.fh, seg_map, ccso_map, cdf);
         Ok(Some(out))
@@ -419,7 +429,10 @@ impl Decoder<u16> {
             &self.dpb,
             group.n_cols,
             prev_segmap,
-            self.previous_cdf(&group.fh),
+            (
+                self.previous_cdf(&group.fh),
+                self.reference_cdf(&group.fh, group.fh.secondary_ref_frame),
+            ),
         )?;
         let out = self.finish_frame(rec, grain, &group.fh, seg_map, ccso_map, cdf);
         Ok(Some(out))
@@ -541,6 +554,94 @@ mod tests {
         let expected = read_y4m_frames(&out);
         std::fs::remove_file(&out).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    /// Independently encoded four-frame AVM stream with reference CDF blending.
+    #[test]
+    #[ignore = "requires a locally generated AVM average-CDF stream and both oracles"]
+    fn av2_external_average_reference_cdf_byte_exact() {
+        let avm = crate::av2::test_support::oracle_file("AVM_AVG_CDF_IVF")
+            .expect("set AVM_AVG_CDF_IVF to the four-frame fixture");
+        let dav2d = crate::av2::test_support::oracle_bin("DAV2D", "dav2d")
+            .expect("set DAV2D to the external oracle binary");
+        let avmdec = crate::av2::test_support::oracle_bin("AVMDEC", "avmdec")
+            .expect("set AVMDEC to the external oracle binary");
+        let prefix = format!("rustmpeg-avm-avg-cdf-{}", std::process::id());
+        let dav_out = std::env::temp_dir().join(format!("{prefix}-dav.y4m"));
+        let avm_out = std::env::temp_dir().join(format!("{prefix}-avm.y4m"));
+        assert!(
+            std::process::Command::new(dav2d)
+                .arg("-i")
+                .arg(&avm)
+                .arg("-o")
+                .arg(&dav_out)
+                .args([
+                    "--threads",
+                    "1",
+                    "--framedelay",
+                    "1",
+                    "--strict",
+                    "1",
+                    "--filmgrain",
+                    "0",
+                    "-q"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new(avmdec)
+                .args(["--threads=1", "--skip-film-grain", "-o"])
+                .arg(&avm_out)
+                .arg(&avm)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut reader = crate::av2::container::IvfReader::new(std::io::BufReader::new(
+            std::fs::File::open(avm).unwrap(),
+        ))
+        .unwrap();
+        let mut dec = Decoder::<u8>::new();
+        dec.set_apply_grain(false);
+        let mut actual = Vec::new();
+        let mut blends = 0;
+        while let Some(packet) = reader.read_packet().unwrap() {
+            let obus = hls::split_obus(&packet.data).unwrap();
+            dec.update_headers(&obus).unwrap();
+            let seq = dec.seq.as_ref().unwrap();
+            assert!(seq.avg_cdf && seq.avg_cdf_type == 0);
+            if let Some(group) = decode_group(seq, &obus, &dec.ref_info).unwrap() {
+                let fh = &group.fh;
+                if fh.primary_ref_frame != PRIMARY_REF_NONE
+                    && fh.secondary_ref_frame != PRIMARY_REF_NONE
+                    && fh.no_cross_frame_context == 0
+                {
+                    let primary = dec.previous_cdf(fh).unwrap();
+                    let secondary = dec.reference_cdf(fh, fh.secondary_ref_frame).unwrap();
+                    assert!(!std::ptr::eq(primary, secondary));
+                    assert!(
+                        primary.m.skip != secondary.m.skip
+                            || primary.m.intra != secondary.m.intra
+                            || primary.m.single_mode != secondary.m.single_mode
+                            || primary.coef.data != secondary.coef.data
+                    );
+                    blends += 1;
+                }
+            }
+            if let Some(frame) = dec.decode_packet(&packet.data).unwrap() {
+                actual.push(raw8_bytes(&frame.frame));
+            }
+        }
+        assert!(blends > 0, "fixture must blend distinct inherited CDFs");
+        assert_eq!(actual.len(), 4);
+        let dav_expected = read_y4m_frames(&dav_out);
+        let avm_expected = read_y4m_frames(&avm_out);
+        std::fs::remove_file(dav_out).unwrap();
+        std::fs::remove_file(avm_out).unwrap();
+        assert_eq!(dav_expected, avm_expected, "external oracles disagree");
+        assert_eq!(actual, dav_expected);
     }
 
     fn assert_frames_equal(a: &RawFrame<u8>, b: &RawFrame<u8>) {
