@@ -3491,7 +3491,9 @@ fn reconstruct_inter_cu(
         );
     }
     // Motion compensation (`InterPrediction::motionCompensation`).
-    let bdof = g.sps.bdof_enabled && !g.ph.bdof_disabled;
+    // VTM `xPredInterBi`: BDOF is disabled for symmetric MVD CUs
+    // (`!pu.cu->smvdMode`), even when the POC/ref setup is symmetric.
+    let bdof = g.sps.bdof_enabled && !g.ph.bdof_disabled && cu.smvd == 0;
     let dmvr = g.sps.dmvr_enabled && !g.ph.dmvr_disabled && cu.merge;
     let (py, pcb, pcr) = mc_block(g, node, &cand, bdof, dmvr)?;
     write_prediction(g, node, &py, &pcb, &pcr);
@@ -5612,8 +5614,13 @@ fn deblock_bs(g: &Gen<'_>, x: usize, y: usize, vertical: bool, is_tu_edge: bool)
     } else {
         (cbf(x, y - 1), cbf(x, y))
     };
-    filter::derive_boundary_strength(
-        p_intra, q_intra, pcbf, qcbf, is_tu_edge, pmv, qmv, pref, qref,
+    let (pdir, qdir) = (p.map_or(0, |c| c.inter_dir), q.map_or(0, |c| c.inter_dir));
+    let (pidx, qidx) = (
+        p.map_or([-1, -1], |c| c.ref_idx),
+        q.map_or([-1, -1], |c| c.ref_idx),
+    );
+    filter::derive_boundary_strength_with_dir(
+        p_intra, q_intra, pcbf, qcbf, is_tu_edge, pdir, qdir, pidx, qidx, pmv, qmv, pref, qref,
     )
 }
 

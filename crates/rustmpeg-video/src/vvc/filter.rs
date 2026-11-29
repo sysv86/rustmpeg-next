@@ -225,6 +225,44 @@ pub fn derive_boundary_strength(
     }
 }
 
+/// Variant of [`derive_boundary_strength`] with VTM's prediction-direction
+/// and reference-index checks (`DeblockingFilter.cpp:868-920`). The general
+/// decoder stores full per-cell state, so it compares uni- vs bi-prediction
+/// and both reference fields, not only the first valid MV.
+pub fn derive_boundary_strength_with_dir(
+    p_is_intra: bool,
+    q_is_intra: bool,
+    p_has_cbf: bool,
+    q_has_cbf: bool,
+    is_tu_edge: bool,
+    dir_p: u8,
+    dir_q: u8,
+    ref_idx_p: [i8; 2],
+    ref_idx_q: [i8; 2],
+    mv_p: Mv,
+    mv_q: Mv,
+    ref_poc_p: i32,
+    ref_poc_q: i32,
+) -> u8 {
+    if p_is_intra || q_is_intra {
+        return 2;
+    }
+    if is_tu_edge && (p_has_cbf || q_has_cbf) {
+        return 1;
+    }
+    if dir_p != dir_q || ref_idx_p != ref_idx_q {
+        return 1;
+    }
+    if ref_poc_p != ref_poc_q
+        || (mv_p.hor - mv_q.hor).abs() >= 8
+        || (mv_p.ver - mv_q.ver).abs() >= 8
+    {
+        1
+    } else {
+        0
+    }
+}
+
 /// Luma deblocking filter length for a transform side of `size` samples
 /// (H.266 §8.8.3.5; VTM `xSetMaxFilterLengthPQFromTransformSizes`,
 /// `DeblockingFilter.cpp:519-640`).
