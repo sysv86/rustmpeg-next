@@ -257,23 +257,14 @@ mod tests {
         for (dt, row) in NS.iter().enumerate() {
             for (sr, &ns) in row.iter().enumerate() {
                 let fs = super::super::tables::SRATE_KHZ[sr] as f32 * 1000.0;
-                let mut successes = 0usize;
                 for &nbytes in &sizes {
                     let signal = test_signal(ns, fs, (dt * 97 + sr * 13 + nbytes) as u64 + 1);
                     let mut encoder = ChannelEncoder::new(dt, sr).unwrap();
-                    match encoder.encode(&signal, 16, nbytes) {
-                        Ok(payload) => {
-                            assert_eq!(payload.len(), nbytes, "dt={dt} sr={sr} nbytes={nbytes}");
-                            successes += 1;
-                        }
-                        Err(Lc3Error::Encode(_)) => {}
-                        Err(error) => panic!("unexpected error for dt={dt} sr={sr}: {error}"),
-                    }
+                    let payload = encoder
+                        .encode(&signal, 16, nbytes)
+                        .unwrap_or_else(|error| panic!("dt={dt} sr={sr} nbytes={nbytes}: {error}"));
+                    assert_eq!(payload.len(), nbytes, "dt={dt} sr={sr} nbytes={nbytes}");
                 }
-                assert!(
-                    successes >= 3,
-                    "only {successes} feasible frame sizes for dt={dt} sr={sr}"
-                );
             }
         }
     }

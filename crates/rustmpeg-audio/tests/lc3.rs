@@ -309,3 +309,73 @@ fn concealment_before_any_good_frame_is_silent() {
         "concealment without a good frame must produce silence"
     );
 }
+
+#[test]
+fn malformed_second_channel_preserves_history_for_concealment() {
+    let stream = std::fs::read(data_dir().join("lc3_48k_10ms_stereo_96k.lc3")).unwrap();
+    let (config, _, frames) = parse_stream(&stream);
+    let mut tested = Lc3Decoder::new(config).unwrap();
+    let mut reference = Lc3Decoder::new(config).unwrap();
+    assert_eq!(
+        tested.decode_frame(frames[0]).unwrap().planes,
+        reference.decode_frame(frames[0]).unwrap().planes
+    );
+    let mut malformed = frames[1].to_vec();
+    let split = malformed.len().div_ceil(2);
+    malformed[split..].fill(0xff);
+    assert!(tested.decode_frame(&malformed).is_err());
+    let actual = tested.conceal_frame().unwrap();
+    let expected = reference.conceal_frame().unwrap();
+    assert_eq!(actual.frame_number, expected.frame_number);
+    assert_eq!(actual.sample_number, expected.sample_number);
+    assert_eq!(actual.planes, expected.planes);
+    assert_eq!(
+        tested.decode_frame(frames[2]).unwrap().planes,
+        reference.decode_frame(frames[2]).unwrap().planes
+    );
+}
+
+#[test]
+fn rate_44100_uses_the_48000_codec_clock() {
+    for (duration, ns) in [
+        (Lc3FrameDuration::Ms7_5, 360),
+        (Lc3FrameDuration::Ms10, 480),
+    ] {
+        let normal = Lc3Config {
+            frame_duration: duration,
+            ..Lc3Config::default()
+        };
+        let scaled = Lc3Config {
+            sample_rate: 44_100,
+            ..normal
+        };
+        assert_eq!(scaled.frame_samples(), ns);
+        let mut normal_encoder = Lc3Encoder::new(normal).unwrap();
+        let mut scaled_encoder = Lc3Encoder::new(scaled).unwrap();
+        let mut normal_decoder = Lc3Decoder::new(normal).unwrap();
+        let mut scaled_decoder = Lc3Decoder::new(scaled).unwrap();
+        for index in 0..4 {
+            let mut pcm = PcmFrame {
+                sample_rate: normal.sample_rate,
+                channels: 1,
+                bits_per_sample: 16,
+                frame_number: index as u64,
+                sample_number: (index * ns) as u64,
+                planes: vec![
+                    (0..ns)
+                        .map(|n| (12000.0 * ((index * ns + n) as f64 * 0.061).sin()).round() as i32)
+                        .collect(),
+                ],
+            };
+            let expected_payload = normal_encoder.encode_frame(&pcm, 80).unwrap();
+            pcm.sample_rate = 44_100;
+            let payload = scaled_encoder.encode_frame(&pcm, 80).unwrap();
+            assert_eq!(payload, expected_payload);
+            let expected = normal_decoder.decode_frame(&payload).unwrap();
+            let actual = scaled_decoder.decode_frame(&payload).unwrap();
+            assert_eq!(actual.planes, expected.planes);
+            assert_eq!(actual.sample_rate, 44_100);
+            assert_eq!(actual.sample_number, (index * ns) as u64);
+        }
+    }
+}

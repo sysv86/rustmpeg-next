@@ -2,7 +2,7 @@
 //! LC3 (Low Complexity Communication Codec) decoder.
 //!
 //! Implementation of the Bluetooth LC3 v1.0.1 decoder for 7.5 ms and 10 ms
-//! frames at 8, 16, 24, 32, and 48 kHz, mono or stereo. Each channel is coded
+//! frames at 8, 16, 24, 32, 44.1, and 48 kHz, mono or stereo. Each channel is coded
 //! independently in the payload (the stereo block is the concatenation of two
 //! mono frames), matching the LC3 tools and the specification's per-channel
 //! decoder model.
@@ -63,7 +63,8 @@ impl Lc3FrameDuration {
 /// LC3 decoder configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lc3Config {
-    /// Sampling rate in hertz: 8000, 16000, 24000, 32000, or 48000.
+    /// Sampling rate in hertz: 8000, 16000, 24000, 32000, 44100, or 48000.
+    /// At 44100 Hz the frame sample count is identical to 48000 Hz (LC3 §3.2.2).
     pub sample_rate: u32,
     /// Frame duration.
     pub frame_duration: Lc3FrameDuration,
@@ -92,10 +93,10 @@ impl Lc3Config {
             16_000 => 1,
             24_000 => 2,
             32_000 => 3,
-            48_000 => 4,
+            44_100 | 48_000 => 4,
             _ => {
                 return Err(Lc3Error::InvalidConfig(
-                    "LC3 sample rate must be 8, 16, 24, 32, or 48 kHz",
+                    "LC3 sample rate must be 8, 16, 24, 32, 44.1, or 48 kHz",
                 ));
             }
         };
@@ -222,7 +223,8 @@ impl ChannelDecoder {
         })
     }
 
-    fn decode(
+    /// Parses frame-local parameters without advancing synthesis or PLC history.
+    fn parse_spectrum(
         &mut self,
         payload: &[u8],
         dt: usize,
@@ -248,10 +250,15 @@ impl ChannelDecoder {
             return Err(Lc3Error::Bitstream("spectrum exceeds frame length"));
         }
         x.resize(ns, 0.0);
-        self.plc.retain(&x);
+        Ok(x)
+    }
+
+    /// Commits a successfully parsed channel to the synthesis history.
+    fn synthesize_good(&mut self, x: &[f32], nbytes: usize) -> Result<Vec<f32>, Lc3Error> {
+        self.plc.retain(x);
         self.plc.suspend();
         self.nbytes = nbytes;
-        let y = self.mdct.run(&x)?;
+        let y = self.mdct.run(x)?;
         self.ltpf.run(&y, nbytes)
     }
 
@@ -305,7 +312,9 @@ impl Lc3Decoder {
     /// Decodes one LC3 frame block into native integer PCM.
     ///
     /// For stereo, `payload` contains the two channel bitstreams concatenated;
-    /// each channel occupies `payload.len() / channels` bytes.
+    /// each channel occupies `payload.len() / channels` bytes, with any
+    /// remainder assigned to the first channel. A bitstream error leaves the
+    /// synthesis history unchanged, so the caller may conceal the frame.
     pub fn decode_frame(&mut self, payload: &[u8]) -> Result<PcmFrame, Lc3Error> {
         let channels = usize::from(self.config.channels);
         if payload.len() < 20 * channels {
@@ -318,18 +327,24 @@ impl Lc3Decoder {
         }
 
         let ns = tables::NS[self.dt][self.sr];
-        let mut planes = Vec::with_capacity(channels);
+        let mut spectra = Vec::with_capacity(channels);
         let mut offset = 0usize;
         for (index, decoder) in self.channels.iter_mut().enumerate() {
             let frame_bytes = base + usize::from(index < remainder);
             let start = offset;
             offset += frame_bytes;
-            let pcm = decoder.decode(
+            let spectrum = decoder.parse_spectrum(
                 &payload[start..start + frame_bytes],
                 self.dt,
                 self.sr,
                 frame_bytes,
             )?;
+            spectra.push((spectrum, frame_bytes));
+        }
+        // All channel bitstreams must be valid before advancing any history.
+        let mut planes = Vec::with_capacity(channels);
+        for (decoder, (spectrum, frame_bytes)) in self.channels.iter_mut().zip(spectra) {
+            let pcm = decoder.synthesize_good(&spectrum, frame_bytes)?;
             planes.push(quantize_plane(&pcm, self.config.bit_depth));
         }
         if planes.iter().any(|plane| plane.len() != ns) {

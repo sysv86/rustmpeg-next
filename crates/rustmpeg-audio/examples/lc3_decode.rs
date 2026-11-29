@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Decodes an LC3 binary file (liblc3 `lc3bin` format) to interleaved s16le.
+//! Decodes an LC3 binary file (liblc3 `lc3bin` format) to interleaved s16le or s24le.
 //!
-//! Usage: `cargo run -p rustmpeg-audio --example lc3_decode -- in.lc3 out.s16le`
+//! Usage: `cargo run -p rustmpeg-audio --example lc3_decode -- in.lc3 out.pcm [16|24]`
 
 use std::env;
 use std::fs::File;
@@ -17,10 +17,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let input = args
         .next()
-        .ok_or("usage: lc3_decode <input.lc3> <output.s16le>")?;
+        .ok_or("usage: lc3_decode <input.lc3> <output.pcm> [16|24]")?;
     let output = args
         .next()
-        .ok_or("usage: lc3_decode <input.lc3> <output.s16le>")?;
+        .ok_or("usage: lc3_decode <input.lc3> <output.pcm> [16|24]")?;
+    let bit_depth: u8 = args.next().map_or(Ok(16), |value| value.parse())?;
+    if args.next().is_some() {
+        return Err("unexpected LC3 decoder argument".into());
+    }
     let mut data = Vec::new();
     File::open(&input)?.read_to_end(&mut data)?;
 
@@ -28,8 +32,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("not an LC3 binary file".into());
     }
     let header_size = usize::from(read_u16(&data, 2));
+    if !(18..=data.len()).contains(&header_size) || read_u16(&data, 12) != 0 {
+        return Err("invalid or unsupported LC3 binary header".into());
+    }
     let sample_rate = u32::from(read_u16(&data, 4)) * 100;
-    let channels = read_u16(&data, 8) as u8;
+    let channels = u8::try_from(read_u16(&data, 8))?;
     let frame_us = u32::from(read_u16(&data, 10)) * 10;
     let duration = match frame_us {
         7500 => Lc3FrameDuration::Ms7_5,
@@ -40,13 +47,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sample_rate,
         frame_duration: duration,
         channels,
-        bit_depth: 16,
+        bit_depth,
     };
     let mut decoder = Lc3Decoder::new(config)?;
-    let mut pos = header_size.max(18);
+    let mut pos = header_size;
     let mut out = BufWriter::new(File::create(&output)?);
     let mut frames = 0usize;
-    while pos + 2 <= data.len() {
+    while pos < data.len() {
+        if data.len() - pos < 2 {
+            return Err("truncated LC3 frame size".into());
+        }
         let nbytes = usize::from(read_u16(&data, pos));
         pos += 2;
         if pos + nbytes > data.len() {
@@ -56,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pos += nbytes;
         for index in 0..frame.block_size() {
             for plane in &frame.planes {
-                out.write_all(&(plane[index] as i16).to_le_bytes())?;
+                out.write_all(&plane[index].to_le_bytes()[..usize::from(bit_depth / 8)])?;
             }
         }
         frames += 1;
