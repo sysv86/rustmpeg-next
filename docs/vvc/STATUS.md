@@ -1,61 +1,46 @@
 # H.266 / VVC Implementation Status (`rustmpeg-video::vvc`)
 
-## Current verification baseline (commit `79f4f0431287e197909d45df975bcc2493bea2c4`)
+## Current verification baseline (commit `862baa1`)
 
-This is the canonical baseline for this snapshot. The numbered wave sections
-below are historical records of earlier commits: their counts are the numbers
-measured for those changes, not the current baseline. The current numbers were
-re-measured from the release examples built in this worktree; nothing below is
-inherited from a previous run.
+This is the canonical baseline for this snapshot. Numbered sections below are
+historical per-wave records; their counts belong to the commits named in their
+headings and are not re-asserted here. All numbers below were re-measured at
+this commit.
 
 | Gate | Command | Result |
 | :--- | :--- | :--- |
-| Build | `cargo build --release --examples` in `$REPO` | pass (38 s) |
+| Build | `cargo build --release --examples` in `$REPO` | pass |
 | Full matrix | `REPO=$REPO DIR=$WORK/vvc-matrix VTM_BIN=$VTM_BIN VTM_ROOT=$VTM_ROOT VVDEC=$VVDEC bash $WORK/vvc-conf-full/run_conformance_full.sh` | **263 passed / 3 failed / 0 skipped** (266 checks) |
-| Strict 25-case | `REPO=$REPO DIR=$WORK/vvc-strict VTM=$VTM_BIN VVDEC=$VVDEC bash $WORK/vvc-conf/run_conformance.sh` | **50/50** (25 cases × 2 decoders, 0 `ENCODE FAIL`) |
-| License | `python3 scripts/check-licenses.py` in `$REPO` | OK (138 packages, 202 SPDX headers, all permissive) |
+| Strict 25-case | `REPO=$REPO DIR=$WORK/vvc-strict VTM=$VTM_BIN VVDEC=$VVDEC bash $WORK/vvc-conf/run_conformance.sh` | **50/50** (25 cases x VTM 24.0 + VVdeC 3.3, 0 `ENCODE FAIL`) |
+| Unit tests | `cargo test --workspace` | pass (0 failed) |
+| Lint/format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` | pass |
+| License | `python3 scripts/check-licenses.py` | OK (all permissive) |
 
-The matrix counts a PASS both for a successful decoder invocation and for the
-byte-for-byte `cmp` that follows it: reconstructed Y+U+V planes are compared
-against VTM 24.0 `DecoderApp` and VVdeC 3.3 `vvdecapp`, and in the last three
-rows our decoder output is compared against the VTM 24.0 `EncoderApp`
-reference. Size checks precede every comparison.
+The two non-decoder failures are unchanged oracle/harness limits: `b12_420`
+(VVdeC 3.3 rejects 12-bit) and `ctu16` (CTU size 16 cannot be signalled). The
+third failure is `d_ra8`: the decoder now reconstructs all five random-access
+pictures rather than returning a typed `Unsupported`, but the output is not
+byte-exact, so the row still fails `cmp`.
 
-The three FAIL rows, verbatim:
+Measured `cmp` diff counts (our Y/U/V versus VTM 24.0 `DecoderApp`):
 
-```text
-FAIL  b12_420: VVdeC decoder rc=255
-FAIL  ctu16 [modes,deblock]: ENCODE FAIL
-FAIL  d_ra8: rustmpeg decoder failed
-```
+| Picture | Y | U | V |
+| :--- | --: | --: | --: |
+| IDR (POC 0) | 0 | 0 | 0 |
+| POC 1 | 337 | 285 | 261 |
+| POC 2 | 51 | 123 | 177 |
+| POC 3 | 394 | 456 | 490 |
+| POC 4 | 0 | 13 | 11 |
 
-- `b12_420`: VVdeC 3.3 rejects `sps_bitdepth_minus8 > 2` (`bit depths above 10
-  are not supported`); VTM 24.0 decodes the same stream byte-exactly. This is an
-  oracle limitation, not a stream defect.
-- `ctu16`: `vvc_multitool_dump` returns a typed `unsupported --ctu-size 16`
-  (`sps_log2_ctu_size_minus5` cannot signal 16) without panicking.
-- `d_ra8`: `vvc_stateful_decode` reports `unsupported VVC feature: inter coding
-  unit reconstruction (motion compensation)`. All five pictures parse
-  bin-for-bin with VTM (§0k); reconstruction of inter CUs is missing.
-- The other decoder-side rows, `d_i8 decoder` and `d_i10 decoder`, PASS.
-
-Oracle setup is part of the reproduction: the default paths in both external
-scripts are stale. The `h266-package` umake release directory has no
-`DecoderApp`, and its `bin/DecoderAppStatic` exits with SIGSEGV (rc=139) on
-every stream, so a first run against it was discarded and is not cited here.
-A pristine VTM 24.0 build was made from
-`$WORK/h266-package/reference/vtm24.tar.gz` with
-`-DCMAKE_BUILD_TYPE=Release -DENABLE_TRACING=OFF
--DCMAKE_CXX_FLAGS="-Wno-unused-but-set-variable -Wno-unused-variable -Wno-unused-parameter"`
-(GCC 16.2.1 treats an unused variable in VTM's film-grain code as an error).
-`$VTM_BIN`/`VTM_ROOT` point at that build; `$VVDEC` is the recorded VVdeC 3.3
-binary. `$WORK` is the scratch root for the matrix and strict-harness outputs.
-
-Not re-run in this baseline: `cargo test --workspace`, `clippy -D warnings`,
-`cargo fmt --check`, the individual QP sweeps and CABAC bin traces described in
-the historical sections, and the GPU paths. Their historical results remain
-recorded in the sections below as claims from their own commits; they are not
-re-asserted as verified for this snapshot.
+All five pictures now parse bin-for-bin with VTM (section 0k) and reconstruct
+with merge/AMVP/affine/GPM/SMVD motion, per-4x4 affine interpolation, BDOF,
+DMVR and the complete in-loop filter chain. The remaining differences are
+pixel-level, not syntax-level. The largest remaining causes are: DMVR sub-PU
+SAD/BDOF selection (VTM `minCost` scale and the `minCost >= 2*dx*dy` rule),
+one deblock decision at POC 1 `(97,0)`, and chroma loop-filter rounding at
+POC 4 `(55,12)`/`(31,4)`. The instrumented VTM builds used to isolate these
+were re-verified byte-identical to the pristine decoder after every change.
+No QP-, size- or position-specific fix was committed.
 
 ## 0k. d_ra8 inter syntax: all five pictures parse bin-for-bin with VTM (2026-11-15)
 

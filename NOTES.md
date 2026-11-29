@@ -1,6 +1,6 @@
 # NOTES — codec progress
 
-Last updated: 2026-10-27.
+Last updated: 2026-11-29.
 
 Status legend: **done** / **partial** / **in progress** / **not started**.
 
@@ -37,17 +37,20 @@ accept hexadecimal, `@file`, or standard input.
 
 ## H.266/VVC
 
-Status at commit `79f4f0431287e197909d45df975bcc2493bea2c4`: full-matrix
-**263 passed / 3 failed / 0 skipped** and strict 25-case harness **50/50**,
-measured from release examples built in this worktree with a pristine VTM 24.0
-and VVdeC 3.3; license audit OK. The three failures are `b12_420` (VVdeC has no
-12-bit oracle), `ctu16` (typed rejection), and `d_ra8` (inter CU reconstruction
-missing after a bin-exact syntax parse). The encoder and decoder cover the
-multi-tool intra and Inter P/B subsets, 8/10/12-bit and 4:0:0/4:2:0/4:2:2/4:4:4
-geometry, in-loop filters, palette/IBC, RPR and group syntax; coverage and
-limits are specified in [`docs/vvc/STATUS.md`](docs/vvc/STATUS.md) and
-[`VERIFICATION_DEBT.md`](VERIFICATION_DEBT.md). `cargo test --workspace`,
-clippy and fmt were not re-run for this snapshot and are not asserted here.
+Status at commit `862baa1`: full-matrix **263 passed / 3 failed / 0 skipped**
+and strict 25-case harness **50/50**, measured with a pristine VTM 24.0 and
+VVdeC 3.3. `cargo test --workspace`, `clippy -D warnings`, `cargo fmt --check`
+and the license audit pass. The three failures are `b12_420` (VVdeC has no
+12-bit oracle), `ctu16` (CTU size 16 cannot be signalled), and `d_ra8`: the
+decoder now reconstructs all five random-access pictures, but they are not yet
+byte-exact (Y/U/V diff counts IDR `0/0/0`, POC 1 `337/285/261`, POC 2
+`51/123/177`, POC 3 `394/456/490`, POC 4 `0/13/11`). Remaining causes are
+DMVR sub-PU cost/BDOF selection, one deblock decision, and chroma rounding;
+they are recorded in [`docs/vvc/STATUS.md`](docs/vvc/STATUS.md) and
+[`VERIFICATION_DEBT.md`](VERIFICATION_DEBT.md). The encoder and decoder cover
+the multi-tool intra and Inter P/B subsets, 8/10/12-bit and
+4:0:0/4:2:0/4:2:2/4:4:4 geometry, in-loop filters, palette/IBC, RPR and group
+syntax.
 
 The formal scope of the intra profile is in
 [`docs/VVC-INTRA-PROFILE.md`](docs/VVC-INTRA-PROFILE.md). Full VVC remains a

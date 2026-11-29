@@ -1,16 +1,15 @@
 # Verification Debt (`rustmpeg-next` H.266/VVC)
 
-## Current verification baseline (commit `79f4f0431287e197909d45df975bcc2493bea2c4`)
+## Current verification baseline (commit `862baa1`)
 
-Measured on this snapshot, from release examples built in this worktree. The
-numbered sections below are historical per-wave records; their counts belong to
-the commits named in their headings and are not re-asserted for this snapshot.
+Measured at this commit from release examples; numbered sections below are
+historical per-wave records.
 
 ```bash
 cd "$REPO"
 cargo build --release --examples
 REPO="$REPO" DIR="$WORK/vvc-matrix" \
-  VTM_BIN="$VTM_BIN" VTM_ROOT="$WORK/vtm-src" VVDEC="$VVDEC" \
+  VTM_BIN="$VTM_BIN" VTM_ROOT="$VTM_ROOT" VVDEC="$VVDEC" \
   bash "$WORK/vvc-conf-full/run_conformance_full.sh"
 REPO="$REPO" DIR="$WORK/vvc-strict" \
   VTM="$VTM_BIN" VVDEC="$VVDEC" \
@@ -19,41 +18,23 @@ python3 scripts/check-licenses.py
 ```
 
 Results: build pass; full matrix **263 passed / 3 failed / 0 skipped** (266
-checks); strict harness **50/50** (25 cases on VTM 24.0 `DecoderApp` and VVdeC
-3.3 `vvdecapp`, 0 `ENCODE FAIL`); license audit OK (138 packages, 202 SPDX
-headers, all permissive).
+checks); strict harness **50/50**; `cargo test --workspace`,
+`clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all --
+--check` pass; license audit OK.
 
-Failures, verbatim:
+`d_ra8` now decodes all five pictures. Diff counts versus VTM 24.0
+`DecoderApp` (Y/U/V): IDR `0/0/0`, POC 1 `337/285/261`, POC 2 `51/123/177`,
+POC 3 `394/456/490`, POC 4 `0/13/11`. It is therefore still a FAIL row in the
+matrix even though the decoder no longer rejects the stream.
 
-```text
-FAIL  b12_420: VVdeC decoder rc=255
-FAIL  ctu16 [modes,deblock]: ENCODE FAIL
-FAIL  d_ra8: rustmpeg decoder failed
-```
-
-- `b12_420`: VVdeC 3.3 rejects `sps_bitdepth_minus8 > 2`; VTM 24.0 decodes the
-  same stream byte-exactly. Oracle limitation, not a stream defect.
-- `ctu16`: typed `unsupported --ctu-size 16`, no panic (16 cannot be signalled).
-- `d_ra8`: `unsupported VVC feature: inter coding unit reconstruction (motion
-  compensation)`; all five pictures parse bin-for-bin with VTM (§0i below).
-- `d_i8 decoder` and `d_i10 decoder` PASS.
-
-Oracle setup (required for reproduction): the hardcoded paths in both external
-scripts are stale. The `h266-package` umake release directory has no
-`DecoderApp`; its `bin/DecoderAppStatic` exits with SIGSEGV (rc=139) on every
-stream. That run was discarded, not cited. The pristine oracle was rebuilt from
-`$WORK/h266-package/reference/vtm24.tar.gz` with
-`-DCMAKE_BUILD_TYPE=Release -DENABLE_TRACING=OFF
--DCMAKE_CXX_FLAGS="-Wno-unused-but-set-variable -Wno-unused-variable -Wno-unused-parameter"`;
-`$VTM_BIN`/`$WORK/vtm-src` point at that build and `$VVDEC` at the recorded VVdeC
-3.3 binary. `$WORK` is the scratch root; `$DAV2D` is unused here.
-
-Not re-run for this snapshot: `cargo test --workspace`, clippy, fmt, the
-historical QP sweeps and bin traces, and GPU paths. Claims in the sections below
-are records of their own commits, not current verification.
-
-Last updated: 2026-11-28 (re-measured at `79f4f04`: matrix 263/3/0, strict
-50/50; d_ra8 inter reconstruction still missing).
+Open pixel-level causes, measured with instrumented VTM builds re-verified
+byte-identical to pristine:
+- DMVR per-16x16 sub-PU cost scale and BDOF decision: VTM `minCost` values
+  240 (POC 1 `(96,0)`) and `300/180` (POC 3 `(0,32)`) versus our 75/45
+  (VTM/4); a full-row SAD gives 87 and a padded pointer-shift SAD gives 2244.
+  Sub-PU BDOF drove POC 2/3 Y to zero but regressed POC 1 Y to 415.
+- POC 1 `(97,0)`: prediction matches VTM, deblock changes 98 to 97.
+- POC 4 chroma: `(55,12)` U and `(31,4)` V differ at rounding level.
 
 ## 0i. d_ra8 inter syntax bin-for-bin against VTM (2026-11-15)
 
