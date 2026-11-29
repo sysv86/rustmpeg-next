@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Bounded IAMF v2.0 OBU framing and LPCM substream dispatch.
+//!
+//! IAMF v2.0.0 §§3.2, 3.4, 3.5, 3.10, 3.13.4, 8.1.1.
+//! This module parses individual OBUs without copying their bytes. It does
+//! not resolve Audio Elements, validate sequence-wide descriptor relationships
+//! or trim ordering, or render mix presentations.
+
+use super::IamfLpcmConfig;
+use crate::{PcmError, PcmFrame};
+use thiserror::Error;
+
+/// Maximum complete OBU size accepted by this parser, including its header.
+/// This matches the 2 MiB limit for the new IAMF v2 profiles (§4).
+pub const MAX_OBU_BYTES: usize = 1 << 21;
+
+/// Local OBU framing or LPCM decoding failure.
+#[derive(Debug, Error)]
+pub enum ObuError {
+    /// A required field or declared payload exceeds the available bytes.
+    #[error("truncated IAMF OBU: {0}")]
+    Truncated(&'static str),
+    /// An invalid field or field combination.
+    #[error("malformed IAMF OBU: {0}")]
+    Malformed(&'static str),
+    /// The complete OBU exceeds the parser's bound.
+    #[error("IAMF OBU exceeds 2 MiB")]
+    LimitExceeded,
+    /// This codec configuration cannot be dispatched to LPCM.
+    #[error("unsupported IAMF codec identifier {0:?}")]
+    UnsupportedCodec([u8; 4]),
+    /// Invalid LPCM configuration or samples.
+    #[error(transparent)]
+    Pcm(#[from] PcmError),
+}
+
+/// Parses one unsigned IAMF LEB128 value, returning the remaining bytes.
+///
+/// Legal nonminimal encodings are accepted. The value is limited to 32
+/// bits and the representation to eight bytes (§8.1.1).
+pub fn read_leb128(input: &[u8]) -> Result<(u32, &[u8]), ObuError> {
+    let mut value = 0u64;
+    for (i, &byte) in input.iter().take(8).enumerate() {
+        value |= u64::from(byte & 0x7f) << (i * 7);
+        if value > u64::from(u32::MAX) {
+            return Err(ObuError::Malformed("LEB128 value exceeds 32 bits"));
+        }
+        if byte & 0x80 == 0 {
+            return Ok((value as u32, &input[i + 1..]));
+        }
+    }
+    if input.len() < 8 {
+        Err(ObuError::Truncated("LEB128"))
+    } else {
+        Err(ObuError::Malformed("LEB128 exceeds eight bytes"))
+    }
+}
+
+/// Known meanings of the 5-bit OBU type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObuType {
+    /// Codec configuration descriptor (0).
+    CodecConfig,
+    /// Audio element descriptor (1).
+    AudioElement,
+    /// Mix presentation descriptor (2).
+    MixPresentation,
+    /// Parameter block (3).
+    ParameterBlock,
+    /// Temporal delimiter (4).
+    TemporalDelimiter,
+    /// Audio frame carrying an explicit substream identifier (5).
+    AudioFrame,
+    /// Audio frame whose substream identifier is implicit (6–23).
+    AudioFrameId(u8),
+    /// Metadata (24).
+    Metadata,
+    /// Unrecognized reserved OBU type (25–30).
+    Reserved(u8),
+    /// IA sequence header (31).
+    SequenceHeader,
+}
+
+impl ObuType {
+    fn from_header(value: u8) -> Self {
+        match value {
+            0 => Self::CodecConfig,
+            1 => Self::AudioElement,
+            2 => Self::MixPresentation,
+            3 => Self::ParameterBlock,
+            4 => Self::TemporalDelimiter,
+            5 => Self::AudioFrame,
+            6..=23 => Self::AudioFrameId(value - 6),
+            24 => Self::Metadata,
+            31 => Self::SequenceHeader,
+            _ => Self::Reserved(value),
+        }
+    }
+}
+
+/// Number of samples per channel to discard at each end of an audio frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Trim {
+    /// Samples discarded from the end.
+    pub end: u32,
+    /// Samples discarded from the start.
+    pub start: u32,
+}
+
+/// Meaning of the type-dependent OBU header flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeFlag {
+    /// Reserved bit, necessarily zero.
+    Reserved,
+    /// Mix presentation optional fields flag.
+    OptionalFields(bool),
+    /// Temporal delimiter non-key-frame indicator.
+    NotKeyFrame(bool),
+    /// Audio frame trimming information, absent if the flag is clear.
+    Trimming(Option<Trim>),
+}
+
+/// One framed OBU borrowing its extension and payload from the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Obu<'a> {
+    obu_type: ObuType,
+    redundant: bool,
+    type_flag: TypeFlag,
+    extension: Option<&'a [u8]>,
+    payload: &'a [u8],
+}
+
+fn take<'a>(data: &mut &'a [u8], count: usize, name: &'static str) -> Result<&'a [u8], ObuError> {
+    let (head, rest) = data
+        .split_at_checked(count)
+        .ok_or(ObuError::Truncated(name))?;
+    *data = rest;
+    Ok(head)
+}
+
+fn leb(data: &mut &[u8]) -> Result<u32, ObuError> {
+    let (value, rest) = read_leb128(data)?;
+    *data = rest;
+    Ok(value)
+}
+
+impl<'a> Obu<'a> {
+    /// Parses exactly the first OBU and returns the unconsumed stream suffix.
+    /// Optional trimming and extension fields are bounded by this OBU's
+    /// declared size, not by the surrounding stream.
+    pub fn parse(input: &'a [u8]) -> Result<(Self, &'a [u8]), ObuError> {
+        let (&header, after_header) = input.split_first().ok_or(ObuError::Truncated("header"))?;
+        let obu_type = ObuType::from_header(header >> 3);
+        let redundant = header & 4 != 0;
+        let flag = header & 2 != 0;
+        if redundant
+            && matches!(
+                obu_type,
+                ObuType::TemporalDelimiter | ObuType::AudioFrame | ObuType::AudioFrameId(_)
+            )
+        {
+            return Err(ObuError::Malformed(
+                "redundant temporal delimiter or audio frame",
+            ));
+        }
+        let (size, rest) = read_leb128(after_header)?;
+        let size = usize::try_from(size).map_err(|_| ObuError::LimitExceeded)?;
+        let prefix = input.len() - rest.len();
+        if size > MAX_OBU_BYTES - prefix {
+            return Err(ObuError::LimitExceeded);
+        }
+        let (mut body, remainder) = rest
+            .split_at_checked(size)
+            .ok_or(ObuError::Truncated("declared OBU size"))?;
+        let type_flag = match obu_type {
+            ObuType::MixPresentation => TypeFlag::OptionalFields(flag),
+            ObuType::TemporalDelimiter => TypeFlag::NotKeyFrame(flag),
+            ObuType::AudioFrame | ObuType::AudioFrameId(_) => TypeFlag::Trimming(if flag {
+                Some(Trim {
+                    end: leb(&mut body)?,
+                    start: leb(&mut body)?,
+                })
+            } else {
+                None
+            }),
+            _ => {
+                if flag {
+                    return Err(ObuError::Malformed("nonzero reserved header bit"));
+                }
+                TypeFlag::Reserved
+            }
+        };
+        let extension = if header & 1 != 0 {
+            let size = usize::try_from(leb(&mut body)?).map_err(|_| ObuError::LimitExceeded)?;
+            Some(take(&mut body, size, "extension header")?)
+        } else {
+            None
+        };
+        Ok((
+            Self {
+                obu_type,
+                redundant,
+                type_flag,
+                extension,
+                payload: body,
+            },
+            remainder,
+        ))
+    }
+
+    /// OBU type.
+    #[must_use]
+    pub const fn obu_type(self) -> ObuType {
+        self.obu_type
+    }
+
+    /// Whether the redundant copy bit is set.
+    #[must_use]
+    pub const fn redundant(self) -> bool {
+        self.redundant
+    }
+
+    /// Type-dependent header flag and optional trim values.
+    #[must_use]
+    pub const fn type_flag(self) -> TypeFlag {
+        self.type_flag
+    }
+
+    /// Opaque borrowed extension bytes, if the extension flag is present.
+    #[must_use]
+    pub const fn extension(self) -> Option<&'a [u8]> {
+        self.extension
+    }
+
+    /// Borrowed OBU payload, excluding all optional header fields.
+    #[must_use]
+    pub const fn payload(self) -> &'a [u8] {
+        self.payload
+    }
+
+    /// Parses the sequence-header signature and raw profile identifiers.
+    /// Profile support and sequence-level conformance are caller decisions.
+    pub fn sequence_header(self) -> Result<SequenceHeader, ObuError> {
+        if self.obu_type != ObuType::SequenceHeader {
+            return Err(ObuError::Malformed("expected sequence header"));
+        }
+        let mut data = self.payload;
+        let signature = take(&mut data, 4, "sequence signature")?;
+        if signature != b"iamf" {
+            return Err(ObuError::Malformed("invalid IAMF signature"));
+        }
+        let profiles = take(&mut data, 2, "sequence profiles")?;
+        Ok(SequenceHeader {
+            primary_profile: profiles[0],
+            additional_profile: profiles[1],
+        })
+    }
+
+    /// Parses an LPCM codec configuration descriptor. Other codecs return a
+    /// typed unsupported-codec error, so a caller can skip that descriptor.
+    /// Trailing unrecognized descriptor bytes are ignored (§3.2).
+    pub fn lpcm_config(self) -> Result<LpcmCodecConfig, ObuError> {
+        if self.obu_type != ObuType::CodecConfig {
+            return Err(ObuError::Malformed("expected codec configuration"));
+        }
+        let mut data = self.payload;
+        let id = leb(&mut data)?;
+        let codec_id: [u8; 4] = take(&mut data, 4, "codec identifier")?
+            .try_into()
+            .map_err(|_| ObuError::Truncated("codec identifier"))?;
+        let samples_per_frame = leb(&mut data)?;
+        if samples_per_frame == 0 {
+            return Err(ObuError::Malformed("zero samples per frame"));
+        }
+        let roll = take(&mut data, 2, "audio roll distance")?;
+        let roll = i16::from_be_bytes([roll[0], roll[1]]);
+        if roll > 0 {
+            return Err(ObuError::Malformed("positive audio roll distance"));
+        }
+        if codec_id != *b"ipcm" {
+            return Err(ObuError::UnsupportedCodec(codec_id));
+        }
+        if roll != 0 {
+            return Err(ObuError::Malformed("LPCM audio roll distance must be zero"));
+        }
+        let config = IamfLpcmConfig::parse(take(&mut data, 6, "LPCM decoder configuration")?)?;
+        Ok(LpcmCodecConfig {
+            id,
+            samples_per_frame,
+            config,
+        })
+    }
+
+    /// Parses an audio frame, including the implicit or explicit substream ID.
+    pub fn audio_frame(self) -> Result<AudioFrame<'a>, ObuError> {
+        let mut payload = self.payload;
+        let substream_id = match self.obu_type {
+            ObuType::AudioFrameId(id) => u32::from(id),
+            ObuType::AudioFrame => {
+                let id = leb(&mut payload)?;
+                if id <= 17 {
+                    return Err(ObuError::Malformed(
+                        "explicit audio substream ID must exceed 17",
+                    ));
+                }
+                id
+            }
+            _ => return Err(ObuError::Malformed("expected audio frame")),
+        };
+        let TypeFlag::Trimming(trim) = self.type_flag else {
+            return Err(ObuError::Malformed("invalid audio frame header"));
+        };
+        Ok(AudioFrame {
+            substream_id,
+            trim: trim.unwrap_or_default(),
+            payload,
+        })
+    }
+}
+
+/// IAMF sequence header. Identifiers are preserved even for unknown profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SequenceHeader {
+    /// Primary profile identifier.
+    pub primary_profile: u8,
+    /// Additional profile identifier.
+    pub additional_profile: u8,
+}
+
+/// Validated LPCM codec descriptor (§3.5 and §3.13.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LpcmCodecConfig {
+    id: u32,
+    samples_per_frame: u32,
+    config: IamfLpcmConfig,
+}
+
+impl LpcmCodecConfig {
+    /// Codec configuration identifier.
+    #[must_use]
+    pub const fn id(self) -> u32 {
+        self.id
+    }
+
+    /// Coded samples per channel before trimming.
+    #[must_use]
+    pub const fn samples_per_frame(self) -> u32 {
+        self.samples_per_frame
+    }
+
+    /// LPCM sample format and sample rate.
+    #[must_use]
+    pub const fn config(self) -> IamfLpcmConfig {
+        self.config
+    }
+}
+
+/// A borrowed audio frame and its header-derived metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFrame<'a> {
+    /// Audio substream identifier.
+    pub substream_id: u32,
+    /// Number of samples discarded at each end.
+    pub trim: Trim,
+    /// Coded frame bytes after the optional explicit substream identifier.
+    pub payload: &'a [u8],
+}
+
+impl AudioFrame<'_> {
+    /// Decodes one LPCM frame and discards the requested samples on every
+    /// channel. The caller resolves the matching codec descriptor and mono
+    /// or stereo channel count from the enclosing Audio Element.
+    ///
+    /// Sample and frame numbers are local to this frame: no sequence
+    /// timestamps are inferred. Fully trimmed frames have empty planes.
+    pub fn decode_lpcm(
+        self,
+        descriptor: LpcmCodecConfig,
+        channels: u8,
+    ) -> Result<PcmFrame, ObuError> {
+        let samples = descriptor.samples_per_frame;
+        if self
+            .trim
+            .start
+            .checked_add(self.trim.end)
+            .is_none_or(|sum| sum > samples)
+        {
+            return Err(ObuError::Malformed("audio trim exceeds samples per frame"));
+        }
+        let mut frame = descriptor
+            .config
+            .decode_frame(self.payload, channels, samples)?;
+        let start = self.trim.start as usize;
+        let end = (samples - self.trim.end) as usize;
+        for plane in &mut frame.planes {
+            plane.copy_within(start..end, 0);
+            plane.truncate(end - start);
+        }
+        frame.sample_number = u64::from(self.trim.start);
+        Ok(frame)
+    }
+}

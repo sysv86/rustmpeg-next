@@ -2,9 +2,11 @@
 //! IAMF LPCM codec payloads (IAMF specification, Section 3.13.4).
 //!
 //! This module handles the `ipcm` decoder configuration and frame payloads.
-//! OBU framing, audio elements, mix presentations and spatial rendering are
-//! not implemented here. The caller supplies the decoded channel count and
-//! samples per frame from the enclosing IAMF descriptors.
+//! The [`obu`] module handles OBU framing and the LPCM descriptor and frame
+//! subset. Audio elements, mix presentations and spatial rendering are not
+//! implemented. The caller supplies the decoded channel count.
+
+pub mod obu;
 
 use crate::{PcmData, PcmError, PcmFormat, PcmFrame, PcmParams, decode_pcm};
 
