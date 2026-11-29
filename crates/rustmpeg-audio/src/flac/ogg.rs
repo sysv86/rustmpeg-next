@@ -150,16 +150,12 @@ pub fn encode_ogg_flac<W: Write>(
     let prepared: PreparedFlac = prepare_stream(config, planes)?;
     let mut pages = PageWriter::new(writer);
     pages.write_packet(&first_packet(&prepared.info), 0, false)?;
-    pages.write_packet(&comment_packet(), 0, false)?;
+    pages.write_packet(&comment_packet(), 0, prepared.frames.is_empty())?;
     let mut total = 0u64;
     for (index, frame) in prepared.frames.iter().enumerate() {
         total += u64::from(prepared.frame_meta[index].2);
         let eos = index + 1 == prepared.frames.len();
         pages.write_packet(frame, total, eos)?;
-    }
-    if prepared.frames.is_empty() {
-        // Emit an empty EOS page so players observe a clean end of stream.
-        pages.write_packet(&[], total, true)?;
     }
     pages.flush()?;
     Ok(prepared.info)
@@ -188,6 +184,7 @@ pub fn encode_ogg_flac_to_vec(
 pub struct OggFlacDecoder<R: std::io::Read> {
     decoder: super::FlacDecoder<OggStream<R>>,
     info: StreamInfo,
+    failed: bool,
 }
 
 struct PageReader<R: std::io::Read> {
@@ -198,7 +195,9 @@ struct PageReader<R: std::io::Read> {
     body_pos: usize,
     segment_pos: usize,
     packet: Vec<u8>,
-    eof: bool,
+    eos: bool,
+    next_sequence: Option<u32>,
+    granule: u64,
 }
 
 impl<R: std::io::Read> PageReader<R> {
@@ -211,7 +210,9 @@ impl<R: std::io::Read> PageReader<R> {
             body_pos: 0,
             segment_pos: 0,
             packet: Vec::new(),
-            eof: false,
+            eos: false,
+            next_sequence: None,
+            granule: 0,
         }
     }
 
@@ -235,14 +236,13 @@ impl<R: std::io::Read> PageReader<R> {
 
     /// Reads the next page, skipping logical streams other than the FLAC one.
     fn read_page(&mut self) -> Result<bool, FlacError> {
-        if self.eof {
+        if self.eos {
             return Ok(false);
         }
         loop {
             let mut header = [0u8; 27];
             if !self.read_exact_or_eof(&mut header)? {
-                self.eof = true;
-                return Ok(false);
+                return Err(FlacError::InvalidOgg("missing end-of-stream page"));
             }
             if &header[..4] != b"OggS" {
                 return Err(FlacError::InvalidOgg("missing OggS capture pattern"));
@@ -251,6 +251,9 @@ impl<R: std::io::Read> PageReader<R> {
                 return Err(FlacError::InvalidOgg("unsupported Ogg stream version"));
             }
             let header_type = header[5];
+            if header_type & !0x07 != 0 {
+                return Err(FlacError::InvalidOgg("reserved page flags"));
+            }
             let serial = u32::from_le_bytes(header[14..18].try_into().unwrap());
             let segment_count = usize::from(header[26]);
             let mut segments = vec![0u8; segment_count];
@@ -286,8 +289,29 @@ impl<R: std::io::Read> PageReader<R> {
                         // Another multiplexed logical stream; skip its pages.
                         continue;
                     }
+                    if header_type & 0x02 != 0 {
+                        return Err(FlacError::InvalidOgg("duplicate beginning-of-stream page"));
+                    }
                 }
             }
+            let sequence = u32::from_le_bytes(header[18..22].try_into().unwrap());
+            if self
+                .next_sequence
+                .is_some_and(|expected| sequence != expected)
+            {
+                return Err(FlacError::InvalidOgg("nonconsecutive page sequence"));
+            }
+            self.next_sequence = Some(sequence.wrapping_add(1));
+            if (header_type & 1 != 0) == self.packet.is_empty() {
+                return Err(FlacError::InvalidOgg("incorrect packet continuation flag"));
+            }
+            self.eos = header_type & 4 != 0;
+            if self.eos && segments.last() == Some(&255) {
+                return Err(FlacError::InvalidOgg(
+                    "unterminated packet on end-of-stream page",
+                ));
+            }
+            self.granule = u64::from_le_bytes(header[6..14].try_into().unwrap());
             self.segments = segments;
             self.body = body;
             self.body_pos = 0;
@@ -296,7 +320,7 @@ impl<R: std::io::Read> PageReader<R> {
         }
     }
 
-    fn next_packet(&mut self) -> Result<Option<Vec<u8>>, FlacError> {
+    fn next_packet(&mut self, limit: usize) -> Result<Option<Vec<u8>>, FlacError> {
         loop {
             while self.segment_pos < self.segments.len() {
                 let length = usize::from(self.segments[self.segment_pos]);
@@ -304,6 +328,9 @@ impl<R: std::io::Read> PageReader<R> {
                 let end = self.body_pos + length;
                 if end > self.body.len() {
                     return Err(FlacError::InvalidOgg("segment exceeds page body"));
+                }
+                if self.packet.len() + length > limit {
+                    return Err(FlacError::LimitExceeded("Ogg packet size limit exceeded"));
                 }
                 self.packet
                     .extend_from_slice(&self.body[self.body_pos..end]);
@@ -331,36 +358,17 @@ struct OggStream<R: std::io::Read> {
     pages: PageReader<R>,
     pending: Vec<u8>,
     pending_pos: usize,
-    eof: bool,
 }
 
 impl<R: std::io::Read> std::io::Read for OggStream<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
         if self.prefix.position() < self.prefix.get_ref().len() as u64 {
             let read = self.prefix.read(buffer)?;
             if read > 0 {
                 return Ok(read);
-            }
-        }
-        while self.pending_pos >= self.pending.len() {
-            if self.eof {
-                return Ok(0);
-            }
-            match self.pages.next_packet() {
-                Ok(Some(packet)) => {
-                    self.pending = packet;
-                    self.pending_pos = 0;
-                    if self.pending.is_empty() {
-                        continue;
-                    }
-                }
-                Ok(None) => {
-                    self.eof = true;
-                    return Ok(0);
-                }
-                Err(error) => {
-                    return Err(std::io::Error::other(error.to_string()));
-                }
             }
         }
         let count = buffer.len().min(self.pending.len() - self.pending_pos);
@@ -379,8 +387,8 @@ fn split_metadata_block(data: &[u8]) -> Result<(bool, u8, Vec<u8>), FlacError> {
     let kind = data[0] & 0x7f;
     let length = (u32::from(data[1]) << 16) | (u32::from(data[2]) << 8) | u32::from(data[3]);
     let length = length as usize;
-    if data.len() < 4 + length {
-        return Err(FlacError::InvalidOgg("truncated metadata payload"));
+    if data.len() != 4 + length {
+        return Err(FlacError::InvalidOgg("metadata packet length mismatch"));
     }
     Ok((last, kind, data[4..4 + length].to_vec()))
 }
@@ -390,24 +398,25 @@ impl<R: std::io::Read> OggFlacDecoder<R> {
     pub fn new(reader: R) -> Result<Self, FlacError> {
         let mut pages = PageReader::new(reader);
         let first = pages
-            .next_packet()?
+            .next_packet(51)?
             .ok_or(FlacError::InvalidOgg("no mapping header packet"))?;
-        if first.len() < 13 || first[0] != 0x7f || &first[1..5] != b"FLAC" {
+        if first.len() != 51 || first[0] != 0x7f || &first[1..5] != b"FLAC" {
             return Err(FlacError::InvalidOgg("missing Ogg FLAC mapping header"));
         }
-        if first[5] != 1 {
+        if first[5..7] != [1, 0] {
             return Err(FlacError::InvalidOgg(
                 "unsupported Ogg FLAC mapping version",
             ));
         }
-        // The header count is advisory: libFLAC's decoder walks the metadata
-        // chain until its last-block flag instead of trusting the count, and
-        // files in the wild disagree about whether the first packet is counted.
+        if pages.segments.as_slice() != [51] || pages.granule != 0 {
+            return Err(FlacError::InvalidOgg("invalid mapping header page"));
+        }
+        let header_count = usize::from(u16::from_be_bytes([first[7], first[8]]));
         if &first[9..13] != b"fLaC" {
             return Err(FlacError::InvalidOgg("missing native FLAC marker"));
         }
         let (streaminfo_last, kind, streaminfo) = split_metadata_block(&first[13..])?;
-        if kind != 0 || streaminfo.len() != 34 {
+        if streaminfo_last || kind != 0 || streaminfo.len() != 34 {
             return Err(FlacError::InvalidOgg(
                 "first metadata block is not STREAMINFO",
             ));
@@ -418,10 +427,21 @@ impl<R: std::io::Read> OggFlacDecoder<R> {
 
         let mut blocks: Vec<(u8, Vec<u8>)> = vec![(0, streaminfo)];
         let mut last = streaminfo_last;
+        let mut metadata_size = 38u64;
         while !last {
+            if blocks.len() >= super::MAX_METADATA_BLOCKS as usize {
+                return Err(FlacError::LimitExceeded(
+                    "Ogg metadata block count exceeded",
+                ));
+            }
+            let limit = (super::MAX_METADATA_TOTAL - metadata_size).min(0x00ff_ffff + 4) as usize;
             let packet = pages
-                .next_packet()?
+                .next_packet(limit)?
                 .ok_or(FlacError::InvalidOgg("missing metadata header packet"))?;
+            metadata_size += packet.len() as u64;
+            if pages.granule != 0 {
+                return Err(FlacError::InvalidOgg("nonzero header page granule"));
+            }
             if packet.len() >= 2 && packet[0] == 0xff && packet[1] & 0xfe == 0xf8 {
                 return Err(FlacError::InvalidOgg(
                     "metadata chain has no last-block flag",
@@ -430,6 +450,14 @@ impl<R: std::io::Read> OggFlacDecoder<R> {
             let (block_last, kind, payload) = split_metadata_block(&packet)?;
             blocks.push((kind, payload));
             last = block_last;
+        }
+        if pages.segment_pos != pages.segments.len() {
+            return Err(FlacError::InvalidOgg("audio must start on a new page"));
+        }
+        // RFC 9639 excludes the initial identification packet. Older files
+        // sometimes include it, as in the existing reference-tool fixture.
+        if header_count != 0 && header_count != blocks.len() - 1 && header_count != blocks.len() {
+            return Err(FlacError::InvalidOgg("header packet count mismatch"));
         }
 
         let mut prefix = b"fLaC".to_vec();
@@ -449,10 +477,13 @@ impl<R: std::io::Read> OggFlacDecoder<R> {
             pages,
             pending: Vec::new(),
             pending_pos: 0,
-            eof: false,
         };
         let decoder = super::FlacDecoder::new(stream)?;
-        Ok(Self { decoder, info })
+        Ok(Self {
+            decoder,
+            info,
+            failed: false,
+        })
     }
 
     /// Returns the STREAMINFO metadata block.
@@ -463,7 +494,35 @@ impl<R: std::io::Read> OggFlacDecoder<R> {
 
     /// Decodes the next audio frame.
     pub fn next_frame(&mut self) -> Result<Option<crate::PcmFrame>, FlacError> {
-        self.decoder.next_frame()
+        if self.failed {
+            return Err(FlacError::InvalidOgg("decoder used after a previous error"));
+        }
+        let result = self.decode_packet();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn decode_packet(&mut self) -> Result<Option<crate::PcmFrame>, FlacError> {
+        let stream = self.decoder.reader.get_mut();
+        let packet = stream.pages.next_packet(super::MAX_FRAME_BYTES as usize)?;
+        let Some(packet) = packet else {
+            stream.pending.clear();
+            stream.pending_pos = 0;
+            return self.decoder.next_frame();
+        };
+        if packet.is_empty() {
+            return Err(FlacError::InvalidOgg("empty audio packet"));
+        }
+        stream.pending = packet;
+        stream.pending_pos = 0;
+        let frame = self.decoder.next_frame()?;
+        let stream = self.decoder.reader.get_mut();
+        if stream.pending_pos != stream.pending.len() {
+            return Err(FlacError::InvalidOgg("audio packet contains extra bytes"));
+        }
+        Ok(frame)
     }
 
     /// Enables or disables MD5 verification.
@@ -664,6 +723,86 @@ mod tests {
         assert_eq!(samples, 5_000);
         assert_eq!(decoded, planes);
         assert_eq!(info.md5.len(), 16);
+    }
+
+    fn small_packets() -> Vec<Vec<u8>> {
+        let config = FlacEncoderConfig {
+            block_size: 16,
+            compression_level: 0,
+            ..FlacEncoderConfig::default()
+        };
+        let (bytes, _) = encode_ogg_flac_to_vec(&config, &signal(2, 16, 32)).unwrap();
+        packets(&parse_pages(&bytes))
+    }
+
+    fn mux_packets(packets: &[Vec<u8>], eos: bool) -> Vec<u8> {
+        let mut writer = super::PageWriter::new(Vec::new());
+        for (index, packet) in packets.iter().enumerate() {
+            let granule = index.saturating_sub(1) as u64 * 16;
+            writer
+                .write_packet(packet, granule, eos && index + 1 == packets.len())
+                .unwrap();
+        }
+        writer.writer
+    }
+
+    #[test]
+    fn rejects_missing_eos_and_incorrect_packet_boundaries() {
+        let packets = small_packets();
+        let bytes = mux_packets(&packets, false);
+        let mut decoder = super::OggFlacDecoder::new(Cursor::new(bytes)).unwrap();
+        assert!(decoder.next_frame().unwrap().is_some());
+        assert!(decoder.next_frame().unwrap().is_some());
+        assert!(matches!(
+            decoder.next_frame(),
+            Err(super::FlacError::InvalidOgg(_))
+        ));
+        assert!(decoder.next_frame().is_err());
+
+        let mut joined = packets[..2].to_vec();
+        joined.push([packets[2].as_slice(), packets[3].as_slice()].concat());
+        let mut decoder =
+            super::OggFlacDecoder::new(Cursor::new(mux_packets(&joined, true))).unwrap();
+        assert!(matches!(
+            decoder.next_frame(),
+            Err(super::FlacError::InvalidOgg(_))
+        ));
+
+        let mut split = packets[..2].to_vec();
+        let mid = packets[2].len() / 2;
+        split.push(packets[2][..mid].to_vec());
+        split.push(packets[2][mid..].to_vec());
+        split.push(packets[3].clone());
+        let mut decoder =
+            super::OggFlacDecoder::new(Cursor::new(mux_packets(&split, true))).unwrap();
+        assert!(decoder.next_frame().is_err());
+    }
+
+    #[test]
+    fn checks_header_lengths_and_page_sequence() {
+        let mut packets = small_packets();
+        packets[1].push(0);
+        assert!(super::OggFlacDecoder::new(Cursor::new(mux_packets(&packets, true))).is_err());
+        let packets = small_packets();
+        let mut bytes = mux_packets(&packets, true);
+        let second = 79;
+        let end = second + 27 + usize::from(bytes[second + 26]) + packets[1].len();
+        bytes[second + 18..second + 22].copy_from_slice(&9u32.to_le_bytes());
+        bytes[second + 22..second + 26].fill(0);
+        let crc = ogg_crc(&bytes[second..end]);
+        bytes[second + 22..second + 26].copy_from_slice(&crc.to_le_bytes());
+        assert!(super::OggFlacDecoder::new(Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn packet_limit_applies_during_assembly() {
+        let mut writer = super::PageWriter::new(Vec::new());
+        writer.write_packet(&vec![0; 65_026], 0, true).unwrap();
+        let mut reader = super::PageReader::new(Cursor::new(writer.writer));
+        assert!(matches!(
+            reader.next_packet(65_025),
+            Err(super::FlacError::LimitExceeded(_))
+        ));
     }
 
     #[test]

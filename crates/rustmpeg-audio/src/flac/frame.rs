@@ -118,15 +118,27 @@ impl<R: Read> FlacDecoder<R> {
             Some(_) => {}
         }
         if header.variable_block_size {
-            if self.strict_frame_numbers && header.coded_number != self.next_sample {
+            if header.coded_number != self.next_sample {
                 return Err(FlacError::InvalidFrame(
                     "sample number does not match preceding sample count",
                 ));
             }
-        } else if self.strict_frame_numbers && header.coded_number != self.frame_index {
-            return Err(FlacError::InvalidFrame(
-                "frame number does not match preceding frame count",
-            ));
+        } else {
+            if !self.strict_frame_numbers {
+                let expected_sample = header.coded_number * u64::from(self.info.max_block_size);
+                if expected_sample != self.next_sample {
+                    return Err(FlacError::InvalidFrame(
+                        "frame number does not match seek position",
+                    ));
+                }
+                self.frame_index = header.coded_number;
+                self.strict_frame_numbers = true;
+            }
+            if header.coded_number != self.frame_index {
+                return Err(FlacError::InvalidFrame(
+                    "frame number does not match preceding frame count",
+                ));
+            }
         }
 
         let mut subframes = Vec::with_capacity(usize::from(header.channels));

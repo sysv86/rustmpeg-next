@@ -267,6 +267,11 @@ fn frame_header(
     channel_assignment: u8,
     frame_number: u64,
 ) -> Result<Vec<u8>, FlacError> {
+    if frame_number > 0x7fff_ffff {
+        return Err(FlacError::EncodeError(
+            "fixed-block frame number exceeds 31 bits",
+        ));
+    }
     let (size_code, size_extra) = block_size_code(block_size);
     let mut header = Vec::with_capacity(16);
     header.push(0xff);
@@ -944,24 +949,6 @@ fn seektable_payload(frames: &[(u64, u64, u32)], sample_rate: u32) -> Vec<u8> {
     payload
 }
 
-fn block_size_bounds(frames: &[u32]) -> (u16, u16) {
-    if frames.is_empty() {
-        return (16, 16);
-    }
-    let last = frames[frames.len() - 1];
-    let min = if frames.len() > 1 {
-        frames[..frames.len() - 1]
-            .iter()
-            .copied()
-            .min()
-            .unwrap_or(last)
-    } else {
-        last
-    };
-    let max = frames.iter().copied().max().unwrap_or(last);
-    (min.max(16) as u16, max.max(16) as u16)
-}
-
 /// Fully prepared stream: metadata plus encoded frames.
 pub(crate) struct PreparedFlac {
     /// STREAMINFO values for the stream.
@@ -1000,7 +987,6 @@ pub(crate) fn prepare_stream(
 
     let mut frames: Vec<Vec<u8>> = Vec::new();
     let mut frame_meta: Vec<(u64, u64, u32)> = Vec::new();
-    let mut block_sizes: Vec<u32> = Vec::new();
     let block_size = config.block_size as usize;
     let mut offset = 0u64;
     let mut start = 0usize;
@@ -1013,12 +999,12 @@ pub(crate) fn prepare_stream(
         let frame = encode_frame(config, &refs, frames.len() as u64)?;
         frame_meta.push((start as u64, offset, count as u32));
         offset += frame.len() as u64;
-        block_sizes.push(count as u32);
         frames.push(frame);
         start += count;
     }
 
-    let (min_block_size, max_block_size) = block_size_bounds(&block_sizes);
+    let min_block_size = config.block_size as u16;
+    let max_block_size = min_block_size;
     let min_frame_size = frames.iter().map(Vec::len).min().unwrap_or(0) as u32;
     let max_frame_size = frames.iter().map(Vec::len).max().unwrap_or(0) as u32;
     if max_frame_size > 0x00ff_ffff {
@@ -1098,8 +1084,8 @@ pub struct FlacEncoder<W: Write> {
     md5: Md5,
     min_frame_size: u32,
     max_frame_size: u32,
-    min_block_size: u16,
-    max_block_size: u16,
+    frame_bytes: u64,
+    failed: bool,
     finished: bool,
 }
 
@@ -1131,8 +1117,8 @@ impl<W: Write> FlacEncoder<W> {
             md5: Md5::new(),
             min_frame_size: u32::MAX,
             max_frame_size: 0,
-            min_block_size: u16::MAX,
-            max_block_size: 0,
+            frame_bytes: 0,
+            failed: false,
             finished: false,
         })
     }
@@ -1145,6 +1131,9 @@ impl<W: Write> FlacEncoder<W> {
 
     /// Adds one PCM frame to the encoder.
     pub fn write_frame(&mut self, frame: &PcmFrame) -> Result<(), FlacError> {
+        if self.failed {
+            return Err(FlacError::EncodeError("encoder used after a failed write"));
+        }
         if self.finished {
             return Err(FlacError::EncodeError("encoder is already finished"));
         }
@@ -1159,15 +1148,28 @@ impl<W: Write> FlacEncoder<W> {
         if frame.planes.len() != usize::from(self.config.channels) {
             return Err(FlacError::EncodeError("frame channel count mismatch"));
         }
+        if frame
+            .planes
+            .iter()
+            .any(|plane| plane.len() != frame.block_size())
+        {
+            return Err(FlacError::EncodeError(
+                "plane lengths differ within a frame",
+            ));
+        }
+        let next_sample = self
+            .next_sample
+            .checked_add(frame.block_size() as u64)
+            .filter(|&total| total <= 0x0000_000f_ffff_ffff)
+            .ok_or(FlacError::EncodeError(
+                "sample count exceeds the STREAMINFO limit",
+            ))?;
         validate_samples(&frame.planes, self.config.bits_per_sample)?;
         self.md5.update(&interleaved_bytes(
             &frame.planes,
             self.config.bits_per_sample,
         ));
-        self.next_sample = self
-            .next_sample
-            .checked_add(frame.block_size() as u64)
-            .ok_or(FlacError::EncodeError("sample count overflow"))?;
+        self.next_sample = next_sample;
 
         let mut offset = 0usize;
         let block_size = self.config.block_size as usize;
@@ -1179,8 +1181,11 @@ impl<W: Write> FlacEncoder<W> {
             }
             self.buffered += take;
             offset += take;
-            if self.buffered == block_size {
-                self.flush_block(block_size)?;
+            if self.buffered == block_size
+                && let Err(error) = self.flush_block(block_size)
+            {
+                self.failed = true;
+                return Err(error);
             }
         }
         Ok(())
@@ -1191,10 +1196,9 @@ impl<W: Write> FlacEncoder<W> {
         let refs: Vec<&[i32]> = self.pending.iter().map(|plane| &plane[..count]).collect();
         let frame = encode_frame(&self.config, &refs, self.frame_index)?;
         self.writer.write_all(&frame)?;
+        self.frame_bytes += frame.len() as u64;
         self.min_frame_size = self.min_frame_size.min(frame.len() as u32);
         self.max_frame_size = self.max_frame_size.max(frame.len() as u32);
-        self.min_block_size = self.min_block_size.min(count as u16);
-        self.max_block_size = self.max_block_size.max(count as u16);
         for plane in &mut self.pending {
             plane.clear();
         }
@@ -1213,6 +1217,9 @@ impl<W: Write> FlacEncoder<W> {
     }
 
     fn finish_inner(&mut self) -> Result<(), FlacError> {
+        if self.failed {
+            return Err(FlacError::EncodeError("encoder used after a failed write"));
+        }
         if self.finished {
             return Ok(());
         }
@@ -1233,11 +1240,8 @@ impl<W: Write + Seek> FlacEncoder<W> {
     pub fn finish_seekable(mut self) -> Result<W, FlacError> {
         self.finish_inner()?;
         let md5 = self.md5.clone().finalize();
-        let (min_block_size, max_block_size) = if self.max_block_size == 0 {
-            (16, 16)
-        } else {
-            (self.min_block_size.max(16), self.max_block_size.max(16))
-        };
+        let min_block_size = self.config.block_size as u16;
+        let max_block_size = min_block_size;
         let info = StreamInfo {
             min_block_size,
             max_block_size,
@@ -1253,8 +1257,13 @@ impl<W: Write + Seek> FlacEncoder<W> {
             total_samples: (self.next_sample != 0).then_some(self.next_sample),
             md5,
         };
-        self.writer.seek(SeekFrom::Start(8))?;
+        let end = self.writer.stream_position()?;
+        let payload_position = end
+            .checked_sub(self.frame_bytes + 34)
+            .ok_or(FlacError::EncodeError("invalid seekable writer position"))?;
+        self.writer.seek(SeekFrom::Start(payload_position))?;
         self.writer.write_all(&streaminfo_payload(&info))?;
+        self.writer.seek(SeekFrom::Start(end))?;
         self.writer.flush()?;
         Ok(self.writer)
     }
@@ -1420,16 +1429,71 @@ mod tests {
             encoder.write_frame(&frame).unwrap();
         }
         let cursor = encoder.finish_seekable().unwrap();
+        assert_eq!(cursor.position(), cursor.get_ref().len() as u64);
         let bytes = cursor.into_inner();
         let (decoded, samples, md5) = decode_all(&bytes);
         assert_eq!(samples, planes[0].len() as u64);
         assert_eq!(decoded, planes);
         assert_eq!(md5, md5_of(&planes, 16));
         let info = FlacDecoder::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(info.stream_info().min_block_size, 512);
+        assert_eq!(info.stream_info().max_block_size, 512);
         assert_eq!(
             info.stream_info().total_samples,
             Some(planes[0].len() as u64)
         );
+    }
+
+    #[test]
+    fn rejects_ragged_pcm_without_mutating_stream() {
+        let mut encoder = FlacEncoder::new(Vec::new(), config(2, 16, 16, 0)).unwrap();
+        let mut frame = crate::PcmFrame {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            frame_number: 0,
+            sample_number: 0,
+            planes: vec![vec![1; 20], vec![2; 19]],
+        };
+        assert!(matches!(
+            encoder.write_frame(&frame),
+            Err(FlacError::EncodeError(_))
+        ));
+        assert_eq!(encoder.samples_written(), 0);
+        frame.planes[1].push(2);
+        encoder.write_frame(&frame).unwrap();
+        assert_eq!(decode_all(&encoder.finish().unwrap()).0, frame.planes);
+    }
+
+    #[test]
+    fn backpatch_respects_nonzero_writer_position() {
+        let mut cursor = Cursor::new(b"prefix".to_vec());
+        cursor.set_position(6);
+        let mut encoder = FlacEncoder::new(cursor, config(1, 16, 512, 0)).unwrap();
+        let frame = crate::PcmFrame {
+            sample_rate: 48_000,
+            channels: 1,
+            bits_per_sample: 16,
+            frame_number: 0,
+            sample_number: 0,
+            planes: vec![vec![7; 3]],
+        };
+        encoder.write_frame(&frame).unwrap();
+        let cursor = encoder.finish_seekable().unwrap();
+        assert_eq!(cursor.position(), cursor.get_ref().len() as u64);
+        assert_eq!(&cursor.get_ref()[..6], b"prefix");
+        assert_eq!(decode_all(&cursor.get_ref()[6..]).0, frame.planes);
+        let decoder = FlacDecoder::new(&cursor.get_ref()[6..]).unwrap();
+        assert_eq!(decoder.stream_info().min_block_size, 512);
+        assert_eq!(decoder.stream_info().max_block_size, 512);
+    }
+
+    #[test]
+    fn rejects_unrepresentable_frame_number() {
+        assert!(matches!(
+            frame_header(16, 0, 1 << 31),
+            Err(FlacError::EncodeError(_))
+        ));
     }
 
     #[test]

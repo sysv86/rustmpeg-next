@@ -12,7 +12,7 @@ reproduced before they are quoted as current.
 
 - 1 to 8 channels, independent or the three stereo decorrelation modes
   (left/side, right/side, mid/side) chosen per frame by estimated coded size;
-- 4, 8, 12, 16, 20, 24, and 32-bit samples;
+- integer sample depths from 4 through 32 bits;
 - block sizes from 16 to 65535 samples, including a short final block;
 - constant, verbatim, fixed-order 0 to 4, and LPC order 1 to 12 subframes;
 - wasted-bit removal, partitioned Rice residuals with 4-bit or 5-bit
@@ -23,6 +23,56 @@ reproduced before they are quoted as current.
 `FlacEncoder` can stream to a non-seekable sink (unknown MD5, frame sizes, and
 sample count, which RFC 9639 permits), or back-patch the complete STREAMINFO
 through `finish_seekable` when the sink implements `Seek`.
+
+## Stable beta verification scope (2026-11-29)
+
+The verified subset is native FLAC and one selected Ogg FLAC logical stream,
+with lossless integer PCM. RFC 9639 sections 8.2, 8.5.1, 9.1.5, 10.1 and 11,
+and RFC 3533 section 6 govern the current corrections. The fixed-block encoder
+reports its configured block size in STREAMINFO even with a short final frame.
+Streaming input with unequal plane lengths is rejected before writing; a failed
+frame write invalidates the encoder. Seekable finalization back-patches the
+actual header position and restores the writer position. The decoder validates
+seek offsets, selected frame positions and seek-point block lengths.
+
+The Ogg decoder bounds metadata to 64 MiB and 1024 blocks, bounds each audio
+packet to 64 MiB, validates page sequence, continuation flags and EOS, and
+requires one complete FLAC frame per audio packet. The mapping header is
+validated separately; the header count may be unknown or include the initial
+packet for compatibility with existing files. Audio granule positions are
+written but not comprehensively validated by the decoder.
+
+Local release verification with `flac 1.5.0`:
+
+- 34 generated native/Ogg encodes: 4, 5, 8, 12, 16, 20, 24, 31 and 32 bits;
+  mono, stereo and eight channels at 8/16/24/32 bits, stereo at the other
+  depths. All passed `flac -t` (including MD5) and exact Rust PCM comparison.
+- The 24 byte-aligned cases additionally passed byte-identical reference
+  decoding and exact Rust decoding of independently reference-encoded files.
+- 16 additional reference encodes used full-range 32-bit PCM including signed
+  extrema, one through eight channels, both native and Ogg. All decoded
+  byte-identically, including multi-page eight-channel packets.
+
+To reproduce a representative generated case with a short final block:
+
+```bash
+cargo build -p rustmpeg-audio --release --example flac_encode --example flac_decode
+target/release/examples/flac_encode /tmp/own.oga 32 8 1097 512 5 ogg
+flac -t /tmp/own.oga
+flac -d -f --force-raw-format --endian=little --sign=signed -o /tmp/own.raw /tmp/own.oga
+cmp /tmp/own.oga.raw /tmp/own.raw
+flac -8 -f --ogg --force-raw-format --endian=little --sign=signed --bps=32 --channels=8 --sample-rate=48000 --blocksize=512 -o /tmp/reference.oga /tmp/own.raw
+target/release/examples/flac_decode /tmp/reference.oga /tmp/reference.s32
+cmp /tmp/reference.s32 /tmp/own.raw
+```
+
+For native FLAC, omit the final `ogg` example argument and `--ogg` reference
+option, and use a `.flac` extension. For bit depths below 32, the Rust decoder
+example emits left-aligned s32le, so compare after shifting the signed input
+samples by `32 - bits`. The reference raw CLI encoder/decoder comparison was
+limited to byte-aligned depths; other depths used reference MD5 verification.
+This is a generated-corpus interoperability result, not exhaustive RFC
+conformance or a performance claim.
 
 ## Encoder changes recorded in this cycle
 

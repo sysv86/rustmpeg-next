@@ -182,7 +182,7 @@ pub struct StreamInfo {
     pub total_samples: Option<u64>,
     /// MD5 checksum of the unencoded audio, or all zeros when unknown.
     ///
-    /// This stage parses the value but does not verify it.
+    /// Verified by default when sequential decoding reaches end of stream.
     pub md5: [u8; 16],
 }
 
@@ -356,16 +356,24 @@ impl<R: Read + Seek> FlacDecoder<R> {
     /// [`Self::next_frame`] will produce (the frame containing the target).
     ///
     /// Seeking disables MD5 verification for the remainder of the stream,
-    /// because the digest covers the complete audio. Frame-number and
-    /// sample-number consistency checks are relaxed after a seek; frame header
-    /// CRCs and per-frame CRC-16 checks still apply.
+    /// because the digest covers the complete audio. Coded positions are
+    /// checked against the selected seek point, and frame CRCs still apply.
     pub fn seek_to_sample(&mut self, target_sample: u64) -> Result<u64, FlacError> {
+        let result = self.seek_inner(target_sample);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn seek_inner(&mut self, target_sample: u64) -> Result<u64, FlacError> {
         self.failed = false;
         self.pending_frame = None;
         self.md5 = md5::Md5::new();
         self.md5_checked = true;
         self.strict_frame_numbers = false;
         self.previous_block_size = None;
+        self.blocking_variable = None;
 
         let reader = self.reader.get_mut();
         reader.seek(SeekFrom::Start(0))?;
@@ -379,12 +387,19 @@ impl<R: Read + Seek> FlacDecoder<R> {
             Some(total) => target_sample.min(total - 1),
             None => target_sample,
         };
-        let point =
-            self.seektable.iter().rev().find(|point| {
-                point.sample <= target && point.offset != u64::MAX && point.samples > 0
-            });
+        let point = self
+            .seektable
+            .iter()
+            .rev()
+            .find(|point| point.sample <= target && point.offset != u64::MAX && point.samples > 0)
+            .copied();
         let (start_sample, offset) = point.map_or((0, 0), |point| (point.sample, point.offset));
-        reader.seek(SeekFrom::Start(first_frame + offset))?;
+        let position = first_frame
+            .checked_add(offset)
+            .ok_or(FlacError::InvalidMetadata(
+                "SEEKTABLE offset overflows stream position",
+            ))?;
+        reader.seek(SeekFrom::Start(position))?;
         self.reader.reset();
         self.next_sample = start_sample;
         self.frame_index = 0;
@@ -395,6 +410,12 @@ impl<R: Read + Seek> FlacDecoder<R> {
             }
             match self.decode_frame()? {
                 Some(frame) => {
+                    if let Some(point) = point
+                        && frame.sample_number == start_sample
+                        && frame.block_size() != usize::from(point.samples)
+                    {
+                        return Err(FlacError::InvalidMetadata("SEEKTABLE frame size mismatch"));
+                    }
                     let end = frame.sample_number + frame.block_size() as u64;
                     if end > target {
                         let start = frame.sample_number;
@@ -402,7 +423,12 @@ impl<R: Read + Seek> FlacDecoder<R> {
                         return Ok(start);
                     }
                 }
-                None => return Ok(self.next_sample),
+                None => {
+                    if self.next_sample == start_sample && point.is_some() {
+                        return Err(FlacError::InvalidMetadata("SEEKTABLE points beyond audio"));
+                    }
+                    return Ok(self.next_sample);
+                }
             }
         }
         Ok(self.next_sample)
@@ -654,6 +680,20 @@ mod tests {
             stream_with_metadata(&[(0, streaminfo_payload(16, 16, 8000, 8)), (127, vec![])]);
         let error = FlacDecoder::new(Cursor::new(stream)).err();
         assert!(matches!(error, Some(FlacError::InvalidMetadata(_))));
+    }
+
+    #[test]
+    fn rejects_overflowing_seek_offset_and_latches_error() {
+        let mut entry = vec![0; 18];
+        entry[8..16].copy_from_slice(&(u64::MAX - 1).to_be_bytes());
+        entry[16..18].copy_from_slice(&16u16.to_be_bytes());
+        let stream = stream_with_metadata(&[(0, streaminfo_payload(16, 16, 8000, 8)), (3, entry)]);
+        let mut decoder = FlacDecoder::new(Cursor::new(stream)).unwrap();
+        assert!(matches!(
+            decoder.seek_to_sample(0),
+            Err(FlacError::InvalidMetadata(_))
+        ));
+        assert!(decoder.next_frame().is_err());
     }
 
     #[test]
