@@ -12,8 +12,9 @@
 //!   bits.
 //!
 //! The SILK layer builds on this module in [`silk`], which decodes SILK-only
-//! frames to PCM.  CELT, hybrid mode, and packet loss concealment arrive in
-//! later stages.  Opus in Ogg (RFC 7845) is outside the supported container
+//! frames to PCM, including explicit packet loss concealment. [`SilkPacketDecoder`]
+//! handles complete SILK-only packets. Full CELT and hybrid mode remain
+//! unimplemented. Opus in Ogg (RFC 7845) is outside the supported container
 //! matrix; the test suite contains a private Ogg reader used only to obtain
 //! packets and headers from test fixtures.
 //!
@@ -34,12 +35,14 @@
 //! [RFC 6716]: https://www.rfc-editor.org/rfc/rfc6716
 
 pub mod celt;
+mod decoder;
 mod range;
 mod range_encoder;
 pub mod silk;
 
 use thiserror::Error;
 
+pub use decoder::SilkPacketDecoder;
 pub use range::RangeDecoder;
 pub use range_encoder::RangeEncoder;
 
@@ -94,6 +97,9 @@ pub enum OpusError {
     /// The packet has no bytes, violating `[R1]`.
     #[error("empty Opus packet")]
     EmptyPacket,
+    /// The packet uses a decoding mode not supported by this decoder.
+    #[error("unsupported Opus decoding mode: {0:?}")]
+    UnsupportedMode(OpusMode),
     /// The packet exceeds the parser's [`MAX_PACKET_BYTES`] denial-of-service
     /// guard.
     #[error("Opus packet of {size} bytes exceeds the 1 MiB limit")]

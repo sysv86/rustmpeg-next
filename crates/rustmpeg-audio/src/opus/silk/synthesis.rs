@@ -2,8 +2,9 @@
 //! SILK excitation reconstruction and LTP/LPC synthesis.
 //!
 //! The module follows RFC 6716, Sections 4.2.7.4 through 4.2.7.9.2.  Samples
-//! are kept in Q23 (1.0 == 1 << 23) for the whole synthesis chain so the
-//! excitation quantization offset stays exact even at the lowest gains.
+//! are expressed in Q23 units (1.0 == 1 << 23). Fractional precision is
+//! retained during filtering so low-amplitude prediction does not accumulate
+//! a truncation bias at every filter tap.
 
 use crate::opus::{OpusError, RangeDecoder};
 
@@ -20,7 +21,7 @@ use super::tables::{
 use super::{CondCoding, MAX_LPC_ORDER, MAX_NB_SUBFR, NLSF_QUANT_MAX_AMPLITUDE, SilkFrameIndices};
 
 /// One in Q23.
-const ONE_Q23: i32 = 1 << 23;
+const ONE_Q23: f64 = (1u32 << 23) as f64;
 
 /// Samples retained between frames: maximum pitch lag (18 ms at 16 kHz) plus
 /// the LPC order and the two-sample LTP width, rounded up.
@@ -33,7 +34,7 @@ const QUANT_OFFSET_Q23: [[i32; 2]; 2] = [[25, 60], [8, 25]];
 /// Appends samples by absolute index and retains a bounded window.
 #[derive(Debug, Clone)]
 struct History {
-    samples: Vec<i32>,
+    samples: Vec<f64>,
     base: i64,
 }
 
@@ -55,20 +56,20 @@ impl History {
     }
 
     fn extend(&mut self, count: usize) {
-        self.samples.resize(self.samples.len() + count, 0);
+        self.samples.resize(self.samples.len() + count, 0.0);
     }
 
-    fn get(&self, index: i64) -> i32 {
+    fn get(&self, index: i64) -> f64 {
         if index < self.base {
-            return 0;
+            return 0.0;
         }
         self.samples
             .get((index - self.base) as usize)
             .copied()
-            .unwrap_or(0)
+            .unwrap_or(0.0)
     }
 
-    fn set(&mut self, index: i64, value: i32) {
+    fn set(&mut self, index: i64, value: f64) {
         let position = (index - self.base) as usize;
         debug_assert!(position < self.samples.len());
         self.samples[position] = value;
@@ -103,6 +104,9 @@ pub(crate) struct ChannelDecoder {
     prev_nlsf: [i16; MAX_LPC_ORDER],
     prev_log_gain: i32,
     first_frame: bool,
+    last_pitch: Option<usize>,
+    loss_samples: usize,
+    plc_period: Vec<f64>,
     /// PCM of the most recently decoded frame, at the internal rate.
     pub pcm: Vec<i16>,
 }
@@ -139,6 +143,9 @@ impl ChannelDecoder {
             prev_nlsf: [0; MAX_LPC_ORDER],
             prev_log_gain: 10,
             first_frame: true,
+            last_pitch: None,
+            loss_samples: 0,
+            plc_period: Vec::new(),
             pcm: Vec::new(),
         };
         decoder.reset();
@@ -168,12 +175,67 @@ impl ChannelDecoder {
         self.ec_prev_signal_type = 0;
         self.ec_prev_lag_index = 0;
         self.first_frame = true;
+        self.last_pitch = None;
+        self.loss_samples = 0;
+        self.plc_period.clear();
         self.pcm.clear();
     }
 
     /// Number of samples in one SILK frame at the internal rate.
     pub(crate) fn frame_length(&self) -> usize {
         usize::from(self.fs_khz) * 5 * self.nb_subfr
+    }
+
+    /// Non-normative PLC (RFC 6716 section 4.4). Extrapolate the last
+    /// decoded pitch period, or a short waveform for unvoiced speech.
+    /// Advance all synthesis histories and fade to silence on long losses.
+    pub(crate) fn conceal(&mut self) {
+        let start = self.out.end();
+        let length = self.frame_length();
+        if self.loss_samples == 0 {
+            let period = self.last_pitch.unwrap_or(5 * usize::from(self.fs_khz));
+            self.plc_period.clear();
+            self.plc_period
+                .extend((start - period as i64..start).map(|position| self.out.get(position)));
+        }
+        self.out.extend(length);
+        self.lpc.extend(length);
+        self.residual.extend(length);
+        self.pcm.resize(length, 0);
+        for offset in 0..length {
+            let value = self.plc_sample(self.loss_samples + offset);
+            let position = start + offset as i64;
+            self.out.set(position, value);
+            self.lpc.set(position, value);
+            self.pcm[offset] = (value / 256.0).round().clamp(-32768.0, 32767.0) as i16;
+        }
+        // Saturate elapsed loss time after the longest possible fade;
+        // further erasures must not grow state or wrap counters.
+        self.loss_samples = (self.loss_samples + length).min(120 * usize::from(self.fs_khz));
+        self.out.retain(HISTORY_SAMPLES);
+        self.lpc.retain(HISTORY_SAMPLES);
+        self.residual.retain(HISTORY_SAMPLES);
+    }
+
+    fn plc_sample(&self, elapsed: usize) -> f64 {
+        let fade = usize::from(self.fs_khz) * if self.last_pitch.is_some() { 120 } else { 40 };
+        if elapsed >= fade || self.plc_period.is_empty() {
+            return 0.0;
+        }
+        let phase = elapsed % self.plc_period.len();
+        let overlap = (self.plc_period.len() / 4)
+            .min(usize::from(self.fs_khz))
+            .max(1);
+        let mut value = self.plc_period[phase];
+        if phase < overlap {
+            // Suppress the seam between repetitions, including the first
+            // lost sample at the boundary with the last received frame.
+            let alpha = (phase + 1) as f64 / overlap as f64;
+            let tail = self.plc_period[self.plc_period.len() - 1];
+            value = tail * (1.0 - alpha) + value * alpha;
+        }
+        let gain = 1.0 - elapsed as f64 / fade as f64;
+        value * gain * gain
     }
 
     /// Decodes one SILK frame: indices, excitation, and (for regular frames)
@@ -198,6 +260,24 @@ impl ChannelDecoder {
         )?;
         if synthesize {
             self.synthesize(&indices, &pulses, cond_coding);
+            if self.loss_samples != 0 {
+                // Blend the predicted continuation into the received
+                // waveform for 5 ms. Keep the decoded predictor state,
+                // not the cross-faded PCM, for following frames.
+                let overlap = (5 * usize::from(self.fs_khz)).min(self.pcm.len());
+                for offset in 0..overlap {
+                    let alpha = (offset + 1) as f64 / overlap as f64;
+                    let predicted = self.plc_sample(self.loss_samples + offset) / 256.0;
+                    self.pcm[offset] = (predicted * (1.0 - alpha)
+                        + f64::from(self.pcm[offset]) * alpha)
+                        .round()
+                        .clamp(-32768.0, 32767.0) as i16;
+                }
+                self.loss_samples = 0;
+                self.plc_period.clear();
+            }
+            self.last_pitch = (indices.signal_type == 2)
+                .then(|| self.pitch_lags(&indices)[self.nb_subfr - 1] as usize);
         }
         Ok(())
     }
@@ -318,7 +398,13 @@ impl ChannelDecoder {
         for (index, gain) in gains.iter_mut().enumerate().take(self.nb_subfr) {
             let value = i32::from(indices.gain_indices[index]);
             if index == 0 && cond_coding != CondCoding::Conditionally {
-                log_gain = value.max(log_gain - 16);
+                // RFC 6716 section 4.2.7.4 allows skipping the previous
+                // gain clamp after packet loss, when it may be stale.
+                log_gain = if self.loss_samples != 0 {
+                    value
+                } else {
+                    value.max(log_gain - 16)
+                };
             } else {
                 log_gain = (log_gain + value - 4).max(2 * value - 16);
             }
@@ -411,7 +497,7 @@ impl ChannelDecoder {
             if voiced {
                 let lag = i64::from(pitch_lags[subframe]);
                 let (out_end, scale) = if interpolate && subframe >= 2 {
-                    (start + ((subframe - 2) * subframe_length) as i64, 16384_i64)
+                    (start + (2 * subframe_length) as i64, 16384_i64)
                 } else {
                     (start, i64::from(ltp_scale))
                 };
@@ -428,32 +514,31 @@ impl ChannelDecoder {
 
             for offset in 0..subframe_length {
                 let position = subframe_start + offset as i64;
-                let mut residual = i64::from(excitation[(position - start) as usize]);
+                let mut residual = f64::from(excitation[(position - start) as usize]);
                 if voiced {
                     let lag = i64::from(pitch_lags[subframe]);
                     let taps = SILK_LTP_VQ_PTRS_Q7[indices.per_index as usize]
                         [indices.ltp_index[subframe] as usize];
                     for (tap, &coefficient) in taps.iter().enumerate() {
-                        residual += (i64::from(coefficient)
-                            * i64::from(self.residual.get(position - lag + 2 - tap as i64)))
-                            >> 7;
+                        residual += f64::from(coefficient)
+                            * self.residual.get(position - lag + 2 - tap as i64)
+                            / 128.0;
                     }
                 }
-                let residual = clamp_i32(residual);
+                let residual = residual.clamp(f64::from(i32::MIN), f64::from(i32::MAX));
                 self.residual.set(position, residual);
 
-                let mut value = (i64::from(gain) * i64::from(residual)) >> 16;
+                let mut value = f64::from(gain) * residual / 65536.0;
                 for (index, &coefficient) in coefficients.iter().enumerate().take(order) {
-                    value += (i64::from(coefficient)
-                        * i64::from(self.lpc.get(position - index as i64 - 1)))
-                        >> 12;
+                    value +=
+                        f64::from(coefficient) * self.lpc.get(position - index as i64 - 1) / 4096.0;
                 }
-                let value = clamp_i32(value);
+                let value = value.clamp(f64::from(i32::MIN), f64::from(i32::MAX));
                 self.lpc.set(position, value);
                 let clamped = value.clamp(-ONE_Q23, ONE_Q23);
                 self.out.set(position, clamped);
                 self.pcm[subframe * subframe_length + offset] =
-                    (clamped >> 8).clamp(-32768, 32767) as i16;
+                    (clamped / 256.0).round().clamp(-32768.0, 32767.0) as i16;
             }
         }
 
@@ -477,25 +562,27 @@ impl ChannelDecoder {
         coefficients: &[i16; MAX_LPC_ORDER],
         order: usize,
     ) {
-        let gain = i64::from(gain_q16);
+        let gain = f64::from(gain_q16);
         for position in from..to {
             if position < 0 {
                 continue;
             }
             let use_output = position < out_end;
             let source = if use_output { &self.out } else { &self.lpc };
-            let mut whitened = i64::from(source.get(position));
+            let mut whitened = source.get(position);
             for (index, &coefficient) in coefficients.iter().enumerate().take(order) {
-                whitened -= (i64::from(coefficient)
-                    * i64::from(source.get(position - index as i64 - 1)))
-                    >> 12;
+                whitened -=
+                    f64::from(coefficient) * source.get(position - index as i64 - 1) / 4096.0;
             }
             let scaled = if use_output {
-                (4 * scale_q14 * whitened + gain / 2) / gain
+                4.0 * scale_q14 as f64 * whitened.clamp(-ONE_Q23, ONE_Q23) / gain
             } else {
-                (65536 * whitened + gain / 2) / gain
+                65536.0 * whitened / gain
             };
-            self.residual.set(position, clamp_i32(scaled));
+            self.residual.set(
+                position,
+                scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)),
+            );
         }
     }
 }
@@ -542,10 +629,6 @@ fn log2lin(value_q7: i32) -> i32 {
         (integer >> 7) * correction
     };
     (integer + add) as i32
-}
-
-fn clamp_i32(value: i64) -> i32 {
-    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 fn pitch_contour_icdf(fs_khz: u8, nb_subfr: usize) -> &'static [u8] {

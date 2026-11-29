@@ -4,11 +4,12 @@
 //! The decoder implements the SILK layer of RFC 6716 for SILK-only Opus
 //! frames.  It decodes 10, 20, 40, and 60 ms Opus frames at NB, MB, or WB,
 //! mono or stereo, and produces PCM at 8, 12, 16, 24, or 48 kHz.  CELT,
-//! hybrid mode, packet-loss concealment, and in-band FEC are not part of this
-//! stage.
+//! hybrid mode and in-band FEC are not part of this stage. Explicit erasures
+//! can be concealed using the non-normative PLC in [`SilkDecoder::conceal_frame`].
 
 #[allow(dead_code)]
 mod define;
+pub mod encoder;
 mod nlsf;
 mod pulses;
 mod resample;
@@ -173,7 +174,7 @@ impl SilkDecoder {
     /// Returns the range-decoder state after the most recently decoded frame.
     ///
     /// This is the value the reference encoder stores next to each packet in
-    /// the RFC 6716 test vectors.
+    /// the RFC 6716 test vectors. It is zero after explicit concealment.
     #[must_use]
     pub fn last_range(&self) -> u32 {
         self.last_range
@@ -340,17 +341,13 @@ impl SilkDecoder {
                     );
                 } else {
                     self.previous_weights = weights;
-                    self.update_mid_history();
-                    self.left.clear();
-                    self.left.extend_from_slice(&self.mid_frame);
+                    self.delay_mid();
                 }
             } else {
-                self.update_mid_history();
-                self.left.clear();
-                self.left.extend_from_slice(&self.mid_frame);
+                self.delay_mid();
                 if self.output_channels == 2 {
                     self.right.clear();
-                    self.right.extend_from_slice(&self.mid_frame);
+                    self.right.extend_from_slice(&self.left);
                 }
             }
 
@@ -365,6 +362,115 @@ impl SilkDecoder {
         self.last_range = decoder.range();
         self.previous_stereo = stereo;
         if internal_channels == 1 {
+            self.side_uncoded = true;
+        }
+        Ok(written)
+    }
+
+    /// Conceals an explicitly lost SILK-only Opus frame (RFC 6716 section 4.4).
+    ///
+    /// The caller supplies the expected bandwidth, channel configuration and
+    /// duration, normally from the last received frame and transport timing.
+    /// Durations are 10, 20, 40 or 60 ms; split longer packet losses into
+    /// supported frame durations. Output is interleaved, and the return value
+    /// is the number of samples per channel. Concealment advances the decoder
+    /// and resampler state, fades repeated losses to silence, and blends the
+    /// first received frame back in. It is not in-band FEC or reference-bitexact
+    /// PLC. Without a compatible previous frame, the concealment is silence.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for invalid bandwidth/duration or insufficient
+    /// output space, without changing decoder state.
+    pub fn conceal_frame(
+        &mut self,
+        bandwidth: OpusBandwidth,
+        duration_us: u32,
+        stereo: bool,
+        pcm: &mut [i16],
+    ) -> Result<usize, OpusError> {
+        let fs_khz = match bandwidth {
+            OpusBandwidth::Narrowband => 8,
+            OpusBandwidth::Mediumband => 12,
+            OpusBandwidth::Wideband => 16,
+            OpusBandwidth::SuperWideband | OpusBandwidth::Fullband => {
+                return Err(OpusError::Malformed(
+                    "SILK does not support super-wideband or fullband",
+                ));
+            }
+        };
+        let (frames, nb_subfr) = match duration_us {
+            10_000 => (1, 2),
+            20_000 => (1, 4),
+            40_000 => (2, 4),
+            60_000 => (3, 4),
+            _ => {
+                return Err(OpusError::Malformed(
+                    "SILK frame duration must be 10, 20, 40, or 60 ms",
+                ));
+            }
+        };
+        let total = duration_us as usize * self.output_rate as usize / 1_000_000;
+        let needed = total * self.output_channels;
+        if pcm.len() < needed {
+            return Err(OpusError::OutputTooSmall {
+                needed,
+                available: pcm.len(),
+            });
+        }
+        self.configure(fs_khz, nb_subfr);
+        if stereo && !self.previous_stereo {
+            self.previous_weights = [0; 2];
+            self.side_history = [0; 2];
+        }
+        let frame_length = self.channels[0].frame_length();
+        let input_rate = u32::from(fs_khz) * 1000;
+        let frame_out = frame_length * self.output_rate as usize / input_rate as usize;
+        let mut written = 0;
+        for _ in 0..frames {
+            self.channels[0].conceal();
+            self.mid_frame.clear();
+            self.mid_frame.extend_from_slice(&self.channels[0].pcm);
+            if stereo && !self.side_uncoded {
+                self.channels[1].conceal();
+                self.side_frame.clear();
+                self.side_frame.extend_from_slice(&self.channels[1].pcm);
+            } else {
+                self.side_frame.clear();
+                self.side_frame.resize(frame_length, 0);
+            }
+            if stereo && self.output_channels == 2 {
+                self.left.resize(frame_length, 0);
+                self.right.resize(frame_length, 0);
+                let weights = self.previous_weights;
+                stereo::mid_side_to_left_right(
+                    &mut self.previous_weights,
+                    &mut self.mid_history,
+                    &mut self.side_history,
+                    weights,
+                    &self.mid_frame,
+                    &self.side_frame,
+                    fs_khz,
+                    &mut self.left,
+                    &mut self.right,
+                );
+            } else {
+                self.delay_mid();
+                if self.output_channels == 2 {
+                    self.right.clear();
+                    self.right.extend_from_slice(&self.left);
+                }
+            }
+            self.write_channel(0, written, pcm, input_rate)?;
+            if self.output_channels == 2 {
+                self.write_channel(1, written, pcm, input_rate)?;
+            }
+            written += frame_out;
+        }
+        debug_assert_eq!(written, total);
+        self.last_range = 0;
+        self.previous_stereo = stereo;
+        if !stereo {
             self.side_uncoded = true;
         }
         Ok(written)
@@ -393,8 +499,15 @@ impl SilkDecoder {
         self.side_history = [0; 2];
     }
 
-    fn update_mid_history(&mut self) {
+    // RFC 6716 section 4.2.8 requires the stereo unmixing delay for mono
+    // output as well, including mono packets within a stereo stream.
+    fn delay_mid(&mut self) {
         let length = self.mid_frame.len();
+        self.left.clear();
+        if length != 0 {
+            self.left.push(self.mid_history[1]);
+            self.left.extend_from_slice(&self.mid_frame[..length - 1]);
+        }
         if length >= 2 {
             self.mid_history = [self.mid_frame[length - 2], self.mid_frame[length - 1]];
         }

@@ -72,7 +72,7 @@ pub(crate) fn mid_side_to_left_right(
     let interpolation = INTERPOLATION_MS * usize::from(fs_khz);
     let previous = *previous_weights;
     for index in 0..mid.len() {
-        let position = index.min(interpolation - 1) as i64;
+        let position = index.min(interpolation) as i64;
         let weight0 = i64::from(previous[0])
             + (i64::from(weights[0] - previous[0]) * position) / interpolation as i64;
         let weight1 = i64::from(previous[1])
