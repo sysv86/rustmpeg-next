@@ -958,13 +958,16 @@ pub(crate) fn decode_general_picture(
         );
     }
     let check_ldc = refs_l0.iter().chain(refs_l1.iter()).all(|r| r.poc <= poc);
-    let col_list = if sh.slice_type == super::hls::VvcSliceType::B && !ph.collocated_from_l0 {
-        1
+    // `getColocatedMVP` picks the collocated picture from `1 - colFromL0Flag`
+    // in a B slice (VTM `UnitTools.cpp:1951`); the slice-header override wins
+    // over the picture-header default. P slices always use list 0.
+    let col_list = if sh.slice_type == super::hls::VvcSliceType::B {
+        1 - usize::from(sh.collocated_from_l0)
     } else {
         0
     };
     let collocated = (if col_list == 0 { &refs_l0 } else { &refs_l1 })
-        .get(usize::try_from(ph.collocated_ref_idx).unwrap_or(usize::MAX))
+        .get(usize::from(sh.collocated_ref_idx))
         .cloned();
     // `DecLib.cpp:3510-3580`: nearest forward POC in L0 and nearest backward
     // POC in L1 (with the mirrored fallback) are the symmetric references.
@@ -995,8 +998,8 @@ pub(crate) fn decode_general_picture(
             "colinfo poc={} col_list={} col_ref={} col_from_l0={} check_ldc={} colloc={:?}",
             poc,
             col_list,
-            ph.collocated_ref_idx,
-            ph.collocated_from_l0,
+            sh.collocated_ref_idx,
+            sh.collocated_from_l0,
             check_ldc,
             collocated.as_ref().map(|r| r.poc)
         );
@@ -1835,6 +1838,24 @@ fn amvr_shift(imv: u8) -> u32 {
     }
 }
 
+/// `Mv::operator>>=` (`Mv.h:134-145`): right shift with symmetric rounding,
+/// not the arithmetic truncation of Rust's `>>` on negative values.
+fn round_shift_i64(v: i64, s: u32) -> i64 {
+    if s == 0 {
+        return v;
+    }
+    let offset = (1i64 << s) >> 1;
+    (v + offset + (!v >> 63)) >> s
+}
+
+fn round_shift_i32(v: i32, s: u32) -> i32 {
+    if s == 0 {
+        return v;
+    }
+    let offset = (1i32 << s) >> 1;
+    (v + offset + (!v >> 31)) >> s
+}
+
 /// `Mv::changeTransPrecAmvr2Internal`: coded MVD (1/4, 1, 4 or 1/2 pel) to
 /// internal 1/16-pel units.
 fn mvd_to_internal(mv: super::inter::Mv, imv: u8) -> super::inter::Mv {
@@ -1842,10 +1863,13 @@ fn mvd_to_internal(mv: super::inter::Mv, imv: u8) -> super::inter::Mv {
     super::inter::Mv::new(mv.hor << s, mv.ver << s)
 }
 
-/// `Mv::roundTransPrecInternal2Amvr`: truncate an internal MV to the AMVR grid.
+/// `Mv::roundTransPrecInternal2Amvr`: round an internal MV onto the AMVR grid.
 fn round_to_amvr(mv: super::inter::Mv, imv: u8) -> super::inter::Mv {
     let s = amvr_shift(imv);
-    super::inter::Mv::new((mv.hor >> s) << s, (mv.ver >> s) << s)
+    super::inter::Mv::new(
+        round_shift_i32(mv.hor, s) << s,
+        round_shift_i32(mv.ver, s) << s,
+    )
 }
 
 /// `MvPrecision::m_amvrPrecAffine = { QUARTER, SIXTEENTH, ONE }`
@@ -1868,7 +1892,10 @@ fn affine_mvd_to_internal(mv: super::inter::Mv, imv: u8) -> super::inter::Mv {
 /// `Mv::roundAffinePrecInternal2Amvr`: round an internal MV onto the affine grid.
 fn round_to_affine_amvr(mv: super::inter::Mv, imv: u8) -> super::inter::Mv {
     let s = affine_amvr_shift(imv);
-    super::inter::Mv::new((mv.hor >> s) << s, (mv.ver >> s) << s)
+    super::inter::Mv::new(
+        round_shift_i32(mv.hor, s) << s,
+        round_shift_i32(mv.ver, s) << s,
+    )
 }
 
 /// Widened component-wise MV arithmetic for the fixed-point affine fields.
@@ -1899,7 +1926,7 @@ fn dist_scale_factor(curr_poc: i32, curr_ref: i32, col_poc: i32, col_ref: i32) -
 /// `Mv::getScaledMv`: multiply by the fixed-point factor and shift right 8.
 fn scale_mv_fixed(mv: super::inter::Mv, scale: i32) -> super::inter::Mv {
     let clip = |v: i64| -> i32 {
-        ((v * i64::from(scale)) >> 8).clamp(
+        round_shift_i64(v * i64::from(scale), 8).clamp(
             i64::from(super::inter::MV_MIN_STORAGE),
             i64::from(super::inter::MV_MAX_STORAGE),
         ) as i32
@@ -1959,12 +1986,12 @@ fn tmvp_candidate(
             }
             continue;
         };
-        // `getColocatedMVP`: when `checkLDC` is false the collocated list is
-        // `RefPicList(ph_collocated_from_l0_flag)` (false selects L1).
+        // `getColocatedMVP`: when `checkLDC` is false the source list inside
+        // the collocated picture is `RefPicList(sh_collocated_from_l0_flag)`.
         let mut col_list = if g.check_ldc {
             list_idx
         } else {
-            1 - usize::from(g.ph.collocated_from_l0)
+            usize::from(g.sh.collocated_from_l0)
         };
         let mut col_ref = field.mv_field[col_list].ref_idx;
         if col_ref < 0 {
