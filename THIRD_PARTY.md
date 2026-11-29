@@ -126,6 +126,18 @@ notice below.
   RFC 6716 data. The decoder algorithms are original Rust code implemented from
   the RFC; no libopus C source is copied or linked.
 
+## Opus CELT normative mode data
+
+- Source: RFC 6716 Appendix A, published reference archive SHA-1
+  `86a927223e73d2476646a1b933fcd3fffb6ecc8c`.
+- License: BSD-3-Clause; full original copyright and redistribution notice
+  retained in `crates/rustmpeg-audio/src/opus/celt/mode_data.rs`.
+- Scope: isolated numeric values explicitly referenced by the RFC's CELT
+  specification: coarse-energy models and prediction coefficients, energy
+  means, time-frequency selections and mode allocation caps. No reference
+  algorithm code is included. Newly written arithmetic and synthesis code
+  is independently implemented in Rust.
+
 ## Brotli normative dictionary data
 
 - Source: [RFC 7932](https://www.rfc-editor.org/rfc/rfc7932.txt), July 2016,

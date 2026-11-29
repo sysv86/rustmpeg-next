@@ -185,7 +185,7 @@ must not appear even as an unused alternative in a dual- or triple-licensed crat
 | [liblc3](https://github.com/google/liblc3) | Apache-2.0 | LC3 normative tables only (`tables.rs`, `enc_tables.rs`) |
 | [OpenEXR 3.5.2](https://github.com/AcademySoftwareFoundation/openexr) | BSD-3-Clause | `rustmpeg-image` EXR container/chunk layout, validation limits, DWA rules and perceptual tables, DCT constants, B44 conversions, PIZ/Huffman conventions, and Zstd-EXR container |
 | [OpenAPV](https://github.com/AcademySoftwareFoundation/openapv) | BSD-3-Clause | APV conformance vector `crates/rustmpeg-video/tests/data/apv/qp_F.apv` |
-| RFC 6716 Appendix A / `rusty-opus` | BSD-3-Clause | SILK constant tables only; no libopus source is copied or linked |
+| RFC 6716 Appendix A / `rusty-opus` | BSD-3-Clause | SILK constant tables and isolated RFC CELT numeric mode data only; no libopus algorithm source is copied or linked |
 
 The full texts and scopes are in [`THIRD_PARTY.md`](THIRD_PARTY.md); attribution is
 also in [`NOTICE`](NOTICE). These files must stay current and must not be removed.

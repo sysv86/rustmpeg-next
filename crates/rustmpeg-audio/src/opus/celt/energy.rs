@@ -1,14 +1,160 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Log-domain energy prediction and refinement (RFC 6716, Section 4.3.2).
 //!
-//! Coarse residual entropy models, the frame-size-dependent predictor
-//! coefficients and fixed-point clamping are not supplied by this module.
+//! Includes the CELT coarse entropy model and predictor. Packet-level
+//! conformance still requires the subsequent bit allocation and shape stages.
 
-use super::BAND_COUNT;
-use crate::opus::{OpusError, RangeDecoder};
+use super::{BAND_COUNT, CeltFrameSize, mode_data};
+use crate::opus::{MAX_FRAME_BYTES, OpusError, RangeDecoder};
 
 /// Intra-frame frequency prediction coefficient, RFC 6716, Section 4.3.2.1.
 pub const INTRA_BETA: f64 = 4915.0 / 32768.0;
+
+/// Decodes a signed residual from the discrete, symmetric Laplace model.
+///
+/// Frequencies use a 32768-point lattice. The initial zero mass is Q15,
+/// and the tail ratio is Q14. Reserve 16 unit-probability symbols per sign
+/// before distributing the geometrically decaying mass. Unit frequencies
+/// then cover the remaining tail, ordered negative before positive.
+///
+/// # Errors
+/// Rejects invalid distribution parameters or range state.
+pub fn decode_laplace(
+    decoder: &mut RangeDecoder<'_>,
+    zero_q15: u32,
+    decay_q14: u32,
+) -> Result<i32, OpusError> {
+    const TOTAL: u32 = 32768;
+    const TAIL_RESERVE: u32 = 32;
+    if zero_q15 == 0 || zero_q15 > TOTAL - TAIL_RESERVE || decay_q14 >= 16384 {
+        return Err(OpusError::Malformed("invalid CELT Laplace model"));
+    }
+    let symbol = decoder.decode_bin(15)?;
+    if symbol < zero_q15 {
+        decoder.update(0, zero_q15, TOTAL)?;
+        return Ok(0);
+    }
+    let mut lo = zero_q15;
+    let mut mass = (((TOTAL - TAIL_RESERVE - zero_q15) * (16384 - decay_q14)) >> 15) + 1;
+    let mut magnitude = 1i32;
+    while mass > 1 && symbol >= lo + 2 * mass {
+        lo += 2 * mass;
+        mass = ((2 * (mass - 1) * decay_q14) >> 15) + 1;
+        magnitude += 1;
+    }
+    if mass == 1 {
+        let pairs = (symbol - lo) / 2;
+        magnitude += pairs as i32;
+        lo += 2 * pairs;
+    }
+    let value = if symbol < lo + mass {
+        -magnitude
+    } else {
+        lo += mass;
+        magnitude
+    };
+    decoder.update(lo, (lo + mass).min(TOTAL), TOTAL)?;
+    Ok(value)
+}
+
+/// Coarse log energies and their signed entropy-decoded residuals.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoarseEnergy {
+    /// Log energies indexed by absolute band, then channel.
+    pub bands: [EnergyBand; BAND_COUNT],
+    /// Coarse residuals in the same ordering.
+    pub residuals: [[i32; 2]; BAND_COUNT],
+}
+
+/// Decode coarse energy (RFC 6716 §4.3.2.1), in band/channel order.
+///
+/// The discrete Laplace parameters and inter predictor coefficients are
+/// isolated normative mode data from RFC 6716 Appendix A. The previous log
+/// energy is the final refined energy from the previous frame, not the
+/// previous linear amplitude. Budget-dependent residual fallbacks and
+/// predictor clamps require end-to-end packet conformance verification.
+///
+/// # Errors
+/// Rejects invalid mode bounds, nonfinite previous energy, or entropy state.
+pub fn decode_coarse(
+    decoder: &mut RangeDecoder<'_>,
+    frame: CeltFrameSize,
+    frame_bytes: usize,
+    intra: bool,
+    channels: usize,
+    coded_bands: std::ops::Range<usize>,
+    previous: &[[f64; 2]; BAND_COUNT],
+) -> Result<CoarseEnergy, OpusError> {
+    if frame_bytes > MAX_FRAME_BYTES
+        || !(1..=2).contains(&channels)
+        || coded_bands.start >= coded_bands.end
+        || coded_bands.end > BAND_COUNT
+        || previous.iter().flatten().any(|v| !v.is_finite())
+    {
+        return Err(OpusError::Malformed(
+            "invalid CELT coarse energy configuration",
+        ));
+    }
+    let lm = frame.lm() as usize;
+    let alpha = if intra {
+        0.0
+    } else {
+        f64::from(mode_data::PRED_COEF_Q15[lm]) / 32768.0
+    };
+    let beta = if intra {
+        INTRA_BETA
+    } else {
+        f64::from(mode_data::BETA_COEF_Q15[lm]) / 32768.0
+    };
+    let mut carry = [0.0; 2];
+    let mut bands = [EnergyBand {
+        log_gains: [0.0; 2],
+        fine_bits: 0,
+        low_priority: false,
+    }; BAND_COUNT];
+    let mut residuals = [[0; 2]; BAND_COUNT];
+    let total = frame_bytes as u32 * 8;
+    for band in coded_bands {
+        let model = ((lm * 2 + usize::from(intra)) * BAND_COUNT + band) * 2;
+        let zero = u32::from(mode_data::COARSE_MODELS[model]) << 7;
+        let decay = u32::from(mode_data::COARSE_MODELS[model + 1]) << 6;
+        for channel in 0..channels {
+            let remaining = total.saturating_sub(decoder.tell());
+            let q = if remaining >= 15 {
+                decode_laplace(decoder, zero, decay)?
+            } else if remaining >= 2 {
+                let symbol = i32::from(decoder.decode_icdf(&mode_data::SMALL_ENERGY_ICDF, 2)?);
+                (symbol >> 1) ^ -(symbol & 1)
+            } else if remaining >= 1 {
+                -i32::from(decoder.decode_bit_logp(1)?)
+            } else {
+                -1
+            };
+            residuals[band][channel] = q;
+            let q = f64::from(q);
+            let old = previous[band][channel].max(-9.0);
+            bands[band].log_gains[channel] = (alpha * old + carry[channel] + q).max(-28.0);
+            carry[channel] += (1.0 - beta) * q;
+        }
+    }
+    Ok(CoarseEnergy { bands, residuals })
+}
+
+/// Converts a mean-relative base-2 log amplitude to a linear amplitude.
+/// The absolute log gain is capped at 32 as required by RFC 8251 §8.
+///
+/// # Errors
+/// Rejects invalid bands and nonfinite values.
+pub fn linear_amplitude(band: usize, log_gain: f64) -> Result<f64, OpusError> {
+    if band >= BAND_COUNT || !log_gain.is_finite() {
+        return Err(OpusError::Malformed("invalid CELT log energy"));
+    }
+    Ok(
+        (log_gain + f64::from(mode_data::ENERGY_MEAN_Q4[band]) / 16.0)
+            .min(32.0)
+            .exp2(),
+    )
+}
 
 /// Applies the coarse energy predictor's two-dimensional recurrence to one
 /// channel's decoded integer residuals.

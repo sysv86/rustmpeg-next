@@ -184,6 +184,32 @@ pub fn normalize(vector: &[i32]) -> Result<Vec<f64>, OpusError> {
     Ok(vector.iter().map(|&x| f64::from(x) / norm).collect())
 }
 
+/// Returns the nonempty time-block mask of a block-major pulse vector.
+///
+/// Bit b is set exactly when at least one integer pulse is present in
+/// block b. This must be evaluated before spreading, which can move
+/// coefficients within a block (RFC 6716, Sections 4.3.4.3 and 4.3.5).
+///
+/// # Errors
+/// Rejects invalid CELT dimensions or block geometry.
+pub fn collapse_mask(vector: &[i32], blocks: usize) -> Result<u8, OpusError> {
+    if !(1..=MAX_DIMENSIONS).contains(&vector.len())
+        || !(1..=8).contains(&blocks)
+        || !blocks.is_power_of_two()
+        || !vector.len().is_multiple_of(blocks)
+    {
+        return Err(OpusError::Malformed("invalid CELT PVQ block geometry"));
+    }
+    let width = vector.len() / blocks;
+    let mut mask = 0u8;
+    for (block, values) in vector.chunks_exact(width).enumerate() {
+        if values.iter().any(|&pulse| pulse != 0) {
+            mask |= 1 << block;
+        }
+    }
+    Ok(mask)
+}
+
 /// Exact mathematical upper bound on the cost of a uniform codebook, in
 /// eighth-bits: ceil(8 * log2(size)).
 ///

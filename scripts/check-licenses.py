@@ -47,8 +47,9 @@ ROOT_PACKAGES = {"rustmpeg-core", "rustmpeg-format", "rustmpeg-audio",
 # (BSD-2-Clause) source, and rustmpeg-image contains OpenEXRCore-derived
 # source and RFC 7932 normative data (BSD-3-Clause), so their expressions
 # describe the combined package.
-# All other workspace crates are original Apache-2.0 code.
+# rustmpeg-audio contains RFC 6716 normative SILK/CELT data (BSD-3-Clause).
 ROOT_LICENSE_OVERRIDES = {
+    "rustmpeg-audio": "Apache-2.0 AND BSD-3-Clause",
     "rustmpeg-video": "Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause",
     "rustmpeg-image": "Apache-2.0 AND BSD-3-Clause",
 }

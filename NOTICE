@@ -24,6 +24,11 @@ Copyright (c) 2018-2026, VideoLAN and dav2d authors, BSD 2-Clause License.
 The SILK constant tables in the Opus decoder are normative data from RFC 6716
 Appendix A, cross-checked against the BSD-3-Clause `rusty-opus` implementation.
 
+The CELT mode data in `crates/rustmpeg-audio/src/opus/celt/mode_data.rs`
+consists of isolated numeric tables from RFC 6716 Appendix A, under the
+BSD-3-Clause license. The original copyright and full license notice are
+retained in that file.
+
 The normative LC3 tables in the LC3 encoder and decoder are transcribed from
 liblc3 (https://github.com/google/liblc3), Copyright 2022 Google LLC,
 Apache License 2.0.

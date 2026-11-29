@@ -6,8 +6,11 @@
 
 pub mod allocation;
 pub mod energy;
+pub mod header;
 pub mod mdct;
+mod mode_data;
 pub mod pvq;
+pub mod shape;
 
 /// CELT has 21 frequency bands (RFC 6716, Table 55).
 pub const BAND_COUNT: usize = 21;

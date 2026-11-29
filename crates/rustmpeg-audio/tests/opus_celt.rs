@@ -399,6 +399,75 @@ fn imdct_single_coefficient_matches_analytic_waveform() {
     }
 }
 
+#[test]
+fn mixed_radix_imdct_matches_direct_cosine_sum() {
+    for frame in FRAMES {
+        let n = frame.samples();
+        let mut state = 0x31ae_725du32;
+        let coefficients: Vec<_> = (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                f64::from(state as i32) / f64::from(i32::MAX)
+            })
+            .collect();
+        for scale in [0.5, 2.0 / n as f64] {
+            let expected = mdct::inverse(frame, &coefficients, scale).unwrap();
+            let actual = mdct::inverse_fast(frame, &coefficients, scale).unwrap();
+            assert_eq!(actual.len(), 2 * n);
+            for (a, b) in actual.iter().zip(expected) {
+                assert!((a - b).abs() < 2e-10, "{frame:?}: {a} != {b}");
+            }
+        }
+        assert!(mdct::inverse_fast(frame, &coefficients[..n - 1], 1.0).is_err());
+    }
+}
+
+#[test]
+fn transient_synthesis_matches_independent_short_transforms() {
+    let mut direct = mdct::LowOverlap::default();
+    let mut fast = mdct::LowOverlap::default();
+    for frame in [
+        CeltFrameSize::Samples960,
+        CeltFrameSize::Samples240,
+        CeltFrameSize::Samples480,
+    ] {
+        let blocks = frame.samples() / 120;
+        let coefficients: Vec<_> = (0..frame.samples())
+            .map(|i| (i as f64 * 0.27).cos())
+            .collect();
+        let actual = fast.synthesize(frame, &coefficients, true, 0.5).unwrap();
+        let mut expected = Vec::new();
+        for block in 0..blocks {
+            let short: Vec<_> = (0..120).map(|k| coefficients[k * blocks + block]).collect();
+            let time = mdct::inverse(CeltFrameSize::Samples120, &short, 0.5).unwrap();
+            expected.extend(direct.add(CeltFrameSize::Samples120, &time).unwrap());
+        }
+        assert_eq!(actual.len(), frame.samples());
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 2e-10)
+        );
+    }
+    let mut control = fast.clone();
+    let mut invalid = vec![0.0; 240];
+    invalid[1] = f64::NAN;
+    assert!(
+        fast.synthesize(CeltFrameSize::Samples240, &invalid, true, 0.5)
+            .is_err()
+    );
+    assert_eq!(
+        fast.synthesize(CeltFrameSize::Samples120, &[0.0; 120], false, 0.5)
+            .unwrap(),
+        control
+            .synthesize(CeltFrameSize::Samples120, &[0.0; 120], false, 0.5)
+            .unwrap()
+    );
+}
+
 // Independent unscaled analysis transform and a continuous test signal.
 // The TDAC identity must reconstruct the signal after the initial overlap.
 fn signal(t: i64) -> f64 {

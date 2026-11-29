@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Reference inverse MDCT, low-overlap window and de-emphasis.
+//! Reference and mixed-radix inverse MDCT, low-overlap window and de-emphasis.
 //!
 //! RFC 6716, Sections 4.3.7 and 4.3.7.2. These are mathematical synthesis
-//! primitives; transient coefficient interleaving, the CELT gain convention
-//! and post-filter must still be integrated and verified at packet level.
+//! primitives; the CELT gain convention and complete packet synthesis must
+//! still be integrated and verified at packet level.
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -83,6 +83,113 @@ pub fn inverse(
     Ok(output)
 }
 
+// The MDCT cosine sum is the real part of a positive-sign DFT of length 2N,
+// preceded and followed by phase rotations. CELT sizes factor into 2, 3 and
+// 5, so a mixed-radix transform can evaluate the same sum in O(N log N).
+#[derive(Clone, Copy, Default)]
+struct Complex {
+    re: f64,
+    im: f64,
+}
+
+impl Complex {
+    fn phase(angle: f64) -> Self {
+        let (im, re) = angle.sin_cos();
+        Self { re, im }
+    }
+
+    fn multiply(self, rhs: Self) -> Self {
+        Self {
+            re: self.re * rhs.re - self.im * rhs.im,
+            im: self.re * rhs.im + self.im * rhs.re,
+        }
+    }
+}
+
+fn positive_fft(input: &[Complex], stride: usize, output: &mut [Complex], roots: &[Complex]) {
+    let n = output.len();
+    if n == 1 {
+        output[0] = input[0];
+        return;
+    }
+    let radix = if n.is_multiple_of(2) {
+        2
+    } else if n.is_multiple_of(3) {
+        3
+    } else {
+        5
+    };
+    let sub = n / radix;
+    debug_assert_eq!(n % radix, 0);
+    for (branch, group) in output.chunks_exact_mut(sub).enumerate() {
+        positive_fft(&input[branch * stride..], stride * radix, group, roots);
+    }
+    let root_step = roots.len() / n;
+    for k in 0..sub {
+        let mut values = [Complex::default(); 5];
+        for (j, value) in values[..radix].iter_mut().enumerate() {
+            *value = output[j * sub + k];
+        }
+        for q in 0..radix {
+            let frequency = k + q * sub;
+            let mut sum = Complex::default();
+            for (j, value) in values[..radix].iter().enumerate() {
+                let term = value.multiply(roots[(j * frequency * root_step) % roots.len()]);
+                sum.re += term.re;
+                sum.im += term.im;
+            }
+            output[frequency] = sum;
+        }
+    }
+}
+
+/// Evaluates the same cosine sum as [`inverse`] using a mixed-radix DFT.
+///
+/// This is a mathematical optimization only; the explicit scale retains the
+/// caller's gain convention. The direct transform remains available as an
+/// independent numerical oracle.
+pub fn inverse_fast(
+    frame: CeltFrameSize,
+    coefficients: &[f64],
+    scale: f64,
+) -> Result<Vec<f64>, OpusError> {
+    let n = frame.samples();
+    if coefficients.len() != n || !scale.is_finite() || coefficients.iter().any(|x| !x.is_finite())
+    {
+        return Err(OpusError::Malformed("invalid CELT inverse MDCT input"));
+    }
+    let length = 2 * n;
+    let angular_step = PI / n as f64;
+    let shift = (n as f64 + 1.0) * 0.5;
+    let roots: Vec<_> = (0..length)
+        .map(|k| Complex::phase(angular_step * k as f64))
+        .collect();
+    let mut input = vec![Complex::default(); length];
+    for (k, &value) in coefficients.iter().enumerate() {
+        let phase = Complex::phase(angular_step * shift * k as f64);
+        input[k] = Complex {
+            re: value * phase.re,
+            im: value * phase.im,
+        };
+    }
+    let mut spectrum = vec![Complex::default(); length];
+    positive_fft(&input, 1, &mut spectrum, &roots);
+    let output: Vec<_> = spectrum
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| {
+            scale
+                * value
+                    .multiply(Complex::phase(0.5 * angular_step * (i as f64 + shift)))
+                    .re
+        })
+        .collect();
+    if output.iter().any(|x| !x.is_finite()) {
+        return Err(OpusError::Malformed("CELT inverse MDCT overflow"));
+    }
+    Ok(output)
+}
+
 /// Low-overlap synthesis state for one channel.
 ///
 /// The zero-padded portions of the MDCT window are discarded. Each frame
@@ -106,6 +213,43 @@ impl LowOverlap {
     /// Clears the previous frame's retained overlap.
     pub fn reset(&mut self) {
         self.tail.fill(0.0);
+    }
+
+    /// Synthesizes one long transform or frequency-interleaved 120-bin
+    /// transient transforms (RFC 6716 §§4.3.1 and 4.3.7).
+    ///
+    /// For a transient frame with B short transforms, coefficient k of block
+    /// b is at index k*B+b. The gain scale is explicit, as in [`inverse_fast`].
+    /// The overlap history is committed only after every block succeeds.
+    pub fn synthesize(
+        &mut self,
+        frame: CeltFrameSize,
+        coefficients: &[f64],
+        transient: bool,
+        scale: f64,
+    ) -> Result<Vec<f64>, OpusError> {
+        if coefficients.len() != frame.samples() || (transient && frame.lm() == 0) {
+            return Err(OpusError::Malformed("invalid CELT transform geometry"));
+        }
+        let mut next = self.clone();
+        let output = if transient {
+            let blocks = 1 << frame.lm();
+            let mut output = Vec::with_capacity(frame.samples());
+            let mut short = [0.0; OVERLAP];
+            for block in 0..blocks {
+                for (bin, value) in short.iter_mut().enumerate() {
+                    *value = coefficients[bin * blocks + block];
+                }
+                let time = inverse_fast(CeltFrameSize::Samples120, &short, scale)?;
+                output.extend(next.add(CeltFrameSize::Samples120, &time)?);
+            }
+            output
+        } else {
+            let time = inverse_fast(frame, coefficients, scale)?;
+            next.add(frame, &time)?
+        };
+        *self = next;
+        Ok(output)
     }
 
     /// Applies the CELT window and overlap-add to one inverse MDCT result.
