@@ -767,8 +767,7 @@ fn modular_odd_dimensions_and_gray_alpha_palette_roundtrip() {
             ga_pixels.push((255 - idx * 30) as u8);
         }
     }
-    let ga_frame =
-        JxlFrame::new_u8(32, 32, JxlPixelLayout::GrayAlpha, ga_pixels.clone()).unwrap();
+    let ga_frame = JxlFrame::new_u8(32, 32, JxlPixelLayout::GrayAlpha, ga_pixels.clone()).unwrap();
     let ga_jxl = JxlEncoder::new(JxlConfig::lossless_v2())
         .encode(&JxlImage::from_single_frame(ga_frame))
         .unwrap();
@@ -810,5 +809,9 @@ fn adversarial_malformed_bitstreams_never_panic() {
     );
     bad_img.bit_depth = JxlBitDepth::Uint8(0);
     bad_img.frames[0].bit_depth = JxlBitDepth::Uint8(0);
-    assert!(JxlEncoder::new(JxlConfig::lossless()).encode(&bad_img).is_err());
+    assert!(
+        JxlEncoder::new(JxlConfig::lossless())
+            .encode(&bad_img)
+            .is_err()
+    );
 }

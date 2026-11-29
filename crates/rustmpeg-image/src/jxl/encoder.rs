@@ -95,9 +95,7 @@ impl JxlEncoder {
         let bit_depth_header = match image.bit_depth {
             JxlBitDepth::Uint8(bits) => {
                 if bits == 0 || bits > 8 {
-                    return Err(JxlError::InvalidConfig(
-                        "Uint8 bit depth must be in 1..=8",
-                    ));
+                    return Err(JxlError::InvalidConfig("Uint8 bit depth must be in 1..=8"));
                 }
                 BitDepthHeader::IntegerSample {
                     bits_per_sample: u32::from(bits),

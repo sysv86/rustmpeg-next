@@ -2111,7 +2111,8 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
         }
         match command {
             1 => {
-                let num = usize::try_from(read_icc_varint(&mut commands_stream)?).map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
+                let num = usize::try_from(read_icc_varint(&mut commands_stream)?)
+                    .map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
                 if num > data.len() {
                     return Err(JxlError::InvalidBitstream("ICC literal run out of bounds"));
                 }
@@ -2120,7 +2121,8 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
                 out.extend_from_slice(bytes);
             }
             2 | 3 => {
-                let num = usize::try_from(read_icc_varint(&mut commands_stream)?).map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
+                let num = usize::try_from(read_icc_varint(&mut commands_stream)?)
+                    .map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
                 if num > data.len() {
                     return Err(JxlError::InvalidBitstream("ICC shuffle run out of bounds"));
                 }
@@ -2145,7 +2147,8 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
                 let stride = if (flags & 16) == 0 {
                     width
                 } else {
-                    let s = usize::try_from(read_icc_varint(&mut commands_stream)?).map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
+                    let s = usize::try_from(read_icc_varint(&mut commands_stream)?)
+                        .map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
                     if s < width {
                         return Err(JxlError::InvalidBitstream("ICC stride < width"));
                     }
@@ -2154,7 +2157,8 @@ pub fn decode_icc(stream: &[u8]) -> Result<Vec<u8>, JxlError> {
                 if stride.saturating_mul(4) >= out.len() {
                     return Err(JxlError::InvalidBitstream("ICC stride * 4 >= out.len()"));
                 }
-                let num = usize::try_from(read_icc_varint(&mut commands_stream)?).map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
+                let num = usize::try_from(read_icc_varint(&mut commands_stream)?)
+                    .map_err(|_| JxlError::InvalidBitstream("ICC varint exceeds usize"))?;
                 if data.len() < num {
                     return Err(JxlError::InvalidBitstream("ICC command 4 data truncated"));
                 }
@@ -2872,11 +2876,8 @@ impl FrameHeader {
             1
         };
 
-        let mut ec_upsampling: Vec<u32> = meta
-            .ec_info
-            .iter()
-            .map(|ec| 1u32 << ec.dim_shift)
-            .collect();
+        let mut ec_upsampling: Vec<u32> =
+            meta.ec_info.iter().map(|ec| 1u32 << ec.dim_shift).collect();
         if !all_default && !flags.use_lf_frame() {
             for (i, slot) in ec_upsampling.iter_mut().enumerate() {
                 let raw_u = reader.read_u32(

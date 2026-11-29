@@ -2571,13 +2571,11 @@ fn build_blending_background(
                     "cannot use cropped reference frame as blending background",
                 ));
             }
-            bg.push(
-                if ch_grid.width == canvas_w && ch_grid.height == canvas_h {
-                    ch_grid.clone()
-                } else {
-                    crop_float_grid(ch_grid, canvas_w, canvas_h)
-                },
-            );
+            bg.push(if ch_grid.width == canvas_w && ch_grid.height == canvas_h {
+                ch_grid.clone()
+            } else {
+                crop_float_grid(ch_grid, canvas_w, canvas_h)
+            });
         }
     } else {
         for _ in 0..3 {
