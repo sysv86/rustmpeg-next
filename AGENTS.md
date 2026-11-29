@@ -18,29 +18,39 @@ source of a rule.
 `rustmpeg-next` is an independent, full-cycle multimedia framework written in Rust:
 demuxing, decoding, filtering, encoding, muxing, and network transport. It targets
 functional parity with FFmpeg, but it is **not** a fork, wrapper, or translation of
-FFmpeg. Four modules carry recorded permissive derivations: the VVC module from
-VTM 24.0 (BSD-3-Clause), the AV2 conformance data from dav2d (BSD-2-Clause), the
-LC3 normative tables from liblc3 (Apache-2.0), and the OpenEXR module from
-OpenEXR 3.5.2 `OpenEXRCore` (BSD-3-Clause). Everything else is implemented
-independently; the exact scope of each derivation is in
-[`THIRD_PARTY.md`](THIRD_PARTY.md).
+FFmpeg. Recorded permissive third-party derivations are limited to the components
+listed in [`THIRD_PARTY.md`](THIRD_PARTY.md): VVC (VTM 24.0, BSD-3-Clause), AV2
+(dav2d, BSD-2-Clause), LC3 tables and decoder portions (liblc3, Apache-2.0),
+OpenEXR (OpenEXR 3.5.2 `OpenEXRCore`, BSD-3-Clause), JPEG XL portions (`jxl-oxide`,
+MIT OR Apache-2.0; `libjxl`, BSD-3-Clause; RFC 7932 Brotli normative data,
+BSD-3-Clause), Opus SILK/CELT normative tables and definitions (RFC 6716 Appendix A
+/ `libopus` / `rusty-opus`, BSD-3-Clause), and one OpenAPV test vector
+(BSD-3-Clause). Everything else is implemented independently.
 
 The normative standard is the primary source. We build our own architecture and
-code. FFmpeg source may be read to understand behavior, but it is never copied or
-transcribed. Approved permissively licensed code is reused only with recorded
-provenance and attribution (see [`THIRD_PARTY.md`](THIRD_PARTY.md)); the VVC, AV2,
-and LC3 modules currently derive from the sources recorded there.
+code. **Reading source code from FFmpeg, libav*, GStreamer, OpenVVC, Symphonia, or
+any other copyleft/poisonous project during development is strictly forbidden.**
+Approved permissively licensed code is reused only with recorded provenance and
+attribution (see [`THIRD_PARTY.md`](THIRD_PARTY.md)).
 
 ## Non-negotiable constraints
 
-1. **No copyleft or unlicensed code.** Never copy code from FFmpeg, libav*,
-   GStreamer, or another LGPL/GPL/AGPL implementation. Reading their source to
-   understand behavior is allowed; transcription and relicensing are not.
+1. **Strict ban on reading or copying copyleft / poisonous code.** Never read,
+   inspect, consult, copy, or transcribe source code from FFmpeg, libav*,
+   GStreamer, OpenVVC, Symphonia, or any other LGPL/GPL/AGPL/MPL/SSPL/BUSL/CDLA
+   or unlicensed implementation during development. **Hard-stop rule:** if you
+   read poisonous/copyleft source code during a development session (even
+   accidentally), you MUST stop immediately, make no further edits, and terminate
+   the session with an explicit explanation of what was read. Comparing against
+   copyleft repositories is permitted **only** in a dedicated, explicitly
+   user-authorized provenance/clean-room audit session that produces no derived
+   implementation code.
 2. **Spec-first, with approved reuse.** Implement from normative specifications.
-   Reuse from MIT/BSD sources is allowed only when listed in `THIRD_PARTY.md` with
-   attribution. The VVC module is derived from VTM 24.0, the AV2 conformance data
-   from dav2d, the LC3 tables from liblc3, and the OpenEXR module from OpenEXRCore;
-   do not claim clean-room provenance for those parts.
+   Reuse from compatible permissive sources (Apache-2.0/MIT/BSD) is allowed only
+   when recorded in `THIRD_PARTY.md` and `NOTICE` with full attribution. Do not
+   claim clean-room or "from scratch" provenance for any module that carries
+   recorded derivations (VVC/VTM, AV2/dav2d, LC3/liblc3, OpenEXR/OpenEXRCore,
+   JPEG XL/`jxl-oxide`+`libjxl`, Opus SILK/CELT tables).
 3. **No C/C++ toolchain.** No `*-sys`/`*_sys` crate that compiles or bundles
    C/C++, no `build.rs` that compiles C or C++, no bundled native libraries.
    Generated bindings to OS/API surfaces without a native build (e.g. Windows
@@ -97,20 +107,27 @@ behavior, for example: `Spec: ITU-T H.266 §8.3.2; test vector: <name>`.
 ### Allowed
 
 - Reading normative specifications, whitepapers, and published design documents.
-- Reading FFmpeg, GStreamer, or other implementation source to understand
-  behavior, edge cases, or bitstream layout. Never transcribe code, tables, or
-  comments from those sources.
-- Running FFmpeg, GStreamer, or reference software as a **black box** on test
-  media to compare observable output, bitrate, timestamps, and conformance.
+- Running FFmpeg, GStreamer, or reference software strictly as a **black-box
+  binary** on test media to compare observable output, bitrate, timestamps, and
+  conformance (never opening their source code).
+- Running an isolated, read-only clean-room comparison audit against copyleft
+  repositories **only** when explicitly instructed by the user for provenance
+  verification (never to inform or write implementation code).
 - Using official conformance test vectors when their license permits it. Record
   the source and license of every imported vector.
-- Consulting reference software (VTM, AVM) only to resolve a conformance
-  question, and only if its license permits it. Do not transcribe anything from
-  it.
+- Consulting permissively licensed reference software (e.g., VTM, dav2d, AVM)
+  only to resolve a conformance question, and only when its license is on the
+  allowlist. Any reused code or table must be recorded in `THIRD_PARTY.md`,
+  `NOTICE`, and per-file SPDX/copyright headers before commit.
 
 ### Forbidden
 
-- Copying, porting, or transcribing FFmpeg / libav* / GStreamer source.
+- **Reading, opening, or inspecting source code** from FFmpeg, libav*, GStreamer,
+  OpenVVC, Symphonia, or any other copyleft/poisonous project during development.
+  If poisonous source code is read during a development session, **stop
+  immediately and terminate the session with an explanation**.
+- Copying, porting, or transcribing FFmpeg / libav* / GStreamer / OpenVVC /
+  Symphonia source.
 - Reusing code from a third-party source that is not recorded in `THIRD_PARTY.md`.
 - Porting code from copyleft projects or from Rust projects that themselves port
   copyleft code.
@@ -118,9 +135,8 @@ behavior, for example: `Spec: ITU-T H.266 §8.3.2; test vector: <name>`.
   known implementation.
 - Copying lookup tables, constants, or test data without a recorded, compatible
   source and license.
-- Claiming “clean-room” status for work that consulted a restricted source. If
-  you have seen restricted source while working on a feature, stop and disclose
-  it in the PR; a reviewer must assess the impact.
+- Claiming “clean-room” or “from scratch” status for any file or module that
+  consulted or derived from a third-party implementation.
 
 ## Licensing (complete policy)
 
@@ -144,10 +160,15 @@ section covers the project license, third-party code, dependencies, and audit.
 
 Every Rust source file starts with an SPDX line:
 
-- original code: `// SPDX-License-Identifier: Apache-2.0`;
-- VVC files containing VTM-derived algorithms or tables:
+- original code (and files carrying compatible Apache-2.0 derivations such as
+  `liblc3` or `jxl-oxide`, with upstream copyright notices retained):
+  `// SPDX-License-Identifier: Apache-2.0`;
+- files containing BSD-3-Clause derivations (VVC VTM-derived files, OpenEXR
+  OpenEXRCore-derived files, JPEG XL `libjxl`-derived files `vardct.rs` and
+  `decoder.rs`, and Opus SILK/CELT RFC 6716 / `libopus` table and definition
+  files):
   `// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause`;
-- AV2 files containing dav2d-derived conformance data or syntax:
+- AV2 files containing `dav2d`-derived conformance data or syntax:
   `// SPDX-License-Identifier: Apache-2.0 AND BSD-2-Clause`.
 
 Do not remove or alter an existing SPDX line, copyright notice, or derivation
@@ -180,12 +201,15 @@ must not appear even as an unused alternative in a dual- or triple-licensed crat
 
 | Source | License | Scope |
 | :-- | :-- | :-- |
-| [VTM 24.0](https://vcgit.hhi.fraunhofer.de/jvet/VVCSoftware_VTM) | BSD-3-Clause | CABAC, prediction, DCT/DST/LFNST, residual coding, and high-level-syntax algorithms |
-| [dav2d](https://code.videolan.org/videolan/dav2d) | BSD-2-Clause | AV2 conformance data, coefficient CDFs, syntax ordering, quantiser/transform details |
-| [liblc3](https://github.com/google/liblc3) | Apache-2.0 | LC3 normative tables only (`tables.rs`, `enc_tables.rs`) |
+| [VTM 24.0](https://vcgit.hhi.fraunhofer.de/jvet/VVCSoftware_VTM) | BSD-3-Clause | VVC CABAC, prediction, DCT/DST/LFNST, residual coding, in-loop filters, and high-level-syntax algorithms |
+| [dav2d](https://code.videolan.org/videolan/dav2d) | BSD-2-Clause | AV2 encoder and decoder conformance data, coefficient CDFs, GDF/Wiener tables, syntax ordering, quantiser/transform details (VideoLAN, dav2d authors, and Two Orioles, LLC) |
+| [liblc3](https://github.com/google/liblc3) | Apache-2.0 | LC3 normative tables (`tables.rs`, `enc_tables.rs`) and decoder portions (`spec.rs`, `sns.rs`, `tns.rs`, `ltpf.rs`) |
 | [OpenEXR 3.5.2](https://github.com/AcademySoftwareFoundation/openexr) | BSD-3-Clause | `rustmpeg-image` EXR container/chunk layout, validation limits, DWA rules and perceptual tables, DCT constants, B44 conversions, PIZ/Huffman conventions, and Zstd-EXR container |
+| [jxl-oxide](https://github.com/tirr-c/jxl-oxide) | MIT OR Apache-2.0 | JPEG XL bitstream/header/entropy/modular/VarDCT/decoder portions in `crates/rustmpeg-image/src/jxl/` |
+| [libjxl](https://github.com/libjxl/libjxl) | BSD-3-Clause | JPEG XL DCT/AFV transform tables (`vardct.rs`) and spline area-budget validation (`decoder.rs`) |
+| [RFC 7932](https://www.rfc-editor.org/rfc/rfc7932.txt) | BSD-3-Clause | Normative Brotli static dictionary and transform data in `crates/rustmpeg-image/src/jxl/brotli_data/` |
 | [OpenAPV](https://github.com/AcademySoftwareFoundation/openapv) | BSD-3-Clause | APV conformance vector `crates/rustmpeg-video/tests/data/apv/qp_F.apv` |
-| RFC 6716 Appendix A / `rusty-opus` | BSD-3-Clause | SILK constant tables and isolated RFC CELT numeric mode data only; no libopus algorithm source is copied or linked |
+| RFC 6716 Appendix A / `libopus` / `rusty-opus` | BSD-3-Clause | SILK constant tables, `define.rs` constants, `structs.rs` codebook descriptor, and isolated RFC CELT numeric mode data (`celt/mode_data.rs`); no `libopus` algorithm code is copied or linked |
 
 The full texts and scopes are in [`THIRD_PARTY.md`](THIRD_PARTY.md); attribution is
 also in [`NOTICE`](NOTICE). These files must stay current and must not be removed.
@@ -267,7 +291,10 @@ conflict instead of proceeding.
   the root files above stay canonical.
 - [`docs/LICENSE-AUDIT.md`](docs/LICENSE-AUDIT.md) — latest audit result.
 - [`scripts/check-licenses.py`](scripts/check-licenses.py) — repeatable audit.
-- `Cargo.toml` files — `license = "Apache-2.0"` on every workspace crate.
+- `Cargo.toml` files — `license = "Apache-2.0"` at the workspace root and on
+  original-only crates; `rustmpeg-audio` and `rustmpeg-image` declare
+  `"Apache-2.0 AND BSD-3-Clause"`; `rustmpeg-video` declares
+  `"Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause"`.
 
 This policy is an engineering rule, not legal advice. Escalate unclear cases
 instead of guessing.
@@ -276,13 +303,15 @@ instead of guessing.
 
 ```text
 crates/
+  rustmpeg/          convenience facade re-exporting all library crates
   rustmpeg-core/     no_std buffers, time, pixel/colour/frame/audio formats,
                      packets, typed errors, portable SIMD
-  rustmpeg-format/   EBML, Matroska/WebM, and ISOBMFF/CMAF implemented; MoQ planned
-  rustmpeg-audio/    Opus/FLAC/LPCM/LC3 implemented; IAMF + OAR planned
-  rustmpeg-image/    JPEG XL codec + CMS implemented; OpenEXR planned
-  rustmpeg-video/    AV2 experimental encoder + decoder, VVC intra subset plus
-                     multi-tool Intra/Inter P, APV intra codec
+  rustmpeg-format/   EBML, Matroska/WebM, and ISOBMFF/CMAF (incl. vvcC); MoQ planned
+  rustmpeg-audio/    Opus (SILK + CELT primitives), FLAC, LPCM, LC3/LC3plus,
+                     IAMF lossless LPCM/FLAC implemented; full CELT/Hybrid + OAR planned
+  rustmpeg-image/    JPEG XL + OpenEXR v2/v3 codecs and moxcms color management
+  rustmpeg-video/    AV2 experimental encoder + decoder, H.266/VVC intra +
+                     multi-tool P/B + general decoder, APV intra codec
   rustmpeg-vulkan/   Vulkan Compute kernels, checks, CPU/GPU scheduler
   rustmpeg-cli/      dependency-free CLI bridge for rustmpeg-core
 docs/                reader documentation (architecture, codecs, configs, FAQ)
@@ -306,10 +335,10 @@ python3 scripts/check-licenses.py
 ```
 
 All five commands must pass before a change is considered complete. The only
-current warnings are `unused dependency` manifest warnings from
-`rustmpeg-image`, which still lists dependencies its APIs do not use yet; they
-are expected until those APIs land. Do not silence these warnings with `allow`
-attributes.
+current manifest warnings are `unused dependency` warnings from `rustmpeg-audio`
+(`rustmpeg-core`, `tracing`) and `rustmpeg-format` (`tokio`, `tracing`), which
+keep those workspace dependencies wired for upcoming APIs. Do not silence
+warnings with `allow` attributes.
 
 ## Coding rules
 
@@ -588,6 +617,9 @@ rules:
 
 Stop and request a decision if a task requires any of the following:
 
+- **any exposure to poisonous/copyleft source code (FFmpeg, libav*, GStreamer,
+  OpenVVC, Symphonia, etc.) during development** — do not continue; stop
+  immediately and terminate the session with an explanation,
 - reusing code from a new third-party source without provenance review,
 - a copyleft or unclear-license dependency,
 - a C/C++ build step,
