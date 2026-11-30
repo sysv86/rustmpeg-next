@@ -37,7 +37,7 @@ Nightly is pinned in `rust-toolchain.toml` (`std::simd`). More commands:
 | Area | Implemented | Status |
 | :-- | :-- | :-- |
 | Containers | Matroska/WebM, ISOBMFF/CMAF | demux + mux |
-| Video | H.266/VVC (intra + multi-tool P/B + general decoder), AV2 (experimental), APV intra | partial |
+| Video | H.266/VVC (intra + multi-tool P/B + general decoder, VTM 24.0 + VVdeC exact), AV2 (intra/inter/tiles/filters/grain, AVM + dav2d exact), APV intra | beta |
 | Audio | Opus (SILK + CELT + Hybrid + Multistream + CELT/SILK encoders), FLAC, LPCM, LC3/LC3plus, IAMF/OAR | stable across all 6 audio components ([verified scopes](docs/AUDIO-STATUS.md)) |
 | Image | JPEG XL (`JxlDecoder` + `JxlEncoder`), OpenEXR (`ExrDecoder` + `ExrEncoder`, 13 codecs incl. HTJ2K256/HTJ2K32), `moxcms` | stable ([JXL](docs/JXL.md), [OpenEXR](docs/OPENEXR.md)) |
 | Transport | — | planned |
@@ -69,5 +69,5 @@ Brotli dictionary data (BSD-3-Clause, JPEG XL), RFC 6716 Appendix A / `libopus`
 OpenAPV test vector (BSD-3-Clause). See [`THIRD_PARTY.md`](THIRD_PARTY.md) and
 [`NOTICE`](NOTICE).
 
-<p align="center"><sub><!-- STATS:START -->Rust lines: 221,220 · workspace completion: 76% · unsafe: 0 · source tokens: ~2,080,020 (chars/4)<!-- STATS:END --></sub></p>
+<p align="center"><sub><!-- STATS:START -->Rust lines: 221,628 · workspace completion: 79% · unsafe: 0 · source tokens: ~2,083,377 (chars/4)<!-- STATS:END --></sub></p>
 

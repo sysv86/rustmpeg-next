@@ -1,5 +1,25 @@
 # Verification Debt (`rustmpeg-next` H.266/VVC)
 
+## Stabilization wave 8 (2026-11-30)
+
+All ten VVC conformance failures recorded in waves 6–7 are now resolved:
+
+- The six previously non-exact crop streams (`32_32_0`, `32_64_32`, `32_32_48`,
+  `32_80_64`, `64_48_0`, `64_16_64`) now match both VTM 24.0 and VVdeC
+  byte-for-byte (74/74 crop sweep exact).
+- Five-picture 10-bit `stripe_ra10`, `stripe_ld10`, and `stripe_ldp10` all
+  decode byte-exact across all five frames (`[0, 0, 0, 0, 0]`) against both
+  VTM 24.0 and VVdeC, along with all 10/10 retained VVC regression pairs and
+  all 11/11 `scripts/check-video-conformance.py --codec vvc` cases.
+- AV2 remains byte-exact on all 15/15 `avmdec` (AVM v1.0.0) smoke cases and
+  14/14 self-contained `dav2d` oracle unit tests (with the 3 external-fixture
+  tests and 86-case matrix tracked in `docs/AV2-RELEASE.md`).
+- Both H.266/VVC and AV2 now meet **beta** quality for their verified decoding
+  and encoding profiles; remaining feature debt (AV2 scaled warp, explicit-order
+  SEF, TIP/RAS; VVC long-term DPB marking, CRA/GDR recovery, nonzero legacy
+  BDPCM) is tracked in [`docs/vvc/STATUS.md`](docs/vvc/STATUS.md) and
+  [`docs/AV2-RELEASE.md`](docs/AV2-RELEASE.md).
+
 ## Stabilization waves 6–7 (2026-11-30)
 
 The release-example matrix passes 188/198 cases: 86/86 AV2 and 102/112

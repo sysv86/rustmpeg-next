@@ -2713,6 +2713,36 @@ pub fn interpolate_luma_block_16(
     is_affine: bool,
     use_alt_hpel_if: bool,
 ) -> Vec<i32> {
+    interpolate_luma_block_16_dmvr(
+        ref_plane,
+        bx,
+        by,
+        w,
+        h,
+        mv,
+        for_bi_pred,
+        is_affine,
+        use_alt_hpel_if,
+        None,
+    )
+}
+
+/// Same as [`interpolate_luma_block_16`], clamping reference taps to the
+/// DMVR prefetch window `[base_x - 3, base_x + w + 3] x [base_y - 3, base_y + h + 3]`
+/// when `base_mv` is `Some` (`H.266 §8.5.6.3.2` Eq. 943, VTM `xDmvrPrefetch` + `xDmvrPad`).
+#[allow(clippy::too_many_arguments)]
+fn interpolate_luma_block_16_dmvr(
+    ref_plane: &Plane16,
+    bx: isize,
+    by: isize,
+    w: usize,
+    h: usize,
+    mv: Mv,
+    for_bi_pred: bool,
+    is_affine: bool,
+    use_alt_hpel_if: bool,
+    base_mv: Option<Mv>,
+) -> Vec<i32> {
     let dx = (mv.hor >> 4) as isize;
     let dy = (mv.ver >> 4) as isize;
     let fx = (mv.hor & 15) as usize;
@@ -2720,7 +2750,17 @@ pub fn interpolate_luma_block_16(
     let bd = i32::from(ref_plane.bit_depth.clamp(8, 12));
     let max_val = (1i32 << bd) - 1;
 
+    let dmvr_bounds = base_mv.map(|bmv| {
+        let ox = bx + (bmv.hor >> 4) as isize;
+        let oy = by + (bmv.ver >> 4) as isize;
+        (ox - 3, ox + w as isize + 3, oy - 3, oy + h as isize + 3)
+    });
+
     let get_p = |x: isize, y: isize| -> i32 {
+        let (x, y) = match dmvr_bounds {
+            Some((min_x, max_x, min_y, max_y)) => (x.clamp(min_x, max_x), y.clamp(min_y, max_y)),
+            None => (x, y),
+        };
         let cx = x.clamp(0, ref_plane.width as isize - 1) as usize;
         let cy = y.clamp(0, ref_plane.height as isize - 1) as usize;
         i32::from(ref_plane.get(cx, cy))
@@ -3895,6 +3935,56 @@ pub fn predict_inter_pu_16(
     enable_bdof: bool,
     enable_dmvr: bool,
 ) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    predict_inter_pu_16_with_dmvr(
+        cand,
+        ref0_y,
+        ref0_u,
+        ref0_v,
+        ref1_y,
+        ref1_u,
+        ref1_v,
+        curr_poc,
+        ref0_poc,
+        ref1_poc,
+        bx,
+        by,
+        w,
+        h,
+        bit_depth,
+        chroma_format,
+        wp,
+        enable_bdof,
+        enable_dmvr,
+        None,
+    )
+}
+
+/// Same as [`predict_inter_pu_16`], optionally recording per-subblock DMVR-refined
+/// motion vectors `(sb_x, sb_y, sb_w, sb_h, [mv0, mv1])` for deblocking and TMVP
+/// (`H.266 §8.5.3.1`, VTM `CS::setRefinedMotionField`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn predict_inter_pu_16_with_dmvr(
+    cand: &InterMergeCand,
+    ref0_y: Option<&Plane16>,
+    ref0_u: Option<&Plane16>,
+    ref0_v: Option<&Plane16>,
+    ref1_y: Option<&Plane16>,
+    ref1_u: Option<&Plane16>,
+    ref1_v: Option<&Plane16>,
+    curr_poc: i32,
+    ref0_poc: i32,
+    ref1_poc: i32,
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+    chroma_format: ChromaFormatIdc,
+    wp: Option<&super::wp_vb::PredWeightTable>,
+    enable_bdof: bool,
+    enable_dmvr: bool,
+    mut dmvr_out: Option<&mut Vec<(usize, usize, usize, usize, [Mv; 2])>>,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
     let bd = bit_depth.clamp(8, 12);
     let bd_i32 = i32::from(bd);
     let max_val = (1i32 << bd_i32) - 1;
@@ -3971,7 +4061,8 @@ pub fn predict_inter_pu_16(
                                 sby: isize,
                                 sw: usize,
                                 sh: usize,
-                                mv: Mv|
+                                mv: Mv,
+                                base_mv: Option<Mv>|
              -> Vec<i32> {
                 let ew = sw + 2;
                 let eh = sh + 2;
@@ -3980,7 +4071,18 @@ pub fn predict_inter_pu_16(
                 let fy = (mv.ver >> 4) as isize;
                 let xo = isize::from((mv.hor & 15) < 8);
                 let yo = isize::from((mv.ver & 15) < 8);
+                let dmvr_bounds = base_mv.map(|bmv| {
+                    let ox = sbx + (bmv.hor >> 4) as isize;
+                    let oy = sby + (bmv.ver >> 4) as isize;
+                    (ox - 3, ox + sw as isize + 3, oy - 3, oy + sh as isize + 3)
+                });
                 let raw = |px: isize, py: isize| {
+                    let (px, py) = match dmvr_bounds {
+                        Some((min_x, max_x, min_y, max_y)) => {
+                            (px.clamp(min_x, max_x), py.clamp(min_y, max_y))
+                        }
+                        None => (px, py),
+                    };
                     (sample_clamped_16(plane, px, py) << head_room) - internal_offs
                 };
                 for i in 0..ew {
@@ -4007,14 +4109,24 @@ pub fn predict_inter_pu_16(
                     let sby = (by + sy) as isize;
 
                     let (mv0, mv1, dmvr_sad) = if dmvr_applied {
-                        refine_dmvr_subblock_bd(
+                        let res = refine_dmvr_subblock_bd(
                             r0_y, r1_y, sbx, sby, cur_w, cur_h, f0.mv, f1.mv, bd,
-                        )
+                        );
+                        if let Some(out) = dmvr_out.as_deref_mut() {
+                            out.push((
+                                bx + sx,
+                                by + sy,
+                                cur_w,
+                                cur_h,
+                                [res.0.clip_to_storage(), res.1.clip_to_storage()],
+                            ));
+                        }
+                        res
                     } else {
                         (f0.mv, f1.mv, 0)
                     };
 
-                    let y0 = interpolate_luma_block_16(
+                    let y0 = interpolate_luma_block_16_dmvr(
                         r0_y,
                         sbx,
                         sby,
@@ -4024,8 +4136,9 @@ pub fn predict_inter_pu_16(
                         true,
                         false,
                         cand.use_alt_hpel_if,
+                        dmvr_applied.then_some(f0.mv),
                     );
-                    let y1 = interpolate_luma_block_16(
+                    let y1 = interpolate_luma_block_16_dmvr(
                         r1_y,
                         sbx,
                         sby,
@@ -4035,13 +4148,30 @@ pub fn predict_inter_pu_16(
                         true,
                         false,
                         cand.use_alt_hpel_if,
+                        dmvr_applied.then_some(f1.mv),
                     );
 
                     let apply_sb_bdof =
                         use_bdof && (!dmvr_applied || dmvr_sad >= 2 * (cur_w * cur_h) as i64);
                     let sb_y = if apply_sb_bdof {
-                        let e0 = border_sb_16(r0_y, sbx, sby, cur_w, cur_h, mv0);
-                        let e1 = border_sb_16(r1_y, sbx, sby, cur_w, cur_h, mv1);
+                        let e0 = border_sb_16(
+                            r0_y,
+                            sbx,
+                            sby,
+                            cur_w,
+                            cur_h,
+                            mv0,
+                            dmvr_applied.then_some(f0.mv),
+                        );
+                        let e1 = border_sb_16(
+                            r1_y,
+                            sbx,
+                            sby,
+                            cur_w,
+                            cur_h,
+                            mv1,
+                            dmvr_applied.then_some(f1.mv),
+                        );
                         apply_bdof_luma_ext_neigh_16(&y0, &y1, &e0, &e1, cur_w, cur_h, bd)
                     } else {
                         weighted_average_bi_16(&y0, &y1, cand.bcw_idx, bd)
@@ -4868,6 +4998,38 @@ mod tests {
         let bound = chroma_dmvr_tap_bounds(4, 4, 4, 4, Some(Mv::new(-1, -33)), 2, 2);
         assert_eq!(bound(0, 0), (2, 1));
         assert_eq!(bound(15, 15), (8, 7));
+    }
+
+    #[test]
+    fn dmvr_luma_padding_clamps_to_original_mv_window() {
+        // H.266 §8.5.6.3.2 Eq. 943: with base_mv = (0, 0) at (8, 8) 8x8, the
+        // prefetched window is [5..=19] x [5..=19]. A refined MV (-32, 0) with
+        // fractional phase reads taps at x < 5 which must clamp to x = 5.
+        let mut data = vec![400u16; 32 * 32];
+        for y in 0..32 {
+            for x in 0..5 {
+                data[y * 32 + x] = 0;
+            }
+        }
+        let plane = Plane16::from_slice(32, 32, 10, &data).unwrap();
+        let refined = Mv::new(-24, 0);
+        let padded = interpolate_luma_block_16_dmvr(
+            &plane,
+            8,
+            8,
+            8,
+            8,
+            refined,
+            true,
+            false,
+            false,
+            Some(Mv::ZERO),
+        );
+        let unpadded = interpolate_luma_block_16(&plane, 8, 8, 8, 8, refined, true, false, false);
+        // All taps clamped into the uniform 400 region -> uniform centered output.
+        let expected = (400 << 4) - 8192;
+        assert!(padded.iter().all(|&v| v == expected));
+        assert_ne!(unpadded[0], expected);
     }
 
     #[test]

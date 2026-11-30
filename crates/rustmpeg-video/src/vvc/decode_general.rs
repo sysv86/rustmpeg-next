@@ -492,6 +492,9 @@ struct Gen<'a> {
     vpdu_scale: std::collections::HashMap<(usize, usize), i32>,
     scaling_matrix: Option<super::scaling_list::VvcScalingMatrixSet>,
     virtual_boundaries: Option<super::wp_vb::VirtualBoundaries>,
+    /// Per-subblock DMVR-refined MVs `(x, y, w, h, [mv0, mv1])` applied to
+    /// `lgrid` after all CTUs finish (before deblocking and TMVP export).
+    dmvr_refined: Vec<(usize, usize, usize, usize, [super::inter::Mv; 2])>,
 }
 
 #[derive(Clone, Copy)]
@@ -1092,6 +1095,7 @@ pub(crate) fn decode_general_picture(
             None
         },
         virtual_boundaries: ph.virtual_boundaries.clone(),
+        dmvr_refined: Vec::new(),
     };
 
     let tile_grid = pps.derive_tile_grid();
@@ -1242,6 +1246,16 @@ pub(crate) fn decode_general_picture(
     }
     if g.sps.alf_enabled && sh.alf_enabled && !no_alf {
         apply_alf(&mut g)?;
+    }
+    // H.266 §8.5.3.1 / VTM `DecLib.cpp:824` (`CS::setRefinedMotionField`):
+    // deblocking uses the unrefined CU motion vectors; after deblocking,
+    // replace them with the per-subblock DMVR-refined MVs for future TMVP.
+    for &(sx, sy, sw, sh_sb, mv) in &g.dmvr_refined {
+        for yy in (sy..(sy + sh_sb).min(g.pic_h)).step_by(4) {
+            for xx in (sx..(sx + sw).min(g.pic_w)).step_by(4) {
+                g.lgrid[(yy / 4) * g.lgrid_w + xx / 4].mv = mv;
+            }
+        }
     }
     let mut mv_grid = super::inter::MotionFieldGrid::new(pic_w, pic_h);
     for gy in 0..g.tu_y_h {
@@ -1911,14 +1925,14 @@ fn amvr_mode(
     if four_pel == 0 { 1 } else { 2 } // `IMV_FPEL`, `IMV_4PEL`
 }
 
-/// `cu_bcw_flag()` (`H.266 §7.3.8.7`, VTM `CABACReader.cpp:1275-1312`).
-fn bcw_flag(dec: &mut BinDecoder<'_>, ctx: &mut CtxStore) -> u8 {
+/// `cu_bcw_flag()` (`H.266 §7.3.11.5`, VTM `CABACReader.cpp:1275-1312`).
+fn bcw_flag(dec: &mut BinDecoder<'_>, ctx: &mut CtxStore, check_ldc: bool) -> u8 {
     // `g_BcwParsingOrder` = {2, 3, 1, 4, 0} with `BCW_DEFAULT == 2`.
     const PARSING_ORDER: [u8; 5] = [2, 3, 1, 4, 0];
     let mut idx = 0usize;
     if dec.decode_bin(&mut ctx.models[ctx::BCW_IDX]) {
         idx = 1;
-        let num_bcw = 3usize; // `slice->getCheckLDC()` is always 0 in the decoder
+        let num_bcw = if check_ldc { 5usize } else { 3usize };
         while idx + 1 < num_bcw && dec.decode_bin_ep() {
             idx += 1;
         }
@@ -2051,7 +2065,7 @@ fn dist_scale_factor(curr_poc: i32, curr_ref: i32, col_poc: i32, col_ref: i32) -
     let td = col_poc - col_ref;
     let tb = curr_poc - curr_ref;
     if td == tb {
-        return 4096;
+        return 256;
     }
     let tdb = tb.clamp(-128, 127);
     let tdd = td.clamp(-128, 127);
@@ -2113,7 +2127,7 @@ fn tmvp_candidate(
     };
     let mut out = None;
     for (px, py) in positions {
-        let Some(field) = col.mv_grid.get_at_luma(px, py) else {
+        let Some(field) = col.mv_grid.get_at_luma(px & !7, py & !7) else {
             if std::env::var_os("VVC_MV_TRACE").is_some() && node.x < 128 && node.y < 128 {
                 eprintln!(
                     "tmvp-miss poc={} pos=({},{}) size={}x{} at=({},{}) list={}",
@@ -2302,7 +2316,7 @@ fn derive_merge_list(
         } else {
             None
         }
-        .filter(|m| !m.affine && is_diff_mer(g, x, y, x - 1, y - 1));
+        .filter(|_m| is_diff_mer(g, x, y, x - 1, y - 1));
         if let Some(m) = b2 {
             let da = a1.map_or(true, |a| !a.same_motion(&m));
             let db = b1.map_or(true, |b| !b.same_motion(&m));
@@ -2360,8 +2374,13 @@ fn derive_merge_list(
         for l in 0..if is_b { 2 } else { 1 } {
             let (f0, f1) = (c0.mv_field[l], c1.mv_field[l]);
             if f0.is_valid() && f1.is_valid() && f0.ref_idx == f1.ref_idx {
+                let sum_h = i64::from(f0.mv.hor) + i64::from(f1.mv.hor);
+                let sum_v = i64::from(f0.mv.ver) + i64::from(f1.mv.ver);
                 avg.mv_field[l] = super::inter::MvField::new(
-                    super::inter::Mv::new((f0.mv.hor + f1.mv.hor) / 2, (f0.mv.ver + f1.mv.ver) / 2),
+                    super::inter::Mv::new(
+                        round_shift_i64(sum_h, 1) as i32,
+                        round_shift_i64(sum_v, 1) as i32,
+                    ),
                     f0.ref_idx,
                 );
                 avg.inter_dir |= 1 << l;
@@ -2378,21 +2397,30 @@ fn derive_merge_list(
         }
     }
 
+    let num_zero_ref = if is_b {
+        usize::from(g.num_ref_idx[0].min(g.num_ref_idx[1]))
+    } else {
+        usize::from(g.num_ref_idx[0])
+    };
+    let mut zero_idx = 0usize;
     while list.len() < max_cands {
-        let i = list.len();
         let mut c = super::inter::InterMergeCand {
             inter_dir: if is_b { 3 } else { 1 },
             mv_field: [super::inter::MvField::default(); 2],
             bcw_idx: 2,
             use_alt_hpel_if: false,
         };
-        let r0 = i.min(usize::from(g.num_ref_idx[0].saturating_sub(1))) as i8;
-        c.mv_field[0] = super::inter::MvField::new(super::inter::Mv::default(), r0);
+        let r = if zero_idx < num_zero_ref {
+            zero_idx as i8
+        } else {
+            0
+        };
+        c.mv_field[0] = super::inter::MvField::new(super::inter::Mv::default(), r);
         if is_b {
-            let r1 = i.min(usize::from(g.num_ref_idx[1].saturating_sub(1))) as i8;
-            c.mv_field[1] = super::inter::MvField::new(super::inter::Mv::default(), r1);
+            c.mv_field[1] = super::inter::MvField::new(super::inter::Mv::default(), r);
         }
         list.push(c);
+        zero_idx += 1;
     }
     list
 }
@@ -2593,7 +2621,7 @@ fn decode_inter_cu(
             }
         }
         // `smvd_mode()`
-        if cu.inter_dir == 3 && !cu.affine && g.bidir_pred {
+        if cu.inter_dir == 3 && !cu.affine && g.bidir_pred && !g.ph.mvd_l1_zero {
             cu.smvd = if bit_is_on(dec, ctx, ctx::SMVD_FLAG) {
                 1
             } else {
@@ -2643,13 +2671,12 @@ fn decode_inter_cu(
 
     cu.imv = amvr_mode(g.sps.amvr_enabled, g.sps.affine_amvr_enabled, dec, ctx, &cu);
     if !cu.merge
-        && !cu.affine
         && g.sps.bcw_enabled
         && g.sh.slice_type == super::hls::VvcSliceType::B
         && w * h >= 256
         && cu.inter_dir == 3
     {
-        cu.bcw = bcw_flag(dec, ctx);
+        cu.bcw = bcw_flag(dec, ctx, g.check_ldc);
     }
 
     // `cu_residual()`: `rqt_root_cbf`, `sbt_mode`, transform tree.
@@ -2881,6 +2908,18 @@ fn mc_block(
     bdof: bool,
     dmvr: bool,
 ) -> Result<CuPrediction, VvcError> {
+    mc_block_with_dmvr(g, node, cand, bdof, dmvr, None)
+}
+
+#[allow(clippy::type_complexity)]
+fn mc_block_with_dmvr(
+    g: &Gen<'_>,
+    node: &Node,
+    cand: &super::inter::InterMergeCand,
+    bdof: bool,
+    dmvr: bool,
+    dmvr_out: Option<&mut Vec<(usize, usize, usize, usize, [super::inter::Mv; 2])>>,
+) -> Result<CuPrediction, VvcError> {
     let reference = |list: usize| -> Result<Option<&super::inter::GeneralRefFrame>, VvcError> {
         if cand.inter_dir & (1 << list) == 0 {
             return Ok(None);
@@ -2906,7 +2945,7 @@ fn mc_block(
             .as_ref()
             .or(g.ph.pred_weight_table.as_ref());
     let short_term = r0.is_none_or(|r| !r.is_long_term) && r1.is_none_or(|r| !r.is_long_term);
-    let (py, pcb, pcr) = super::inter::predict_inter_pu_16(
+    let (py, pcb, pcr) = super::inter::predict_inter_pu_16_with_dmvr(
         cand,
         r0.map(|r| &r.y),
         r0.map(|r| &r.u),
@@ -2926,6 +2965,7 @@ fn mc_block(
         active_wp,
         bdof && short_term,
         dmvr && short_term,
+        dmvr_out,
     );
     Ok((
         py.into_iter().map(i32::from).collect(),
@@ -3029,60 +3069,196 @@ fn write_prediction(
     }
 }
 
-/// `PU::getInterMergeSubPuMvpCand` (`UnitTools.cpp:3990-...`) as used by the
-/// affine merge list: the collocated MV at the A1-seeded centre is copied to
-/// all three affine control points.
-fn affine_sbtmvp_candidate(g: &Gen<'_>, node: &Node) -> Option<super::inter::Mv> {
-    let col = g.collocated.as_ref()?;
-    if !g.sps.sbtmvp_enabled || !g.ph.temporal_mvp_enabled || node.w + node.h <= 12 {
-        return None;
-    }
-    let (x, y, w, h) = (node.x, node.y, node.w, node.h);
+/// Derives the temporal shift `(tx, ty)` in integer luma samples for SbTMVP
+/// from spatial neighbour A1 (H.266 §8.5.5.3).
+fn sbtmvp_shift(g: &Gen<'_>, node: &Node, col_poc: i32, is_b: bool) -> (i32, i32) {
     let mut seed = super::inter::Mv::default();
-    if let Some(m) = g.motion(x.saturating_sub(1), y + h - 1) {
-        if m.has(0) && g.ref_poc(0, m.ref_idx[0]) == Some(col.poc) {
+    if node.x > 0
+        && let Some(m) = g.motion(node.x - 1, node.y + node.h - 1)
+    {
+        if m.has(0) && g.ref_poc(0, m.ref_idx[0]) == Some(col_poc) {
             seed = m.mv[0];
-        } else if m.has(1) && g.ref_poc(1, m.ref_idx[1]) == Some(col.poc) {
+        } else if is_b && m.has(1) && g.ref_poc(1, m.ref_idx[1]) == Some(col_poc) {
             seed = m.mv[1];
         }
     }
-    // `changePrecision(SIXTEENTH, ONE)` on the temporal seed.
-    let tx = seed.hor >> 4;
-    let ty = seed.ver >> 4;
-    let (cx, cy) = (x + w / 2, y + h / 2);
-    let ctu_x = (cx / g.ctu) * g.ctu;
-    let ctu_y = (cy / g.ctu) * g.ctu;
-    let cx = (cx as i64 + i64::from(tx)).clamp(ctu_x as i64, (ctu_x + g.ctu + 3) as i64) as usize;
-    let cy = (cy as i64 + i64::from(ty)).clamp(ctu_y as i64, (ctu_y + g.ctu - 1) as i64) as usize;
-    // `scale = 4 * AMVP_DECIMATION_FACTOR` == 8 in VTM (UnitTools.cpp:3991).
-    let cx = cx.min(g.pic_w - 1) & !7;
-    let cy = cy.min(g.pic_h - 1) & !7;
+    (
+        round_shift_i64(i64::from(seed.hor), 4) as i32,
+        round_shift_i64(i64::from(seed.ver), 4) as i32,
+    )
+}
+
+/// Samples one collocated 8×8 SbTMVP motion candidate at `(px + tx, py + ty)`
+/// (H.266 §8.5.5.4).
+fn sbtmvp_sample_cand(
+    g: &Gen<'_>,
+    node: &Node,
+    col: &super::inter::GeneralRef,
+    px: usize,
+    py: usize,
+    tx: i32,
+    ty: i32,
+    is_b: bool,
+) -> Option<super::inter::InterMergeCand> {
+    let ctu_x = (node.x / g.ctu) * g.ctu;
+    let ctu_y = (node.y / g.ctu) * g.ctu;
+    let cx = (px as i64 + i64::from(tx))
+        .clamp(ctu_x as i64, (g.pic_w - 1).min(ctu_x + g.ctu + 3) as i64) as usize
+        & !7;
+    let cy = (py as i64 + i64::from(ty))
+        .clamp(ctu_y as i64, (g.pic_h - 1).min(ctu_y + g.ctu - 1) as i64) as usize
+        & !7;
     let field = col.mv_grid.get_at_luma(cx, cy)?;
-    // `getColocatedMVP(..., sbFlag=true)` overrides the collocated list with
-    // the current list whenever `checkLDC` is false (`UnitTools.cpp:1991`).
-    let mut col_list = 0usize;
-    let mut col_ref = field.mv_field[col_list].ref_idx;
-    if col_ref < 0 {
-        col_list = 1 - col_list;
-        col_ref = field.mv_field[col_list].ref_idx;
+
+    let mut inter_dir = 0u8;
+    let mut mv_field = [super::inter::MvField::default(); 2];
+    let lists = if is_b { 2usize } else { 1usize };
+    for lx in 0..lists {
+        let col_list = if field.mv_field[lx].ref_idx >= 0 {
+            lx
+        } else if g.check_ldc && field.mv_field[1 - lx].ref_idx >= 0 {
+            1 - lx
+        } else {
+            continue;
+        };
+        let col_ref = field.mv_field[col_list].ref_idx;
+        let (Some(col_ref_poc), Some(curr_ref_poc)) = (
+            col.ref_pocs[col_list].get(col_ref as usize).copied(),
+            g.ref_poc(lx, 0),
+        ) else {
+            continue;
+        };
+        let scale = dist_scale_factor(g.poc, curr_ref_poc, col.poc, col_ref_poc);
+        let mv = scale_mv_fixed(
+            super::inter::Mv::new(
+                round_mv_comp(field.mv_field[col_list].mv.hor),
+                round_mv_comp(field.mv_field[col_list].mv.ver),
+            ),
+            scale,
+        );
+        inter_dir |= 1 << lx;
+        mv_field[lx] = super::inter::MvField::new(mv, 0);
     }
-    if col_ref < 0 {
+    if inter_dir == 0 {
         return None;
     }
-    let (Some(col_ref_poc), Some(curr_ref_poc)) = (
-        col.ref_pocs[col_list].get(col_ref as usize).copied(),
-        g.ref_poc(0, 0),
-    ) else {
+    Some(super::inter::InterMergeCand {
+        inter_dir,
+        mv_field,
+        bcw_idx: super::inter::BCW_DEFAULT,
+        use_alt_hpel_if: false,
+    })
+}
+
+/// Checks SbTMVP availability at the A1-shifted centre position (H.266 §8.5.5.3).
+fn affine_sbtmvp_candidate(
+    g: &Gen<'_>,
+    node: &Node,
+    is_b: bool,
+) -> Option<super::inter::InterMergeCand> {
+    let col = g.collocated.as_ref()?;
+    if !g.sps.sbtmvp_enabled || !g.ph.temporal_mvp_enabled || node.w < 8 || node.h < 8 {
         return None;
-    };
-    let scale = dist_scale_factor(g.poc, curr_ref_poc, col.poc, col_ref_poc);
-    Some(scale_mv_fixed(
-        super::inter::Mv::new(
-            round_mv_comp(field.mv_field[col_list].mv.hor),
-            round_mv_comp(field.mv_field[col_list].mv.ver),
-        ),
-        scale,
-    ))
+    }
+    let (tx, ty) = sbtmvp_shift(g, node, col.poc, is_b);
+    sbtmvp_sample_cand(
+        g,
+        node,
+        col,
+        node.x + node.w / 2,
+        node.y + node.h / 2,
+        tx,
+        ty,
+        is_b,
+    )
+}
+
+/// Full per-8×8-subblock SbTMVP motion compensation and motion-grid update
+/// (H.266 §8.5.5.3–§8.5.5.4).
+fn reconstruct_sbtmvp(
+    g: &mut Gen<'_>,
+    node: &Node,
+    is_b: bool,
+    skip: bool,
+) -> Result<(), VvcError> {
+    let col = g
+        .collocated
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| VvcError::Bitstream("SbTMVP missing collocated picture".into()))?;
+    let (tx, ty) = sbtmvp_shift(g, node, col.poc, is_b);
+    let ctr = sbtmvp_sample_cand(
+        g,
+        node,
+        &col,
+        node.x + node.w / 2,
+        node.y + node.h / 2,
+        tx,
+        ty,
+        is_b,
+    )
+    .ok_or_else(|| VvcError::Bitstream("SbTMVP centre candidate unavailable".into()))?;
+
+    let mut sb_y = 0usize;
+    while sb_y < node.h {
+        let mut sb_x = 0usize;
+        while sb_x < node.w {
+            let cand = sbtmvp_sample_cand(
+                g,
+                node,
+                &col,
+                node.x + sb_x + 4,
+                node.y + sb_y + 4,
+                tx,
+                ty,
+                is_b,
+            )
+            .unwrap_or(ctr);
+            let sb_node = Node {
+                x: node.x + sb_x,
+                y: node.y + sb_y,
+                w: 8,
+                h: 8,
+                ..*node
+            };
+            let (py, pcb, pcr) = mc_block(g, &sb_node, &cand, false, false)?;
+            write_prediction(g, &sb_node, &py, &pcb, &pcr, false);
+            for dy in 0..2usize {
+                for dx in 0..2usize {
+                    let gx = (node.x + sb_x) / 4 + dx;
+                    let gy = (node.y + sb_y) / 4 + dy;
+                    if gx < g.lgrid_w && gy < g.tu_y_h {
+                        g.lgrid[gy * g.lgrid_w + gx] = LumaCell {
+                            valid: true,
+                            cu_w: node.w as u16,
+                            cu_h: node.h as u16,
+                            qt_depth: node.qt_depth,
+                            intra: false,
+                            mode: 0,
+                            mip: false,
+                            split64: 0,
+                            isp: false,
+                            skip,
+                            affine: true,
+                            ciip: false,
+                            cu_x: node.x as u16,
+                            cu_y: node.y as u16,
+                            inter_dir: cand.inter_dir,
+                            ref_idx: [cand.mv_field[0].ref_idx, cand.mv_field[1].ref_idx],
+                            mv: [cand.mv_field[0].mv, cand.mv_field[1].mv],
+                            affine_params: None,
+                            bcw: super::inter::BCW_DEFAULT,
+                            use_alt_hpel_if: false,
+                            deblock: None,
+                        };
+                    }
+                }
+            }
+            sb_x += 8;
+        }
+        sb_y += 8;
+    }
+    Ok(())
 }
 
 /// Construct affine candidates in the order specified by H.266 §8.5.5.2/6.
@@ -3103,13 +3279,11 @@ fn derive_affine_merge_list(g: &Gen<'_>, node: &Node, is_b: bool) -> Vec<AffineP
         ..Default::default()
     };
 
-    // Preserve the existing temporal candidate handling, which is a separate
-    // motion model from spatial affine. The full temporal field is not yet derived.
-    if let Some(mv) = affine_sbtmvp_candidate(g, node) {
+    if let Some(cand) = affine_sbtmvp_candidate(g, node, is_b) {
         list.push(AffineParams {
-            cp: [[mv; 3], [Mv::ZERO; 3]],
-            ref_idx: [0, -1],
-            inter_dir: 1,
+            cp: [[cand.mv_field[0].mv; 3], [cand.mv_field[1].mv; 3]],
+            ref_idx: [cand.mv_field[0].ref_idx, cand.mv_field[1].ref_idx],
+            inter_dir: cand.inter_dir,
             temporal: true,
             ..base
         });
@@ -3678,33 +3852,7 @@ fn reconstruct_inter_cu(
             }
         };
         if params.temporal {
-            // Existing temporal center-candidate path; spatial affine uses
-            // the separate fixed-point subblock process below.
-            let cand = super::inter::InterMergeCand {
-                inter_dir: params.inter_dir,
-                mv_field: [
-                    super::inter::MvField::new(params.cp[0][0], params.ref_idx[0]),
-                    super::inter::MvField::default(),
-                ],
-                bcw_idx: params.bcw,
-                use_alt_hpel_if: false,
-            };
-            let (py, pcb, pcr) = mc_block(g, node, &cand, false, false)?;
-            write_prediction(g, node, &py, &pcb, &pcr, false);
-            g.set_lcell_inter(
-                node.x,
-                node.y,
-                node.w,
-                node.h,
-                node.qt_depth,
-                cu.skip,
-                true,
-                params.inter_dir,
-                params.ref_idx,
-                [params.cp[0][0], Mv::ZERO],
-                params.bcw,
-                false,
-            );
+            reconstruct_sbtmvp(g, node, is_b_slice, cu.skip)?;
         } else {
             reconstruct_spatial_affine(g, node, &params)?;
             for sy in 0..node.h / 4 {
@@ -3965,14 +4113,12 @@ fn reconstruct_inter_cu(
     // Motion compensation (`InterPrediction::motionCompensation`).
     // VTM `xPredInterBi`: BDOF is disabled for symmetric MVD CUs
     // (`!pu.cu->smvdMode`), even when the POC/ref setup is symmetric.
-    let bdof = g.sps.bdof_enabled
-        && !g.ph.bdof_disabled
-        && cu.smvd == 0
-        && !cu.affine
-        && !cu.ciip
-        && !cu.mmvd;
-    let dmvr = g.sps.dmvr_enabled && !g.ph.dmvr_disabled && cu.merge && !cu.mmvd;
-    let (py, pcb, pcr) = mc_block(g, node, &cand, bdof, dmvr)?;
+    let bdof = g.sps.bdof_enabled && !g.ph.bdof_disabled && cu.smvd == 0 && !cu.affine && !cu.ciip;
+    let dmvr =
+        g.sps.dmvr_enabled && !g.ph.dmvr_disabled && cu.merge && !cu.mmvd && !cu.ciip && !cu.affine;
+    let mut dmvr_mvs = Vec::new();
+    let (py, pcb, pcr) = mc_block_with_dmvr(g, node, &cand, bdof, dmvr, Some(&mut dmvr_mvs))?;
+    g.dmvr_refined.extend(dmvr_mvs);
     write_prediction(g, node, &py, &pcb, &pcr, false);
 
     g.set_lcell_inter(
@@ -4970,8 +5116,8 @@ fn decode_lfnst_mts(
     {
         plan.lfnst = 0;
     } else if g.sps.lfnst_enabled {
-        let constrained =
-            (luma_cu && cuctx.violates_lfnst[0]) || (chroma_tree && cuctx.violates_lfnst[1]);
+        let constrained = (luma_cu && cuctx.violates_lfnst[0])
+            || (plan.tree != TreeType::Luma && cuctx.violates_lfnst[1]);
         if std::env::var_os("VVC_TRACE").is_some() {
             eprintln!(
                 "lfnst_check pos=({},{}) last={} violates={:?} anysts={} constrained={}",
@@ -6154,8 +6300,9 @@ fn luma_lens(size_p: u16, size_q: u16) -> (usize, usize) {
     (side(size_p), side(size_q))
 }
 
-/// H.266 §8.8.3.4, Eq. 1229–1230 and 1240–1241: limit filter
-/// lengths next to a coding-block edge with subblock prediction.
+/// H.266 §8.8.3.4, Eq. 1229–1244: limit filter lengths on a transform edge
+/// adjacent to subblock prediction, or derive filter lengths for an internal
+/// 8×8 coding subblock edge (affine / SbTMVP).
 fn subblock_boundary_lens(
     (lp, lq): (usize, usize),
     p: Option<LumaCell>,
@@ -6173,8 +6320,6 @@ fn subblock_boundary_lens(
     if pos != origin {
         return (lp, lq);
     }
-    // A length greater than five implies a transform dimension of at least
-    // 32, hence more than one subblock along this axis.
     (
         if p.is_some_and(|c| c.affine) {
             lp.min(5)
@@ -6183,6 +6328,61 @@ fn subblock_boundary_lens(
         },
         if q.affine { lq.min(5) } else { lq },
     )
+}
+
+/// Filter lengths `(lp, lq)` for an internal 8×8 coding subblock edge inside a
+/// subblock-predicted CU (H.266 §8.8.3.4; VTM `xSetMaxFilterLengthPQForCodingSubBlocks`).
+fn internal_subblock_lens(
+    g: &Gen<'_>,
+    x: usize,
+    y: usize,
+    vertical: bool,
+) -> Option<(usize, usize)> {
+    let (p, q) = if vertical {
+        (g.lcell(x - 1, y)?, g.lcell(x, y)?)
+    } else {
+        (g.lcell(x, y - 1)?, g.lcell(x, y)?)
+    };
+    if !p.affine || !q.affine || p.cu_x != q.cu_x || p.cu_y != q.cu_y {
+        return None;
+    }
+    let (pos, origin, size) = if vertical {
+        (x, usize::from(q.cu_x), usize::from(q.cu_w))
+    } else {
+        (y, usize::from(q.cu_y), usize::from(q.cu_h))
+    };
+    if pos <= origin || pos >= origin + size || !(pos - origin).is_multiple_of(8) {
+        return None;
+    }
+    let has_tu_edge_at = |offset_cells: isize| -> bool {
+        if vertical {
+            let ex = x as isize + offset_cells * 4;
+            if ex <= origin as isize || ex >= (origin + size) as isize {
+                return true;
+            }
+            let ex = ex as usize;
+            let lc = (y / 4) * g.tu_y_w + (ex / 4 - 1);
+            let rc = (y / 4) * g.tu_y_w + ex / 4;
+            g.tu_y[lc] != g.tu_y[rc]
+        } else {
+            let ey = y as isize + offset_cells * 4;
+            if ey <= origin as isize || ey >= (origin + size) as isize {
+                return true;
+            }
+            let ey = ey as usize;
+            let tc = (ey / 4 - 1) * g.tu_y_w + x / 4;
+            let bc = (ey / 4) * g.tu_y_w + x / 4;
+            g.tu_y[tc] != g.tu_y[bc]
+        }
+    };
+    let nearby = |d: isize| has_tu_edge_at(-d) || has_tu_edge_at(d);
+    if nearby(1) {
+        Some((1, 1))
+    } else if pos - origin == 8 || nearby(2) {
+        Some((2, 2))
+    } else {
+        Some((3, 3))
+    }
 }
 
 /// `maxFilterLengthP`/`maxFilterLengthQ` of a chroma block edge (H.266 §8.8.3.3).
@@ -6364,15 +6564,21 @@ fn apply_deblock(g: &mut Gen<'_>) {
         while y < h {
             let lc = ((y / 4) * g.tu_y_w) + (x / 4 - 1);
             let rc = (y / 4) * g.tu_y_w + x / 4;
-            if g.tu_y[lc] != u32::MAX && g.tu_y[rc] != u32::MAX && g.tu_y[lc] != g.tu_y[rc] {
-                let (lp, lq) = subblock_boundary_lens(
+            let is_tu_edge =
+                g.tu_y[lc] != u32::MAX && g.tu_y[rc] != u32::MAX && g.tu_y[lc] != g.tu_y[rc];
+            let edge_lens = if is_tu_edge {
+                Some(subblock_boundary_lens(
                     luma_lens(g.tu_wy[lc], g.tu_wy[rc]),
                     g.lcell(x - 1, y),
                     g.lcell(x, y),
                     x,
                     y,
                     true,
-                );
+                ))
+            } else {
+                internal_subblock_lens(g, x, y, true)
+            };
+            if let Some((lp, lq)) = edge_lens {
                 let mut lines = [[0i32; 16]; 4];
                 for (i, line) in lines.iter_mut().enumerate() {
                     let yy = (y + i).min(h - 1);
@@ -6385,7 +6591,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                     &mut lines,
                     qp_y,
                     qp_y,
-                    deblock_bs(g, x, y, true, true),
+                    deblock_bs(g, x, y, true, is_tu_edge),
                     beta,
                     tc,
                     lp,
@@ -6419,18 +6625,22 @@ fn apply_deblock(g: &mut Gen<'_>) {
         while x < w {
             let tc_cell = ((y / 4 - 1) * g.tu_y_w) + x / 4;
             let bc = (y / 4) * g.tu_y_w + x / 4;
-            if g.tu_y[tc_cell] != u32::MAX
+            let is_tu_edge = g.tu_y[tc_cell] != u32::MAX
                 && g.tu_y[bc] != u32::MAX
-                && g.tu_y[tc_cell] != g.tu_y[bc]
-            {
-                let (lp, lq) = subblock_boundary_lens(
+                && g.tu_y[tc_cell] != g.tu_y[bc];
+            let edge_lens = if is_tu_edge {
+                Some(subblock_boundary_lens(
                     luma_lens(g.tu_hy[tc_cell], g.tu_hy[bc]),
                     g.lcell(x, y - 1),
                     g.lcell(x, y),
                     x,
                     y,
                     false,
-                );
+                ))
+            } else {
+                internal_subblock_lens(g, x, y, false)
+            };
+            if let Some((lp, lq)) = edge_lens {
                 let mut lines = [[0i32; 16]; 4];
                 for (i, line) in lines.iter_mut().enumerate() {
                     let xx = (x + i).min(w - 1);
@@ -6443,7 +6653,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                     &mut lines,
                     qp_y,
                     qp_y,
-                    deblock_bs(g, x, y, false, true),
+                    deblock_bs(g, x, y, false, is_tu_edge),
                     beta,
                     tc,
                     lp,
@@ -7557,5 +7767,39 @@ mod tests {
 
         let parts = split_cabac_entry_points(&[1, 2, 3, 4, 5], &[2]);
         assert_eq!(parts, vec![&[1, 2][..], &[3, 4, 5][..]]);
+    }
+
+    /// H.266 §8.5.2.12: `dist_scale_factor` returns `256` (unity in Q8) when
+    /// `td == tb`, `128` when `td == 2 * tb`, and `-128` for opposite direction.
+    #[test]
+    fn tmvp_dist_scale_factor_matches_h266_q8_unity() {
+        assert_eq!(dist_scale_factor(2, 1, 1, 0), 256);
+        assert_eq!(dist_scale_factor(2, 0, 4, 0), 128);
+        assert_eq!(dist_scale_factor(2, 4, 4, 0), -128);
+    }
+
+    /// H.266 §7.3.11.5: `bcw_flag` decodes 5 weights when `check_ldc` is true
+    /// and 3 weights when `check_ldc` is false.
+    #[test]
+    fn bcw_flag_respects_check_ldc_weight_count() {
+        use super::super::cabac::BinEncoder;
+        let mut enc = BinEncoder::new();
+        let mut ectx = CtxStore::new_b_slice(26);
+        // check_ldc = true -> weight index 4 (bins: 1, 1, 1, 1 -> rem=3, 3+1=4 -> mapped).
+        enc.encode_bin(true, &mut ectx.models[ctx::BCW_IDX]);
+        enc.encode_bin_ep(true);
+        enc.encode_bin_ep(true);
+        enc.encode_bin_ep(true);
+        // check_ldc = false -> default weight index 2 (bin: 0).
+        enc.encode_bin(false, &mut ectx.models[ctx::BCW_IDX]);
+        enc.encode_bin_trm(true);
+        let bytes = enc.finish_and_align();
+        let mut dec = BinDecoder::new(&bytes).unwrap();
+        let mut dctx = CtxStore::new_b_slice(26);
+        let w_ldc = bcw_flag(&mut dec, &mut dctx, true);
+        assert_ne!(w_ldc, 2);
+        let w_ra = bcw_flag(&mut dec, &mut dctx, false);
+        assert_eq!(w_ra, 2);
+        assert!(dec.end_of_slice().is_ok());
     }
 }

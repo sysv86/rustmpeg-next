@@ -1,5 +1,45 @@
 # H.266 / VVC Implementation Status (`rustmpeg-video::vvc`)
 
+## Video stabilization wave 8 (2026-11-30)
+
+All ten remaining VVC conformance failures from waves 6–7 are now resolved and
+verified byte-exact against both VTM 24.0 and VVdeC:
+
+- **Internal 8x8 subblock deblocking (§8.8.3.4)**: added internal 8x8 coding
+  subblock deblocking edges for affine and SbTMVP coding units, resolving all
+  six previously non-exact crop streams (`crop_32_32_0`, `crop_32_64_32`,
+  `crop_32_32_48`, `crop_32_80_64`, `crop_64_48_0`, `crop_64_16_64`) to 0
+  differing samples against both VTM 24.0 and VVdeC (74/74 crop sweep exact).
+- **BCW and SMVD CABAC syntax (§7.3.11.5)**: `bcw_flag` now uses 5 weights when
+  `check_ldc` is true (3 otherwise), `bcw_idx` is decoded on affine bi-predicted
+  CUs, and `sym_mvd_flag` is gated on `!mvd_l1_zero`.
+- **TMVP, merge list, and spatial B2 (§8.5.2.3, §8.5.2.12)**: fixed
+  `dist_scale_factor` unity scaling (`td == tb` -> `256` in Q8), 8x8 collocated
+  grid masking, pairwise average rounding, zero-MV candidate `ref_idx`, and
+  removed the spurious `!affine` exclusion on spatial merge candidate `B2`.
+- **Full normative 8x8 SbTMVP**: replaced the legacy centre-only SbTMVP
+  approximation with per-8x8-subblock collocated MV derivation, A1 rounded
+  shift, and `check_ldc` list fallback. Five-picture 10-bit `stripe_ldp10` and
+  `stripe_ld10` are now byte-exact across all five frames (`[0, 0, 0, 0, 0]`)
+  against VTM 24.0 and VVdeC.
+- **Joint-tree intra LFNST, BDOF on MMVD, and DMVR motion/padding (§8.5.3.1,
+  §8.5.6.3.2, §8.5.7.1)**: fixed single-tree intra chroma LFNST zero-out
+  gating, enabled BDOF on MMVD CUs, applied per-subblock DMVR-refined MVs to
+  the temporal motion field after deblocking (`CS::setRefinedMotionField`), and
+  clamped DMVR luma interpolation/BDOF border taps to the unrefined prefetch
+  window. Five-picture 10-bit `stripe_ra10` is now byte-exact across all five
+  frames (`[0, 0, 0, 0, 0]`) against both VTM 24.0 and VVdeC.
+
+The integrated VVC differential check (`scripts/check-video-conformance.py --codec vvc`
+including `stripe_ra10.vvc`) passes 11/11 cases against VTM 24.0 + VVdeC (with
+12-bit VTM-only), and all 19/19 dual-oracle streams (10 retained regression
+pairs, 6 previously failing crop streams, and 5-picture `stripe_ra10`,
+`stripe_ld10`, and `stripe_ldp10`) match VTM 24.0 and VVdeC SHA-256 byte-for-byte.
+VVC reaches **beta** status for Main 10 / 4:2:0 / 4:2:2 / 4:4:4 / 4:0:0 intra
+and multi-picture inter (RA, LD, LDP) decoding. Remaining items before full
+production/conformance: full long-term DPB marking, CRA/GDR recovery, and
+broader CTU/chroma/BDPCM coverage.
+
 ## Video stabilization waves 6–7 (2026-11-30)
 
 The native-depth general decoder now handles local dual-tree mode
