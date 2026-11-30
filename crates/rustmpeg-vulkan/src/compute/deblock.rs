@@ -275,13 +275,13 @@ impl DeblockKernel {
             batch.dispatch(
                 &self.vertical,
                 &[&buffer, &dims_buffer],
-                [words_per_row, height, 1],
+                [words_per_row.div_ceil(8), height.div_ceil(8), 1],
             )?;
             if edges > 0 {
                 batch.dispatch(
                     &self.horizontal,
                     &[&buffer, &dims_buffer],
-                    [words_per_row, edges, 1],
+                    [words_per_row.div_ceil(8), edges.div_ceil(8), 1],
                 )?;
             }
             let read = batch.read(&buffer, len)?;

@@ -2,19 +2,20 @@
 //! Frame-level distortion metrics on Vulkan Compute.
 //!
 //! The kernel computes sum of squared errors (SSE) and sum of absolute
-//! differences (SAD) for one 8-bit plane pair. Each workgroup owns one row, so
-//! the reduction is race-free: threads aggregate into workgroup atomics and
-//! thread zero writes the row partial. The host sums the partials in `u64`,
-//! which avoids 32-bit overflow for 16K pictures.
+//! differences (SAD) for one 8-bit plane pair. Each workgroup owns one row and
+//! accumulates into thread-private registers (4 pixels per 32-bit word load on
+//! aligned rows) followed by a lock-free workgroup tree reduction — zero
+//! contended atomics. Thread zero writes the row partial and the host sums row
+//! partials in `u64`, avoiding 32-bit overflow even for 16K pictures.
 //!
 //! All three planes of a frame are recorded into one [`Batch`], so a frame
-//! measurement performs one queue submission instead of three.
+//! measurement performs one queue submission and one device poll.
 
 use rustmpeg_video::accelerator::{
     AcceleratorError, FrameMetrics, FrameMetricsProvider, PlaneMetrics, PlaneView,
 };
 
-use crate::compute::{Compute, GpuBuffer, Kernel};
+use crate::compute::{Batch, Compute, GpuBuffer, Kernel};
 use crate::error::VulkanError;
 
 const SHADER: &str = r#"
@@ -30,41 +31,86 @@ struct Dims {
 @group(0) @binding(2) var<storage, read_write> partials: array<u32>;
 @group(0) @binding(3) var<uniform> dims: Dims;
 
-var<workgroup> row_sse: atomic<u32>;
-var<workgroup> row_sad: atomic<u32>;
+var<workgroup> shared_sse: array<u32, 256>;
+var<workgroup> shared_sad: array<u32, 256>;
 
 @compute @workgroup_size(256, 1, 1)
 fn main(
     @builtin(workgroup_id) id: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
-    if (lane == 0u) {
-        atomicStore(&row_sse, 0u);
-        atomicStore(&row_sad, 0u);
-    }
-    workgroupBarrier();
-
     let row = id.x;
+    var local_sse = 0u;
+    var local_sad = 0u;
+
     if (row < dims.height) {
-        var column = lane;
-        loop {
-            if (column >= dims.width) {
-                break;
+        let row_base = row * dims.stride;
+        if ((row_base & 3u) == 0u) {
+            // Fast path: 4-byte aligned row start -> load 4 pixels per u32 word.
+            let full_words = dims.width >> 2u;
+            let base_word = row_base >> 2u;
+            var word = lane;
+            loop {
+                if (word >= full_words) {
+                    break;
+                }
+                let a = reference[base_word + word];
+                let b = distorted[base_word + word];
+                let d0 = i32(a & 0xffu) - i32(b & 0xffu);
+                let d1 = i32((a >> 8u) & 0xffu) - i32((b >> 8u) & 0xffu);
+                let d2 = i32((a >> 16u) & 0xffu) - i32((b >> 16u) & 0xffu);
+                let d3 = i32((a >> 24u) & 0xffu) - i32((b >> 24u) & 0xffu);
+                local_sse = local_sse + u32(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
+                local_sad = local_sad + u32(abs(d0) + abs(d1) + abs(d2) + abs(d3));
+                word = word + 256u;
             }
-            let index = row * dims.stride + column;
-            let a = i32((reference[index >> 2u] >> ((index & 3u) * 8u)) & 0xffu);
-            let b = i32((distorted[index >> 2u] >> ((index & 3u) * 8u)) & 0xffu);
-            let difference = a - b;
-            atomicAdd(&row_sse, u32(difference * difference));
-            atomicAdd(&row_sad, u32(abs(difference)));
-            column = column + 256u;
+            let tail_start = full_words << 2u;
+            let tail_col = tail_start + lane;
+            if (tail_col < dims.width) {
+                let index = row_base + tail_col;
+                let a = i32((reference[index >> 2u] >> ((index & 3u) * 8u)) & 0xffu);
+                let b = i32((distorted[index >> 2u] >> ((index & 3u) * 8u)) & 0xffu);
+                let d = a - b;
+                local_sse = local_sse + u32(d * d);
+                local_sad = local_sad + u32(abs(d));
+            }
+        } else {
+            var column = lane;
+            loop {
+                if (column >= dims.width) {
+                    break;
+                }
+                let index = row_base + column;
+                let a = i32((reference[index >> 2u] >> ((index & 3u) * 8u)) & 0xffu);
+                let b = i32((distorted[index >> 2u] >> ((index & 3u) * 8u)) & 0xffu);
+                let d = a - b;
+                local_sse = local_sse + u32(d * d);
+                local_sad = local_sad + u32(abs(d));
+                column = column + 256u;
+            }
         }
     }
+
+    shared_sse[lane] = local_sse;
+    shared_sad[lane] = local_sad;
     workgroupBarrier();
 
-    if (lane == 0u) {
-        partials[row * 2u] = atomicLoad(&row_sse);
-        partials[row * 2u + 1u] = atomicLoad(&row_sad);
+    var stride = 128u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lane < stride) {
+            shared_sse[lane] = shared_sse[lane] + shared_sse[lane + stride];
+            shared_sad[lane] = shared_sad[lane] + shared_sad[lane + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+
+    if (lane == 0u && row < dims.height) {
+        partials[row * 2u] = shared_sse[0];
+        partials[row * 2u + 1u] = shared_sad[0];
     }
 }
 "#;
@@ -102,6 +148,58 @@ impl PlaneMetricsKernel {
             compute: compute.clone(),
             kernel: compute.kernel(SHADER, "main")?,
         })
+    }
+
+    /// Records a plane-metrics pass over two VRAM-resident plane buffers into
+    /// an existing [`Batch`], returning the allocated partials buffer, uniform
+    /// buffer, and read-back index.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, buffer allocation, and dispatch failures.
+    pub fn record(
+        &self,
+        batch: &mut Batch<'_>,
+        reference: &GpuBuffer,
+        distorted: &GpuBuffer,
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> Result<(GpuBuffer, GpuBuffer, usize), VulkanError> {
+        if u64::from(width) * 65_025 > u64::from(u32::MAX) {
+            return Err(VulkanError::InvalidConfig(
+                "plane row is too wide for the 32-bit metrics reduction".to_owned(),
+            ));
+        }
+        let limit = self.compute.info().max_workgroups_per_dimension;
+        if height > limit {
+            return Err(VulkanError::DispatchTooLarge {
+                requested: [height, 1, 1],
+                limit,
+            });
+        }
+        let partials_len = usize::try_from(u64::from(height) * 8).map_err(|_| {
+            VulkanError::Execution("metrics partial buffer is too large".to_owned())
+        })?;
+        let partials = self.compute.allocate(partials_len)?;
+        let mut dims_raw = [0_u8; 16];
+        dims_raw[0..4].copy_from_slice(&width.to_le_bytes());
+        dims_raw[4..8].copy_from_slice(&height.to_le_bytes());
+        dims_raw[8..12].copy_from_slice(&stride.to_le_bytes());
+        let dims = self.compute.uniform(&dims_raw)?;
+
+        batch.dispatch(
+            &self.kernel,
+            &[reference, distorted, &partials, &dims],
+            [height, 1, 1],
+        )?;
+        let read = batch.read(&partials, partials_len)?;
+        Ok((partials, dims, read))
+    }
+
+    /// Reduces raw row-partial bytes read back from [`PlaneMetricsKernel::record`].
+    pub fn reduce_partials(bytes: &[u8], samples: u64) -> PlaneMetrics {
+        reduce(bytes, samples)
     }
 
     /// Computes SSE, SAD, and the sample count for one plane pair.
@@ -190,9 +288,6 @@ impl PlaneMetricsKernel {
         if reference.is_empty() {
             return Ok(None);
         }
-        // One workgroup accumulates a whole row in a 32-bit atomic. The
-        // largest possible squared difference is 255 * 255, so a row must be
-        // narrow enough for the partial sum to fit in u32.
         if u64::from(reference.width) * 65_025 > u64::from(u32::MAX) {
             return Err(VulkanError::InvalidConfig(
                 "plane row is too wide for the 32-bit metrics reduction".to_owned(),
@@ -206,15 +301,15 @@ impl PlaneMetricsKernel {
             });
         }
 
-        let reference_bytes = upload_bytes(&reference)?;
-        let distorted_bytes = upload_bytes(&distorted)?;
+        let ref_slice = plane_slice(&reference)?;
+        let dist_slice = plane_slice(&distorted)?;
         let partials_len = usize::try_from(u64::from(reference.height) * 8).map_err(|_| {
             VulkanError::Execution("metrics partial buffer is too large".to_owned())
         })?;
 
         Ok(Some(PlaneJob {
-            reference: self.compute.upload(&reference_bytes)?,
-            distorted: self.compute.upload(&distorted_bytes)?,
+            reference: self.compute.upload(ref_slice)?,
+            distorted: self.compute.upload(dist_slice)?,
             partials: self.compute.allocate(partials_len)?,
             dims: self.compute.uniform(&dims_bytes(&reference))?,
             partials_len,
@@ -269,16 +364,13 @@ fn reduce(bytes: &[u8], samples: u64) -> PlaneMetrics {
     PlaneMetrics { sse, sad, samples }
 }
 
-fn upload_bytes(view: &PlaneView<'_>) -> Result<Vec<u8>, VulkanError> {
+fn plane_slice<'a>(view: &PlaneView<'a>) -> Result<&'a [u8], VulkanError> {
     let required = view
         .stride
         .checked_mul(view.height as usize)
         .ok_or_else(|| VulkanError::Execution("plane stride overflow".to_owned()))?;
     let available = required.min(view.data.len());
-    let mut bytes = view.data[..available].to_vec();
-    let aligned = (bytes.len() + 3) & !3;
-    bytes.resize(aligned.max(4), 0);
-    Ok(bytes)
+    Ok(&view.data[..available])
 }
 
 fn dims_bytes(view: &PlaneView<'_>) -> [u8; 16] {
@@ -307,7 +399,7 @@ mod tests {
             return;
         };
         let kernel = PlaneMetricsKernel::new(&compute).expect("kernel compiles");
-        for (width, height) in [(16, 16), (17, 9), (64, 48), (256, 3)] {
+        for (width, height) in [(16, 16), (17, 9), (64, 48), (256, 3), (333, 19)] {
             let reference = plane_data(width, height, 11);
             let distorted = plane_data(width, height, 29);
             let a = PlaneView::new(&reference, width, height, width as usize);

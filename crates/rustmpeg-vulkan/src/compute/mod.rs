@@ -2,8 +2,9 @@
 //! Vulkan Compute runtime built on `wgpu`.
 //!
 //! The runtime owns one logical Vulkan device, compiles WGSL kernels at run
-//! time, validates them with `naga`, allocates storage and uniform buffers,
-//! dispatches compute passes, and reads results back to host memory.
+//! time, validates them with `naga`, pools storage, uniform, and read-back
+//! staging buffers, dispatches compute passes, and reads results back to host
+//! memory with a single poll per batch.
 //!
 //! # Contracts
 //!
@@ -16,9 +17,9 @@
 //! * Read-back uses a bounded timeout so a wedged driver cannot hang the
 //!   calling thread forever.
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
@@ -30,13 +31,25 @@ use crate::error::VulkanError;
 pub mod color;
 pub mod deblock;
 pub mod metrics;
+pub mod pipeline;
+pub mod scale;
+pub mod tonemap;
 
 pub use color::{I420Converter, RgbaConverter};
 pub use deblock::DeblockKernel;
 pub use metrics::PlaneMetricsKernel;
+pub use pipeline::{GpuI420Frame, GpuPipeline, GpuRgbaFrame};
+pub use scale::{ScaleKernel, ScaleMode, scale_rgba_cpu};
+pub use tonemap::{ToneMapKernel, ToneMapMode, ToneMapParams, tonemap_pq_rgba16_to_sdr_cpu};
 
 /// Default upper bound for a queue submission and its read-back.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum total pooled bytes retained per device before buffers are dropped.
+const MAX_POOL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum number of pooled buffers retained in one `(bucket, size)` slot.
+const MAX_BUFFERS_PER_SLOT: usize = 6;
 
 /// Preferred class of adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,16 +122,113 @@ pub struct ComputeInfo {
     pub min_uniform_buffer_offset_alignment: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PoolBucket {
+    Storage,
+    Uniform,
+    Readback,
+}
+
+impl PoolBucket {
+    fn usage(self) -> wgpu::BufferUsages {
+        match self {
+            Self::Storage => {
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC
+            }
+            Self::Uniform => {
+                wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC
+            }
+            Self::Readback => wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Storage => "rustmpeg storage (pooled)",
+            Self::Uniform => "rustmpeg uniform (pooled)",
+            Self::Readback => "rustmpeg readback (pooled)",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct BufferPool {
+    slots: HashMap<(PoolBucket, u64), Vec<wgpu::Buffer>>,
+    total_bytes: u64,
+}
+
+impl BufferPool {
+    fn acquire(
+        &mut self,
+        device: &wgpu::Device,
+        bucket: PoolBucket,
+        min_size: u64,
+        max_buffer_size: u64,
+    ) -> (wgpu::Buffer, u64) {
+        let pooled_size = pool_bucket_size(min_size, max_buffer_size);
+        if let Some(list) = self.slots.get_mut(&(bucket, pooled_size))
+            && let Some(buffer) = list.pop()
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(pooled_size);
+            return (buffer, pooled_size);
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(bucket.label()),
+            size: pooled_size,
+            usage: bucket.usage(),
+            mapped_at_creation: false,
+        });
+        (buffer, pooled_size)
+    }
+
+    fn release(&mut self, bucket: PoolBucket, size: u64, buffer: wgpu::Buffer) {
+        if size > MAX_POOL_BYTES / 2 || self.total_bytes.saturating_add(size) > MAX_POOL_BYTES {
+            return;
+        }
+        let entry = self.slots.entry((bucket, size)).or_default();
+        if entry.len() >= MAX_BUFFERS_PER_SLOT {
+            return;
+        }
+        entry.push(buffer);
+        self.total_bytes += size;
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.total_bytes = 0;
+    }
+}
+
+fn pool_bucket_size(min_size: u64, max_buffer_size: u64) -> u64 {
+    if min_size <= 256 {
+        return min_size.next_power_of_two().max(16).min(max_buffer_size);
+    }
+    let rounded = min_size.checked_next_power_of_two().unwrap_or(min_size);
+    // Avoid doubling very large allocations (> 4 MiB); round to 256 KiB steps instead.
+    let target = if min_size > 4 * 1024 * 1024 {
+        let step = 256 * 1024_u64;
+        min_size.div_ceil(step).saturating_mul(step)
+    } else {
+        rounded
+    };
+    target.min(max_buffer_size).max(min_size)
+}
+
 /// A Vulkan compute device created through `wgpu`.
 ///
-/// Handles are cheap to clone: they refer to the same device and queue. Kernels
-/// own one handle, which lets a codec keep an accelerator alive independently of
-/// the device object that created it.
+/// Handles are cheap to clone: they refer to the same device, queue, and
+/// buffer pool. Kernels own one handle, which lets a codec keep an accelerator
+/// alive independently of the device object that created it.
 #[derive(Debug, Clone)]
 pub struct Compute {
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: Arc<ComputeInfo>,
+    pool: Arc<Mutex<BufferPool>>,
     timeout: Duration,
 }
 
@@ -171,9 +281,6 @@ impl Compute {
         let adapter_info = adapter.get_info();
         let adapter_limits = adapter.limits();
 
-        // Raise only the limits that depend on the physical device. The
-        // remaining limits stay at the portable defaults, which is enough for
-        // every kernel in this crate and avoids requesting optional features.
         let required_limits = wgpu::Limits {
             max_buffer_size: adapter_limits.max_buffer_size,
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
@@ -193,7 +300,7 @@ impl Compute {
             required_features: wgpu::Features::empty(),
             required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
         .map_err(|error| VulkanError::Unavailable(error.to_string()))?;
@@ -238,6 +345,7 @@ impl Compute {
             device,
             queue,
             info: Arc::new(info),
+            pool: Arc::new(Mutex::new(BufferPool::default())),
             timeout: config.timeout,
         })
     }
@@ -252,24 +360,24 @@ impl Compute {
         self.timeout
     }
 
-    /// Uploads bytes into a storage buffer.
+    /// Releases all idle buffers currently cached in the device pool.
+    pub fn clear_buffer_pool(&self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.clear();
+        }
+    }
+
+    /// Uploads bytes into a pooled storage buffer.
     ///
     /// # Errors
     ///
     /// Returns [`VulkanError::BufferTooLarge`] when the allocation exceeds the
     /// device limit.
     pub fn upload(&self, data: &[u8]) -> Result<GpuBuffer, VulkanError> {
-        self.upload_with(
-            data,
-            wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            "rustmpeg storage upload",
-            4,
-        )
+        self.upload_with(data, PoolBucket::Storage, 4)
     }
 
-    /// Uploads bytes into a uniform buffer.
+    /// Uploads bytes into a pooled uniform buffer.
     ///
     /// The allocation is padded to the 16-byte uniform binding alignment.
     ///
@@ -278,17 +386,10 @@ impl Compute {
     /// Returns [`VulkanError::BufferTooLarge`] when the allocation exceeds the
     /// device limit.
     pub fn uniform(&self, data: &[u8]) -> Result<GpuBuffer, VulkanError> {
-        self.upload_with(
-            data,
-            wgpu::BufferUsages::UNIFORM
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            "rustmpeg uniform",
-            16,
-        )
+        self.upload_with(data, PoolBucket::Uniform, 16)
     }
 
-    /// Allocates a zeroed storage buffer of at least `len` bytes.
+    /// Allocates a pooled storage buffer of at least `len` bytes.
     ///
     /// # Errors
     ///
@@ -298,15 +399,32 @@ impl Compute {
         self.check_requested(len)?;
         let size = align_up(len, 4)?;
         self.check_allocation(size)?;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rustmpeg storage"),
+        let (buffer, capacity) = self.acquire_buffer(PoolBucket::Storage, size);
+        Ok(GpuBuffer {
+            buffer: Some(buffer),
             size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        Ok(GpuBuffer { buffer, size })
+            capacity,
+            bucket: PoolBucket::Storage,
+            pool: Arc::clone(&self.pool),
+        })
+    }
+
+    /// Overwrites the contents of an existing GPU buffer starting at offset 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError::Execution`] when `data` does not fit the buffer.
+    pub fn write(&self, buffer: &GpuBuffer, data: &[u8]) -> Result<(), VulkanError> {
+        let aligned = align_up(data.len(), 4)?;
+        if aligned > buffer.capacity {
+            return Err(VulkanError::Execution(format!(
+                "write of {} bytes exceeds the {} byte buffer capacity",
+                data.len(),
+                buffer.capacity
+            )));
+        }
+        self.write_padded(buffer.raw(), data);
+        Ok(())
     }
 
     /// Compiles and validates a WGSL compute kernel.
@@ -378,8 +496,11 @@ impl Compute {
             });
         }
 
+        let bind_group_layout = pipeline.get_bind_group_layout(0);
+
         Ok(Kernel {
             pipeline,
+            bind_group_layout,
             bindings,
             workgroup_size,
             entry: entry.to_owned(),
@@ -395,35 +516,10 @@ impl Compute {
     /// queue or the mapping does not complete in time, and
     /// [`VulkanError::Readback`] when the driver refuses the mapping.
     pub fn read(&self, buffer: &GpuBuffer, len: usize) -> Result<Vec<u8>, VulkanError> {
-        let (staging, size) = self.prepare_readback(buffer, len)?;
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rustmpeg readback"),
-            });
-        encoder.copy_buffer_to_buffer(&buffer.buffer, 0, &staging, 0, size);
-        let submission = self.queue.submit(Some(encoder.finish()));
-        self.poll(Some(submission.clone()))?;
-
-        let slice = staging.slice(..);
-        let (sender, receiver) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        self.poll(Some(submission))?;
-        receiver
-            .recv_timeout(self.timeout)
-            .map_err(|_| VulkanError::Timeout(self.timeout))?
-            .map_err(|error| VulkanError::readback(error.to_string()))?;
-
-        let view = slice
-            .get_mapped_range()
-            .map_err(|error| VulkanError::readback(error.to_string()))?;
-        let bytes = view[..len].to_vec();
-        drop(view);
-        staging.unmap();
-        Ok(bytes)
+        let mut batch = self.batch();
+        let index = batch.read(buffer, len)?;
+        let mut results = batch.submit()?;
+        Ok(std::mem::take(&mut results[index]))
     }
 
     /// Starts a recorded batch of dispatches and read-backs.
@@ -447,7 +543,7 @@ impl Compute {
         &self,
         buffer: &GpuBuffer,
         len: usize,
-    ) -> Result<(wgpu::Buffer, u64), VulkanError> {
+    ) -> Result<(wgpu::Buffer, u64, u64), VulkanError> {
         if len > usize::try_from(buffer.size).unwrap_or(usize::MAX) {
             return Err(VulkanError::Execution(format!(
                 "read of {len} bytes exceeds the {} byte buffer",
@@ -455,15 +551,10 @@ impl Compute {
             )));
         }
         self.check_requested(len)?;
-        let size = align_up(len, 4)?;
-        self.check_allocation(size)?;
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rustmpeg readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Ok((staging, size))
+        let copy_size = align_up(len, 4)?;
+        self.check_allocation(copy_size)?;
+        let (staging, capacity) = self.acquire_buffer(PoolBucket::Readback, copy_size);
+        Ok((staging, copy_size, capacity))
     }
 
     /// Waits until every submitted command has completed.
@@ -489,40 +580,55 @@ impl Compute {
             })
     }
 
+    fn acquire_buffer(&self, bucket: PoolBucket, min_size: u64) -> (wgpu::Buffer, u64) {
+        if let Ok(mut pool) = self.pool.lock() {
+            return pool.acquire(&self.device, bucket, min_size, self.info.max_buffer_size);
+        }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(bucket.label()),
+            size: min_size,
+            usage: bucket.usage(),
+            mapped_at_creation: false,
+        });
+        (buffer, min_size)
+    }
+
     fn upload_with(
         &self,
         data: &[u8],
-        usage: wgpu::BufferUsages,
-        label: &str,
+        bucket: PoolBucket,
         alignment: usize,
     ) -> Result<GpuBuffer, VulkanError> {
         self.check_requested(data.len())?;
         let size = align_up(data.len(), alignment)?;
         self.check_allocation(size)?;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage,
-            mapped_at_creation: false,
-        });
+        let (buffer, capacity) = self.acquire_buffer(bucket, size);
         if !data.is_empty() {
-            let padded;
-            let bytes = if data.len() % 4 == 0 {
-                data
-            } else {
-                let padded_len = usize::try_from(size).map_err(|_| {
-                    VulkanError::Execution("buffer size does not fit in usize".to_owned())
-                })?;
-                padded = {
-                    let mut bytes = data.to_vec();
-                    bytes.resize(padded_len, 0);
-                    bytes
-                };
-                &padded
-            };
-            self.queue.write_buffer(&buffer, 0, bytes);
+            self.write_padded(&buffer, data);
         }
-        Ok(GpuBuffer { buffer, size })
+        Ok(GpuBuffer {
+            buffer: Some(buffer),
+            size,
+            capacity,
+            bucket,
+            pool: Arc::clone(&self.pool),
+        })
+    }
+
+    fn write_padded(&self, buffer: &wgpu::Buffer, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let aligned_len = data.len() & !3;
+        if aligned_len > 0 {
+            self.queue.write_buffer(buffer, 0, &data[..aligned_len]);
+        }
+        let rem = data.len() - aligned_len;
+        if rem > 0 {
+            let mut tail = [0_u8; 4];
+            tail[..rem].copy_from_slice(&data[aligned_len..]);
+            self.queue.write_buffer(buffer, aligned_len as u64, &tail);
+        }
     }
 
     fn check_requested(&self, len: usize) -> Result<(), VulkanError> {
@@ -567,21 +673,39 @@ impl Compute {
     }
 }
 
-/// A GPU buffer owned by a [`Compute`] device.
+/// A pooled GPU buffer owned by a [`Compute`] device.
+///
+/// Dropping a `GpuBuffer` returns the underlying Vulkan buffer to the device's
+/// pool so repeated frames incur zero driver allocations.
 #[derive(Debug)]
 pub struct GpuBuffer {
-    buffer: wgpu::Buffer,
+    buffer: Option<wgpu::Buffer>,
     size: u64,
+    capacity: u64,
+    bucket: PoolBucket,
+    pool: Arc<Mutex<BufferPool>>,
 }
 
 impl GpuBuffer {
-    /// Buffer size in bytes, rounded up to the GPU alignment.
+    /// Logical buffer size in bytes, rounded up to the GPU alignment.
     pub fn size(&self) -> u64 {
         self.size
     }
 
     pub(crate) fn raw(&self) -> &wgpu::Buffer {
-        &self.buffer
+        self.buffer
+            .as_ref()
+            .expect("GpuBuffer backing buffer exists until Drop")
+    }
+}
+
+impl Drop for GpuBuffer {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take()
+            && let Ok(mut pool) = self.pool.lock()
+        {
+            pool.release(self.bucket, self.capacity, buffer);
+        }
     }
 }
 
@@ -596,6 +720,7 @@ enum BindingKind {
 #[derive(Debug)]
 pub struct Kernel {
     pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
     bindings: Vec<BindingKind>,
     workgroup_size: [u32; 3],
     entry: String,
@@ -704,20 +829,23 @@ impl Kernel {
         buffers: &[&GpuBuffer],
         workgroups: [u32; 3],
     ) {
-        let layout = self.pipeline.get_bind_group_layout(0);
         let entries: Vec<wgpu::BindGroupEntry<'_>> = buffers
             .iter()
             .enumerate()
             .map(|(binding, buffer)| wgpu::BindGroupEntry {
                 binding: binding as u32,
-                resource: buffer.raw().as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: buffer.raw(),
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(buffer.size),
+                }),
             })
             .collect();
         let bind_group = compute
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&self.entry),
-                layout: &layout,
+                layout: &self.bind_group_layout,
                 entries: &entries,
             });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -733,9 +861,9 @@ impl Kernel {
 /// A recorded batch of dispatches and read-backs submitted together.
 ///
 /// The batch is the pipeline primitive: several kernels run before the host
-/// waits for any result, and one submission covers all of them. This is what
-/// keeps intermediate planes on the device instead of paying a queue round trip
-/// per stage.
+/// waits for any result, and one submission and one device poll cover all of
+/// them. This keeps intermediate planes resident in VRAM instead of paying a
+/// queue round trip per stage.
 #[derive(Debug)]
 pub struct Batch<'a> {
     compute: &'a Compute,
@@ -745,7 +873,9 @@ pub struct Batch<'a> {
 
 #[derive(Debug)]
 struct PendingRead {
-    staging: wgpu::Buffer,
+    staging: Option<wgpu::Buffer>,
+    capacity: u64,
+    copy_size: u64,
     len: usize,
 }
 
@@ -776,11 +906,16 @@ impl Batch<'_> {
     /// Returns [`VulkanError::BufferTooLarge`] when `len` does not fit the
     /// buffer or the staging allocation.
     pub fn read(&mut self, buffer: &GpuBuffer, len: usize) -> Result<usize, VulkanError> {
-        let (staging, size) = self.compute.prepare_readback(buffer, len)?;
+        let (staging, copy_size, capacity) = self.compute.prepare_readback(buffer, len)?;
         self.encoder
-            .copy_buffer_to_buffer(&buffer.buffer, 0, &staging, 0, size);
+            .copy_buffer_to_buffer(buffer.raw(), 0, &staging, 0, copy_size);
         let index = self.reads.len();
-        self.reads.push(PendingRead { staging, len });
+        self.reads.push(PendingRead {
+            staging: Some(staging),
+            capacity,
+            copy_size,
+            len,
+        });
         Ok(index)
     }
 
@@ -792,6 +927,9 @@ impl Batch<'_> {
     /// Submits the whole batch and returns the read-back buffers in the order
     /// their indices were assigned by [`Batch::read`].
     ///
+    /// All read-back staging buffers are mapped up front and satisfied by a
+    /// single device poll, then returned to the buffer pool.
+    ///
     /// # Errors
     ///
     /// Returns [`VulkanError::Timeout`] when the device does not finish, and
@@ -800,30 +938,52 @@ impl Batch<'_> {
         let Self {
             compute,
             encoder,
-            reads,
+            mut reads,
         } = self;
         let submission = compute.queue.submit(Some(encoder.finish()));
-        compute.poll(Some(submission.clone()))?;
 
-        let mut outputs = Vec::with_capacity(reads.len());
+        if reads.is_empty() {
+            compute.poll(Some(submission))?;
+            return Ok(Vec::new());
+        }
+
+        let mut receivers = Vec::with_capacity(reads.len());
         for pending in &reads {
-            let slice = pending.staging.slice(..);
+            let staging = pending
+                .staging
+                .as_ref()
+                .expect("staging buffer present before readback");
+            let slice = staging.slice(0..pending.copy_size);
             let (sender, receiver) = mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |result| {
                 let _ = sender.send(result);
             });
-            compute.poll(Some(submission.clone()))?;
+            receivers.push(receiver);
+        }
+
+        compute.poll(Some(submission))?;
+
+        let mut outputs = Vec::with_capacity(reads.len());
+        for (pending, receiver) in reads.iter_mut().zip(receivers) {
             receiver
                 .recv_timeout(compute.timeout)
                 .map_err(|_| VulkanError::Timeout(compute.timeout))?
                 .map_err(|error| VulkanError::readback(error.to_string()))?;
 
+            let staging = pending
+                .staging
+                .take()
+                .expect("staging buffer present for readback");
+            let slice = staging.slice(0..pending.copy_size);
             let view = slice
                 .get_mapped_range()
                 .map_err(|error| VulkanError::readback(error.to_string()))?;
             outputs.push(view[..pending.len].to_vec());
             drop(view);
-            pending.staging.unmap();
+            staging.unmap();
+            if let Ok(mut pool) = compute.pool.lock() {
+                pool.release(PoolBucket::Readback, pending.capacity, staging);
+            }
         }
         Ok(outputs)
     }
@@ -965,8 +1125,6 @@ mod tests {
                 assert!(compute.info().max_workgroup_size[0] >= 1);
             }
             Err(error) => {
-                // A machine without a Vulkan driver must produce a typed error,
-                // never a panic.
                 assert!(matches!(error, VulkanError::Unavailable(_)));
             }
         }
@@ -1025,7 +1183,6 @@ mod tests {
             .expect_err("an oversized grid must fail");
         assert!(matches!(error, VulkanError::DispatchTooLarge { .. }));
 
-        // A zero-sized grid is a no-op, not an error.
         kernel
             .dispatch(&compute, &[&buffer], [0, 1, 1])
             .expect("empty dispatch");
@@ -1060,5 +1217,23 @@ mod tests {
                 actual: 0
             }
         ));
+    }
+
+    #[test]
+    fn buffer_pool_reuses_buffers_and_clears_cleanly() {
+        let Ok(compute) = Compute::new() else {
+            return;
+        };
+        {
+            let buf = compute.upload(&[1, 2, 3, 4, 5, 6, 7, 8]).expect("upload");
+            let back = compute.read(&buf, 8).expect("read");
+            assert_eq!(back, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+        {
+            let buf = compute.upload(&[9, 8, 7, 6, 5, 4, 3, 2]).expect("reused");
+            let back = compute.read(&buf, 8).expect("read");
+            assert_eq!(back, vec![9, 8, 7, 6, 5, 4, 3, 2]);
+        }
+        compute.clear_buffer_pool();
     }
 }

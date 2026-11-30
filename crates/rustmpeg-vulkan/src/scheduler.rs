@@ -653,17 +653,17 @@ fn frame_metrics_cpu(
     Ok(metrics)
 }
 
-/// Computes whole-frame plane metrics on the GPU.
+/// Computes whole-frame plane metrics on the GPU in a single batched submission.
 fn frame_metrics_gpu(
     kernel: &PlaneMetricsKernel,
     reference: &I420Frame,
     distorted: &I420Frame,
 ) -> Result<[PlaneMetrics; 3], VulkanError> {
-    let mut metrics = [PlaneMetrics::default(); 3];
-    for (slot, (a, b)) in metrics.iter_mut().zip(plane_pairs(reference, distorted)) {
-        *slot = kernel.compute(a, b)?;
-    }
-    Ok(metrics)
+    let pairs = plane_pairs(reference, distorted);
+    kernel.frame_metrics(
+        [pairs[0].0, pairs[1].0, pairs[2].0],
+        [pairs[0].1, pairs[1].1, pairs[2].1],
+    )
 }
 
 /// One cache level reported by the host.

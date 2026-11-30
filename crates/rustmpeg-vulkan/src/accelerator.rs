@@ -21,8 +21,10 @@ use rustmpeg_video::accelerator::{
 use rustmpeg_video::{I420Frame, accelerator};
 
 use crate::compute::color::i420_to_rgba_cpu;
+use crate::compute::scale::{ScaleKernel, ScaleMode, scale_rgba_cpu};
+use crate::compute::tonemap::{ToneMapKernel, ToneMapParams, tonemap_pq_rgba16_to_sdr_cpu};
 use crate::compute::{
-    Compute, I420Converter, PlaneMetricsKernel, RgbaConverter, accelerator_error,
+    Compute, GpuPipeline, I420Converter, PlaneMetricsKernel, RgbaConverter, accelerator_error,
 };
 use crate::error::VulkanError;
 use crate::scheduler::{FrameSize, Placement, Scheduler, Stage};
@@ -35,6 +37,8 @@ pub struct Accelerator {
     rgba: RgbaConverter,
     i420: I420Converter,
     metrics: PlaneMetricsKernel,
+    scale: ScaleKernel,
+    tonemap: ToneMapKernel,
     gpu_failed: AtomicBool,
 }
 
@@ -64,6 +68,8 @@ impl Accelerator {
         let rgba = RgbaConverter::new(&compute)?;
         let i420 = I420Converter::new(&compute)?;
         let metrics = PlaneMetricsKernel::new(&compute)?;
+        let scale = ScaleKernel::new(&compute)?;
+        let tonemap = ToneMapKernel::new(&compute)?;
         let mut scheduler = Scheduler::with_compute(&compute);
         if let Err(error) = scheduler.calibrate(&compute) {
             tracing::warn!(%error, "GPU calibration failed; using the CPU path");
@@ -75,8 +81,78 @@ impl Accelerator {
             rgba,
             i420,
             metrics,
+            scale,
+            tonemap,
             gpu_failed: AtomicBool::new(false),
         })
+    }
+
+    /// Creates a VRAM-resident [`GpuPipeline`] sharing this accelerator's
+    /// compute device and buffer pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError::Kernel`] when any shader fails to compile.
+    pub fn pipeline(&self) -> Result<GpuPipeline, VulkanError> {
+        GpuPipeline::new(&self.compute)
+    }
+
+    /// Scales an RGBA8 frame using the GPU when enabled, falling back to the
+    /// bit-exact CPU reference if the GPU is disabled or fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcceleratorError`] when the input or dimensions are invalid.
+    pub fn scale_rgba(
+        &self,
+        rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        mode: ScaleMode,
+    ) -> Result<Vec<u8>, AcceleratorError> {
+        if !self.gpu_failed.load(Ordering::Relaxed)
+            && self.scheduler.gpu_enabled()
+            && u64::from(dst_w) * u64::from(dst_h) >= 65_536
+        {
+            match self
+                .scale
+                .scale_rgba(rgba, src_w, src_h, dst_w, dst_h, mode)
+            {
+                Ok(out) => return Ok(out),
+                Err(error) => self.fallback(&accelerator_error(error)),
+            }
+        }
+        scale_rgba_cpu(rgba, src_w, src_h, dst_w, dst_h, mode).map_err(accelerator_error)
+    }
+
+    /// Tone-maps an HDR10 PQ RGBA16 frame to SDR BT.709 RGBA8 using the GPU
+    /// when enabled, falling back to the CPU reference if the GPU fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcceleratorError`] when the input or parameters are invalid.
+    pub fn tonemap_pq_rgba16_to_sdr(
+        &self,
+        rgba16_le: &[u8],
+        width: u32,
+        height: u32,
+        params: ToneMapParams,
+    ) -> Result<Vec<u8>, AcceleratorError> {
+        if !self.gpu_failed.load(Ordering::Relaxed)
+            && self.scheduler.gpu_enabled()
+            && u64::from(width) * u64::from(height) >= 16_384
+        {
+            match self
+                .tonemap
+                .tonemap_pq_rgba16_to_sdr(rgba16_le, width, height, params)
+            {
+                Ok(out) => return Ok(out),
+                Err(error) => self.fallback(&accelerator_error(error)),
+            }
+        }
+        tonemap_pq_rgba16_to_sdr_cpu(rgba16_le, width, height, params).map_err(accelerator_error)
     }
 
     /// The underlying compute device.

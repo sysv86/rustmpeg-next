@@ -321,11 +321,22 @@ def _shift_path(d: str, cap: int, delta: int) -> str:
 
 
 def _rewrite_paths(text: str, cap: int, delta: int) -> str:
-    return re.sub(
-        r'\sd="([^"]*)"',
-        lambda match: f' d="{_shift_path(match.group(1), cap, delta)}"',
-        text,
-    )
+    if delta == 0:
+        return text
+
+    def rewrite_elem(match: re.Match[str]) -> str:
+        elem = match.group(0)
+        # Decorative rust texture speckles (2x2 / 3x3 dots) must not be
+        # stretched into long horizontal bars when a dot touches `cap`.
+        if 'fill-opacity=".45"' in elem or 'fill-opacity=".25"' in elem:
+            return elem
+        return re.sub(
+            r'\sd="([^"]*)"',
+            lambda d_match: f' d="{_shift_path(d_match.group(1), cap, delta)}"',
+            elem,
+        )
+
+    return re.sub(r"<path\b[^>]*/>", rewrite_elem, text)
 
 
 def _rust_period(svg: str) -> int:
@@ -335,17 +346,27 @@ def _rust_period(svg: str) -> int:
 
 
 def _rust_reach(svg: str) -> int:
-    """Rightmost x of one rust tile, relative to its ``<use>`` origin."""
+    """Rightmost x edge of one rust tile, relative to its ``<use>`` origin."""
     tile = re.search(r'<g id="st">(.*?)</g>', svg, flags=re.S)
     if tile is None:
         return 0
+    edges = [
+        int(x) + int(w)
+        for x, w in re.findall(r'<rect x="(-?\d+)" width="(\d+)"', tile.group(1))
+    ]
+    if edges:
+        return max(edges)
     return max(int(x) for x in re.findall(r'<rect x="(-?\d+)"', tile.group(1)))
 
 
 def _extend_tiles(body: str, width: int, period: int, reach: int) -> str:
-    """Repeat the rust tile set until it covers the widened value panel."""
-    if period <= 0:
+    """Repeat the rust tile set until it covers the widened value panel
+    throughout the entire horizontal animation cycle."""
+    if period == 0:
         return body
+
+    abs_period = abs(period)
+    target_right = width + (abs_period if period < 0 else 0)
 
     def extend(match: re.Match[str]) -> str:
         group = match.group(0)
@@ -355,10 +376,14 @@ def _extend_tiles(body: str, width: int, period: int, reach: int) -> str:
         extra = []
         step = 1
         left = min(int(x) for _, x, _ in uses)
-        while reach + left + step * period < width:
+        # Current rightmost coverage of the leftmost row is
+        # ``left + (step - 1) * abs_period + reach``. Keep appending copies
+        # until even the bottom-most diagonally shifted row covers
+        # ``target_right`` at every frame of the animation.
+        while left + (step - 1) * abs_period + reach < target_right:
             for href, x, y in uses:
                 extra.append(
-                    f'<use xlink:href="#{href}" x="{int(x) + step * period}" y="{y}"/>'
+                    f'<use xlink:href="#{href}" x="{int(x) + step * abs_period}" y="{y}"/>'
                 )
             step += 1
         return group.replace("</g>", "".join(extra) + "</g>")

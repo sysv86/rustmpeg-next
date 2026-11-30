@@ -25,8 +25,9 @@ use rustmpeg_video::av2::headers::{FhDeblock, PixelLayout};
 use rustmpeg_video::av2::pixel::BitDepth8;
 use rustmpeg_video::vvc::{VvcEncoder, VvcEncoderConfig};
 use rustmpeg_vulkan::{
-    Accelerator, Compute, DeblockKernel, FrameSize, I420Converter, Placement, PlaneMetricsKernel,
-    RgbaConverter, Scheduler, Stage, i420_to_rgba_cpu,
+    Accelerator, Compute, DeblockKernel, FrameSize, GpuI420Frame, GpuPipeline, I420Converter,
+    Placement, PlaneMetricsKernel, RgbaConverter, ScaleKernel, ScaleMode, Scheduler, Stage,
+    ToneMapKernel, ToneMapParams, i420_to_rgba_cpu, scale_rgba_cpu, tonemap_pq_rgba16_to_sdr_cpu,
 };
 
 const SIZES: [(u32, u32); 4] = [(640, 360), (1280, 720), (1920, 1080), (3840, 2160)];
@@ -342,6 +343,142 @@ fn main() {
             millis(gpu),
             speedup(cpu, gpu),
             millis(conversion),
+        );
+    }
+
+    println!("\n== Bicubic RGBA8 scaling (upload + 16-tap Catmull-Rom + read-back) ==");
+    println!(
+        "{:<22} {:>12} {:>12} {:>10}",
+        "resize", "CPU", "GPU", "speedup"
+    );
+    let scale_kernel = ScaleKernel::new(&compute).expect("scale kernel");
+    for (sw, sh, dw, dh) in [(1920, 1080, 1280, 720), (3840, 2160, 1920, 1080)] {
+        let src = rgba_gradient(sw, sh);
+        let cpu = measure_with(3, || {
+            black_box(
+                scale_rgba_cpu(black_box(&src), sw, sh, dw, dh, ScaleMode::Bicubic)
+                    .expect("CPU scale"),
+            );
+        });
+        let gpu = measure(|| {
+            black_box(
+                scale_kernel
+                    .scale_rgba(black_box(&src), sw, sh, dw, dh, ScaleMode::Bicubic)
+                    .expect("GPU scale"),
+            );
+        });
+        println!(
+            "{:<22} {:>9.3} ms {:>9.3} ms {:>9.2}x",
+            format!("{sw}x{sh}->{dw}x{dh}"),
+            millis(cpu),
+            millis(gpu),
+            speedup(cpu, gpu),
+        );
+    }
+
+    println!("\n== HDR10 PQ RGBA16 -> SDR BT.709 tone mapping (BT.2390 EETF) ==");
+    println!(
+        "{:<12} {:>12} {:>12} {:>10}",
+        "size", "CPU", "GPU", "speedup"
+    );
+    let tonemap_kernel = ToneMapKernel::new(&compute).expect("tonemap kernel");
+    let tm_params = ToneMapParams::default();
+    for (width, height) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+        let mut pq = Vec::with_capacity((width * height * 8) as usize);
+        for index in 0..width * height {
+            pq.extend_from_slice(&(((index * 257 + 1000) % 65536) as u16).to_le_bytes());
+            pq.extend_from_slice(&(((index * 521 + 5000) % 65536) as u16).to_le_bytes());
+            pq.extend_from_slice(&(((index * 131 + 2000) % 65536) as u16).to_le_bytes());
+            pq.extend_from_slice(&65535_u16.to_le_bytes());
+        }
+        let cpu = measure_with(3, || {
+            black_box(
+                tonemap_pq_rgba16_to_sdr_cpu(black_box(&pq), width, height, tm_params)
+                    .expect("CPU tonemap"),
+            );
+        });
+        let gpu = measure(|| {
+            black_box(
+                tonemap_kernel
+                    .tonemap_pq_rgba16_to_sdr(black_box(&pq), width, height, tm_params)
+                    .expect("GPU tonemap"),
+            );
+        });
+        println!(
+            "{:<12} {:>9.3} ms {:>9.3} ms {:>9.2}x",
+            format!("{width}x{height}"),
+            millis(cpu),
+            millis(gpu),
+            speedup(cpu, gpu),
+        );
+    }
+
+    println!(
+        "\n== Chained VRAM-resident pipeline (HDR10 4K -> BT.2390 -> Bicubic 1080p -> I420) =="
+    );
+    let pipeline = GpuPipeline::new(&compute).expect("pipeline");
+    {
+        let (sw, sh, dw, dh) = (3840_u32, 2160_u32, 1920_u32, 1080_u32);
+        let mut pq = Vec::with_capacity((sw * sh * 8) as usize);
+        for index in 0..sw * sh {
+            pq.extend_from_slice(&(((index * 257 + 1000) % 65536) as u16).to_le_bytes());
+            pq.extend_from_slice(&(((index * 521 + 5000) % 65536) as u16).to_le_bytes());
+            pq.extend_from_slice(&(((index * 131 + 2000) % 65536) as u16).to_le_bytes());
+            pq.extend_from_slice(&65535_u16.to_le_bytes());
+        }
+        let cpu = measure_with(3, || {
+            let sdr = tonemap_pq_rgba16_to_sdr_cpu(black_box(&pq), sw, sh, tm_params).unwrap();
+            let scaled = scale_rgba_cpu(&sdr, sw, sh, dw, dh, ScaleMode::Bicubic).unwrap();
+            black_box(cpu_rgba.rgba_to_i420(&scaled, dw, dh).unwrap());
+        });
+        let gpu = measure(|| {
+            black_box(
+                pipeline
+                    .hdr10_tonemap_scale_to_i420(
+                        black_box(&pq),
+                        sw,
+                        sh,
+                        dw,
+                        dh,
+                        tm_params,
+                        ScaleMode::Bicubic,
+                    )
+                    .expect("GPU chained pipeline"),
+            );
+        });
+        println!(
+            "{:<22} {:>9.3} ms {:>9.3} ms {:>9.2}x",
+            "4K HDR -> 1080p I420",
+            millis(cpu),
+            millis(gpu),
+            speedup(cpu, gpu),
+        );
+    }
+
+    println!("\n== VRAM-resident 3-plane metrics (zero upload, row-partials read-back only) ==");
+    for (width, height) in [(1920, 1080), (3840, 2160)] {
+        let reference = i420_gradient(width, height, 7);
+        let distorted = i420_gradient(width, height, 91);
+        let ref_views = i420_plane_views(&reference);
+        let dist_views = i420_plane_views(&distorted);
+        let gpu_ref = GpuI420Frame::upload(&compute, &reference).expect("upload ref");
+        let gpu_dist = GpuI420Frame::upload(&compute, &distorted).expect("upload dist");
+        let cpu = measure(|| {
+            black_box(cpu_metrics.frame_metrics(ref_views, dist_views).unwrap());
+        });
+        let gpu = measure(|| {
+            black_box(
+                pipeline
+                    .frame_metrics_resident(&gpu_ref, &gpu_dist)
+                    .unwrap(),
+            );
+        });
+        println!(
+            "{:<12} {:>9.3} ms {:>9.3} ms {:>9.2}x",
+            format!("{width}x{height}"),
+            millis(cpu),
+            millis(gpu),
+            speedup(cpu, gpu),
         );
     }
 }

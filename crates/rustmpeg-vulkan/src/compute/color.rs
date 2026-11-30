@@ -11,8 +11,10 @@
 use rustmpeg_video::I420Frame;
 use rustmpeg_video::accelerator::{AcceleratorError, RgbaToI420Converter as RgbaConverterTrait};
 
-use crate::compute::{Compute, Kernel};
+use crate::compute::{Batch, Compute, GpuBuffer, Kernel};
 use crate::error::VulkanError;
+
+const WORKGROUP_1D: u32 = 64;
 
 const Y_SHADER: &str = r#"
 struct Dims {
@@ -59,7 +61,7 @@ fn main(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(num_workgroups) grid: vec3<u32>,
 ) {
-    let word = id.y * grid.x + id.x;
+    let word = id.y * (grid.x * 64u) + id.x;
     let total = dims.width * dims.height;
     let words = (total + 3u) >> 2u;
     if (word >= words) {
@@ -153,7 +155,7 @@ fn main(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(num_workgroups) grid: vec3<u32>,
 ) {
-    let word = id.y * grid.x + id.x;
+    let word = id.y * (grid.x * 64u) + id.x;
     let total = dims.chroma_width * dims.chroma_height;
     let words = (total + 3u) >> 2u;
     if (word >= words) {
@@ -191,7 +193,7 @@ struct Dims {
 @group(0) @binding(3) var<storage, read_write> rgba: array<u32>;
 @group(0) @binding(4) var<uniform> dims: Dims;
 
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= dims.width || id.y >= dims.height) {
         return;
@@ -237,6 +239,35 @@ impl I420Converter {
         })
     }
 
+    /// Records an in-VRAM I420 to RGBA8 dispatch into an existing [`Batch`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates uniform allocation and dispatch failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        batch: &mut Batch<'_>,
+        luma: &GpuBuffer,
+        cb: &GpuBuffer,
+        cr: &GpuBuffer,
+        output: &GpuBuffer,
+        width: u32,
+        height: u32,
+    ) -> Result<GpuBuffer, VulkanError> {
+        let chroma_width = width.div_ceil(2);
+        let chroma_height = height.div_ceil(2);
+        let dims = self
+            .compute
+            .uniform(&dims_bytes(width, height, chroma_width, chroma_height))?;
+        batch.dispatch(
+            &self.kernel,
+            &[luma, cb, cr, output, &dims],
+            [width.div_ceil(16), height.div_ceil(16), 1],
+        )?;
+        Ok(dims)
+    }
+
     /// Converts one I420 frame into tightly packed RGBA8.
     ///
     /// The output has `width * height * 4` bytes in row-major order with an
@@ -244,7 +275,7 @@ impl I420Converter {
     ///
     /// # Errors
     ///
-    /// Returns [`VulkanError::Execution`] when the frame is malformed and
+    /// Returns [`VulkanError::InvalidConfig`] when the frame is malformed and
     /// propagates buffer and dispatch failures.
     pub fn convert(&self, frame: &I420Frame) -> Result<Vec<u8>, VulkanError> {
         if !frame.is_valid() {
@@ -254,7 +285,6 @@ impl I420Converter {
         }
         let width = frame.width;
         let height = frame.height;
-        let (chroma_width, chroma_height) = frame.chroma_size();
         let output_len =
             usize::try_from(u64::from(width) * u64::from(height) * 4).map_err(|_| {
                 VulkanError::BufferTooLarge {
@@ -263,20 +293,13 @@ impl I420Converter {
                 }
             })?;
 
-        let luma = self.compute.upload(&pad_to_word(&frame.y))?;
-        let cb = self.compute.upload(&pad_to_word(&frame.u))?;
-        let cr = self.compute.upload(&pad_to_word(&frame.v))?;
+        let luma = self.compute.upload(&frame.y)?;
+        let cb = self.compute.upload(&frame.u)?;
+        let cr = self.compute.upload(&frame.v)?;
         let output = self.compute.allocate(output_len)?;
-        let dims = self
-            .compute
-            .uniform(&dims_bytes(width, height, chroma_width, chroma_height))?;
 
         let mut batch = self.compute.batch();
-        batch.dispatch(
-            &self.kernel,
-            &[&luma, &cb, &cr, &output, &dims],
-            [width.div_ceil(8), height.div_ceil(8), 1],
-        )?;
+        let _dims = self.record(&mut batch, &luma, &cb, &cr, &output, width, height)?;
         batch.read(&output, output_len)?;
         let mut results = batch.submit()?;
         Ok(std::mem::take(&mut results[0]))
@@ -308,11 +331,52 @@ impl RgbaConverter {
         })
     }
 
+    /// Records an in-VRAM RGBA8 to I420 dispatch pair into an existing [`Batch`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates uniform allocation and dispatch failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        batch: &mut Batch<'_>,
+        input: &GpuBuffer,
+        luma: &GpuBuffer,
+        cb: &GpuBuffer,
+        cr: &GpuBuffer,
+        width: u32,
+        height: u32,
+    ) -> Result<GpuBuffer, VulkanError> {
+        let chroma_width = width.div_ceil(2);
+        let chroma_height = height.div_ceil(2);
+        let luma_len = usize::try_from(u64::from(width) * u64::from(height))
+            .map_err(|_| VulkanError::Execution("luma plane is too large".to_owned()))?;
+        let chroma_len = usize::try_from(u64::from(chroma_width) * u64::from(chroma_height))
+            .map_err(|_| VulkanError::Execution("chroma plane is too large".to_owned()))?;
+        let dims = self
+            .compute
+            .uniform(&dims_bytes(width, height, chroma_width, chroma_height))?;
+
+        let luma_words = luma_len.div_ceil(4) as u32;
+        let chroma_words = chroma_len.div_ceil(4) as u32;
+        batch.dispatch(
+            &self.luma,
+            &[input, luma, &dims],
+            word_grid(&self.compute, luma_words)?,
+        )?;
+        batch.dispatch(
+            &self.chroma,
+            &[input, cb, cr, &dims],
+            word_grid(&self.compute, chroma_words)?,
+        )?;
+        Ok(dims)
+    }
+
     /// Converts exactly `width * height * 4` bytes of premultiplied RGBA8.
     ///
     /// # Errors
     ///
-    /// Returns [`VulkanError::Execution`] when the input length or the
+    /// Returns [`VulkanError::InvalidConfig`] when the input length or the
     /// dimensions are invalid, and propagates buffer and dispatch failures.
     pub fn convert(&self, rgba: &[u8], width: u32, height: u32) -> Result<I420Frame, VulkanError> {
         validate_rgba(rgba, width, height).map_err(VulkanError::InvalidConfig)?;
@@ -328,23 +392,9 @@ impl RgbaConverter {
         let luma = self.compute.allocate(luma_len)?;
         let cb = self.compute.allocate(chroma_len)?;
         let cr = self.compute.allocate(chroma_len)?;
-        let dims = self
-            .compute
-            .uniform(&dims_bytes(width, height, chroma_width, chroma_height))?;
 
-        let luma_words = luma_len.div_ceil(4) as u32;
-        let chroma_words = chroma_len.div_ceil(4) as u32;
         let mut batch = self.compute.batch();
-        batch.dispatch(
-            &self.luma,
-            &[&input, &luma, &dims],
-            word_grid(&self.compute, luma_words)?,
-        )?;
-        batch.dispatch(
-            &self.chroma,
-            &[&input, &cb, &cr, &dims],
-            word_grid(&self.compute, chroma_words)?,
-        )?;
+        let _dims = self.record(&mut batch, &input, &luma, &cb, &cr, width, height)?;
         let luma_index = batch.read(&luma, luma_len)?;
         let cb_index = batch.read(&cb, chroma_len)?;
         let cr_index = batch.read(&cr, chroma_len)?;
@@ -462,9 +512,10 @@ fn dims_bytes(width: u32, height: u32, chroma_width: u32, chroma_height: u32) ->
 }
 
 fn word_grid(compute: &Compute, words: u32) -> Result<[u32; 3], VulkanError> {
+    let groups = words.div_ceil(WORKGROUP_1D);
     let limit = compute.info().max_workgroups_per_dimension;
-    let x = words.clamp(1, limit);
-    let y = words.div_ceil(x);
+    let x = groups.clamp(1, limit);
+    let y = groups.div_ceil(x);
     if y > limit {
         return Err(VulkanError::DispatchTooLarge {
             requested: [x, y, 1],
@@ -472,13 +523,6 @@ fn word_grid(compute: &Compute, words: u32) -> Result<[u32; 3], VulkanError> {
         });
     }
     Ok([x, y, 1])
-}
-
-fn pad_to_word(data: &[u8]) -> Vec<u8> {
-    let mut data = data.to_vec();
-    let aligned = (data.len() + 3) & !3;
-    data.resize(aligned.max(4), 0);
-    data
 }
 
 fn clamp_u8(value: i32) -> u8 {
@@ -572,7 +616,7 @@ mod tests {
         let limit = compute.info().max_workgroups_per_dimension;
         let grid = word_grid(&compute, 1).expect("grid");
         assert_eq!(grid, [1, 1, 1]);
-        let grid = word_grid(&compute, limit + 1).expect("grid");
+        let grid = word_grid(&compute, limit * WORKGROUP_1D + 1).expect("grid");
         assert_eq!(grid[0], limit);
         assert_eq!(grid[1], 2);
     }

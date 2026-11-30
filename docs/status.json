@@ -8,7 +8,7 @@
     { "name": "rustmpeg-audio", "percent": 95 },
     { "name": "rustmpeg-image", "percent": 98 },
     { "name": "rustmpeg-video", "percent": 55 },
-    { "name": "rustmpeg-vulkan", "percent": 35 },
+    { "name": "rustmpeg-vulkan", "percent": 75 },
     { "name": "rustmpeg-cli", "percent": 70 }
   ]
 }

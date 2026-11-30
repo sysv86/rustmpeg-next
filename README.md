@@ -41,7 +41,7 @@ Nightly is pinned in `rust-toolchain.toml` (`std::simd`). More commands:
 | Audio | Opus (SILK + CELT + Hybrid + Multistream + CELT/SILK encoders), FLAC, LPCM, LC3/LC3plus, IAMF/OAR | stable across all 6 audio components ([verified scopes](docs/AUDIO-STATUS.md)) |
 | Image | JPEG XL (`JxlDecoder` + `JxlEncoder`), OpenEXR (`ExrDecoder` + `ExrEncoder`, 13 codecs incl. HTJ2K256/HTJ2K32), `moxcms` | stable ([JXL](docs/JXL.md), [OpenEXR](docs/OPENEXR.md)) |
 | Transport | — | planned |
-| GPU | Vulkan Compute, opt-in, bit-exact vs CPU | partial |
+| GPU | Vulkan Compute (`wgpu`/`naga`, pooled VRAM pipeline: RGBA/I420, bilinear/bicubic scale, HDR10 PQ→SDR tone map, AV2 deblock, SSE/SAD metrics, calibrated scheduler) | beta (verified bit-exact, 1.8x–20x measured GPU speedup) |
 
 ## Status
 
@@ -69,5 +69,5 @@ Brotli dictionary data (BSD-3-Clause, JPEG XL), RFC 6716 Appendix A / `libopus`
 OpenAPV test vector (BSD-3-Clause). See [`THIRD_PARTY.md`](THIRD_PARTY.md) and
 [`NOTICE`](NOTICE).
 
-<p align="center"><sub><!-- STATS:START -->Rust lines: 219,210 · workspace completion: 70% · unsafe: 0 · source tokens: ~2,062,643 (chars/4)<!-- STATS:END --></sub></p>
+<p align="center"><sub><!-- STATS:START -->Rust lines: 221,220 · workspace completion: 76% · unsafe: 0 · source tokens: ~2,080,020 (chars/4)<!-- STATS:END --></sub></p>
 

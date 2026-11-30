@@ -27,14 +27,128 @@ jobs:
           fetch-depth: 0
       - name: Update README footer
         run: python3 scripts/readme_stats.py
-      - name: Commit if changed
+      - name: Refresh stats commit without cluttering history
         run: |
           if git diff --quiet -- README.md; then
             echo "README stats unchanged"
             exit 0
           fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md
-          git commit -m "docs: refresh README stats [skip ci]"
-          git push
+
+          cp README.md /tmp/README.generated.md
+          git checkout -- README.md
+
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          COMMIT_MSG = "docs: refresh README stats [skip ci]"
+
+          def run(*args: str, check: bool = True, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+              return subprocess.run(
+                  args,
+                  text=True,
+                  capture_output=True,
+                  check=check,
+                  env=env,
+              )
+
+          def is_stats_subject(subject: str) -> bool:
+              lowered = subject.strip().lower()
+              return (
+                  lowered.startswith("docs: refresh readme stats")
+                  or lowered.startswith("update readme stats")
+              )
+
+          def is_readme_only(sha: str) -> bool:
+              files = [
+                  line.strip()
+                  for line in run("git", "diff-tree", "--no-commit-id", "--name-only", "-r", sha).stdout.splitlines()
+                  if line.strip()
+              ]
+              return files == ["README.md"]
+
+          # Walk linear first-parent history from HEAD until a merge commit (or 200 commits)
+          # and collect only previous stats commits that touched exclusively README.md.
+          log_out = run("git", "log", "--first-parent", "-n", "200", "--format=%H%x09%P%x09%s").stdout
+          stats_commits: list[str] = []
+          for line in log_out.splitlines():
+              parts = line.split("\t", 2)
+              if len(parts) != 3:
+                  continue
+              sha, parents, subject = parts
+              if len(parents.split()) > 1:
+                  # Stop at merge boundary so we never rewrite merge topology.
+                  break
+              if is_stats_subject(subject) and is_readme_only(sha):
+                  stats_commits.append(sha)
+
+          rewrote_history = False
+          if stats_commits:
+              head_sha = run("git", "rev-parse", "HEAD").stdout.strip()
+              if len(stats_commits) == 1 and stats_commits[0] == head_sha:
+                  # Fast path: only HEAD is a stats commit -> amend it in place.
+                  Path("README.md").write_bytes(Path("/tmp/README.generated.md").read_bytes())
+                  run("git", "add", "README.md")
+                  run("git", "commit", "--amend", "-m", COMMIT_MSG)
+                  rewrote_history = True
+              else:
+                  # Drop all prior README-only stats commits via non-interactive rebase,
+                  # preserving every real commit untouched.
+                  oldest = stats_commits[-1]
+                  parent_res = run("git", "rev-parse", "--verify", f"{oldest}^", check=False)
+                  drop_file = Path("/tmp/drop_stats_commits.txt")
+                  drop_file.write_text("\n".join(stats_commits) + "\n")
+
+                  editor = Path("/tmp/drop_stats_editor.py")
+                  editor.write_text(
+                      "#!/usr/bin/env python3\n"
+                      "import sys\n"
+                      "from pathlib import Path\n"
+                      "drops = {line.strip() for line in Path('/tmp/drop_stats_commits.txt').read_text().splitlines() if line.strip()}\n"
+                      "todo = Path(sys.argv[1])\n"
+                      "out = []\n"
+                      "for line in todo.read_text().splitlines():\n"
+                      "    parts = line.split()\n"
+                      "    if len(parts) >= 2 and parts[0] in ('pick', 'p') and any(d.startswith(parts[1]) for d in drops):\n"
+                      "        out.append('drop ' + ' '.join(parts[1:]))\n"
+                      "    else:\n"
+                      "        out.append(line)\n"
+                      "todo.write_text('\\n'.join(out) + '\\n')\n"
+                  )
+                  editor.chmod(0o755)
+
+                  env = os.environ.copy()
+                  env["GIT_SEQUENCE_EDITOR"] = str(editor)
+                  rebase_args = ["git", "rebase", "-i"]
+                  if parent_res.returncode == 0:
+                      rebase_args.append(f"{oldest}^")
+                  else:
+                      rebase_args.append("--root")
+
+                  rebase = run(*rebase_args, check=False, env=env)
+                  if rebase.returncode == 0:
+                      rewrote_history = True
+                  else:
+                      print(f"Rebase hit a conflict while dropping old stats commits; aborting rebase safely:\n{rebase.stderr}", file=sys.stderr)
+                      run("git", "rebase", "--abort", check=False)
+
+                  Path("README.md").write_bytes(Path("/tmp/README.generated.md").read_bytes())
+                  run("git", "add", "README.md")
+                  if run("git", "diff", "--cached", "--quiet", "--", "README.md", check=False).returncode != 0:
+                      run("git", "commit", "-m", COMMIT_MSG)
+          else:
+              Path("README.md").write_bytes(Path("/tmp/README.generated.md").read_bytes())
+              run("git", "add", "README.md")
+              run("git", "commit", "-m", COMMIT_MSG)
+
+          push_args = ["git", "push"]
+          if rewrote_history:
+              push_args.append("--force-with-lease")
+          push_args.extend(["origin", "HEAD:main"])
+          run(*push_args)
+          PY

@@ -1,7 +1,11 @@
 # rustmpeg-vulkan
 
-Vulkan Compute backend for `rustmpeg-next`: WGSL kernels, bit-exact checks
-against the CPU reference, and the CPU/GPU stage scheduler.
+Vulkan Compute backend for `rustmpeg-next`: pure-Rust `wgpu`/`naga` WGSL
+compute kernels, pooled device and staging buffers, single-poll batched
+read-back, VRAM-resident multi-stage pipelines (RGBA8/I420 conversion,
+bilinear/bicubic scaling, HDR10 PQ-to-SDR BT.2390/Reinhard/ACES tone mapping,
+AV2 in-loop deblocking, tree-reduced SSE/SAD metrics), and a calibrated CPU/GPU
+stage scheduler.
 
 Part of the [rustmpeg-next](https://github.com/sysv86/rustmpeg-next) framework.
 See the repository `README.md` for status, supported formats, and build
