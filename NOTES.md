@@ -269,127 +269,11 @@ Status: **implemented (experimental, CPU)** — intra-only encoder and decoder.
 
 ## Audio
 
-Status: **partial** — FLAC full cycle, LPCM, LC3 encode/decode/PLC, and the
-Opus SILK decoder done (CELT, hybrid, and PLC pending).
-
-### FLAC
-
-- Decoder: native and Ogg FLAC; 1–8 channels, 4–32-bit, rates up to 1,048,575 Hz;
-  CONSTANT/VERBATIM/FIXED/LPC; wasted bits; partitioned Rice with escape;
-  independent/left-side/right-side/mid-side; CRC-8/CRC-16; strict limits and
-  typed errors; STREAMINFO MD5 verification; sample-accurate seeking using
-  SEEKTABLE points (or forward scanning when absent).
-- Encoder: native and Ogg FLAC; fixed-block streams; constant/verbatim/fixed/LPC
-  (orders 1–12) subframes; wasted bits; per-partition Rice parameter search with
-  4-bit and 5-bit methods plus escape; stereo decorrelation chosen per frame;
-  STREAMINFO with exact frame sizes, total samples, and MD5; SEEKTABLE emitted by
-  the buffered encoder; seekable streaming encoder back-patches STREAMINFO.
-- Verified: `flac -t` (including MD5) and raw PCM equality against libFLAC 1.5.0
-  for 8/12/16/20/24/32-bit, mono/stereo/6-channel, block sizes 192–16384, and
-  compression levels 0–8; native and Ogg outputs both decode equally with
-  `flac`/FFmpeg. On the synthetic test signal the encoder is slightly smaller
-  than `flac -5`/`-8`. Ogg demuxing is validated against a libFLAC-produced
-  fixture.
-- Not done: Ogg FLAC chained links and a leading non-FLAC (Skeleton) stream;
-  decoder resynchronisation after corruption; performance tuning.
-
-### LPCM
-
-- Implemented raw `pcm_s16le`, `pcm_s24le`, `pcm_s32le`, `pcm_f32le`,
-  `pcm_f64le` encode/decode, plus native integer ↔ normalized float conversion.
-
-### Opus
-
-- Done: TOC/config table for SILK/Hybrid/CELT; packet framing codes 0–3,
-  VBR/CBR, padding chains, 1–48 frames, 120 ms and 1275-byte limits; RFC 6716 §4.1
-  range decoder; borrowed frame views; typed errors and a 1 MiB packet cap.
-- Done: SILK decoder in `crates/rustmpeg-audio/src/opus/silk/`.
-  - Header bits: VAD flags, LBRR flag, per-frame LBRR flags; LBRR payloads are
-    parsed and skipped (FEC recovery is a later wave).
-  - Parameter decoding: frame type, gains (independent/conditional), NLSF
-    stage 1/2, stabilization, interpolation, LPC conversion with range and
-    prediction-gain limiting, pitch lag/contour, LTP coefficients, LTP scaling,
-    LCG seed, and excitation (rate level, shell blocks, LSBs, signs).
-  - Synthesis: LCG excitation reconstruction, LTP synthesis with rewhitening,
-    LPC synthesis, per-channel history, stereo prediction, MS→LR, and a
-    rational polyphase resampler to 8/12/16/24/48 kHz.
-  - Layouts: NB/MB/WB, 10/20/40/60 ms, mono/stereo.  Output is interleaved
-    signed 16-bit PCM at a fixed caller-selected rate and channel count.
-- Verified: 11 real fixtures match `ffprobe` packet sizes/counts/durations
-  (2.5/5/10/20/40/60 ms, VoIP/audio/lowdelay, mono/stereo, CBR/VBR, 8–128 kbps).
-- Verified offline against RFC 6716 test vectors 02, 03, and 04 (all SILK,
-  10/20/40/60 ms, mono and stereo, NB/MB/WB): all 3448 packet final-range
-  states match the encoder, so the bitstream layer is bit-exact.  Decoded PCM
-  stays within 0.26 dB median (p90 1.2–5.2 dB) of the reference `.dec` spectra.
-  The time-domain waveform is not bit-identical because the RFC explicitly
-  allows a non-bit-exact synthesis stage (Section 4.2.7.9); the remaining
-  difference is fixed-point rounding amplified by the LTP/LPC feedback.
-- Decoder plan: [`docs/OPUS-DECODER-PLAN.md`](docs/OPUS-DECODER-PLAN.md).
-  Waves 0–2 are complete.  Wave 3 is CELT, followed by hybrid, PLC, in-band
-  FEC recovery, multistream, and the public Ogg API.
-- Not done: CELT, hybrid, PLC, FEC recovery, multistream and self-delimiting
-  framing, public Ogg API.
-
-### LC3
-
-- Encoder and decoder: Bluetooth LC3 v1.0.1 for 7.5 ms and 10 ms frames at
-  8/16/24/32/48 kHz, mono or stereo.
-- Encoder chain: bandwidth detection, attack detection, low-delay forward MDCT,
-  SNS analysis and VQ, TNS analysis, LTPF analysis, global-gain selection,
-  quantisation, arithmetic coding with residual or LSB spectrum modes, noise
-  factor, and payload multiplexing.
-- Decoder chain: side information, arithmetic spectrum, residual and LSB modes,
-  noise filling, SNS, TNS, low-delay inverse MDCT, LTPF.
-- Packet-loss concealment (Appendix B, low complexity): `Lc3Decoder::conceal_frame`
-  sign-scrambles the retained SNS-shaped spectrum with the Appendix B.3 sequence
-  (`seed = (16831 + seed*12821) & 0xffff`, initialized to 24,607 once and never
-  reset), fades it by 1.0/0.9/0.85 per frame for loss counts below 4, 4–7, and 8
-  or more, zeroes the spectrum above `NE`, and forces the LTPF inactive. Good
-  frames restart the fade but keep the seed.
-- Decoder verified: sample-exact (within one 16-bit LSB) against liblc3 across 160
-  configurations (5 rates × 2 frame durations × mono/stereo × 8 bit rates), plus
-  fixed fixtures covering TNS, noise filling, LSB mode, and odd-byte stereo
-  splits.
-- Encoder verified: 12-configuration black-box check against liblc3 `elc3`/`dlc3`
-  (48/32/24/16/8 kHz, both frame durations, mono/stereo, 20–400-byte frames).
-  liblc3 accepts every stream; steady-state SNR is within 0.02 dB of liblc3 and
-  most frames are byte-identical. The remaining differences are the LTPF activity
-  bit (the spec-literal `gain_ltpf != 0` gate) and rare ±1 global-gain choices on
-  knife-edge frames. A 100-configuration validity sweep (900 frames each) was
-  accepted by both the in-tree and liblc3 decoders.
-- Encoder round-trip integration test: every fixture is re-encoded at its frame
-  size and decoded; output SNR is 12.5–36.4 dB against the input at the codec
-  delay (2.5 ms for 10 ms frames, 4 ms for 7.5 ms frames).
-- PLC verified against liblc3's Appendix B concealment on six configurations
-  (8/16/24/32/48 kHz, 7.5/10 ms, mono/stereo) with a loss pattern that crosses the
-  fade thresholds and returns to good frames: worst deviation is one 16-bit LSB.
-  A stereo 48 kHz fixture with eight lost frames is checked in
-  `tests/data/lc3/`; unit tests cover the seed sequence, the fade schedule, the
-  good-frame reset, and retention limited to `NE` coefficients.
-- Arithmetic-coder termination fix: a pending carry with a full final byte must
-  terminate with `0xff` (§3.3.13.6). The previous `0x00` produced rare invalid
-  streams; a dedicated regression test covers the path.
-- Not done: LC3plus, 2.5/5 ms frame durations, and multichannel (>2) streams.
-
-### IAMF / OAR
-
-- IAMF + OAR: not started (wave 3).
+Status: **stable** across all six components (`FLAC`, `LPCM`, `Bluetooth LC3`, `LC3plus`, `Opus`, `IAMF / OAR`). Authoritative scope, oracle counts, and reproduction commands are maintained in [`docs/AUDIO-STATUS.md`](docs/AUDIO-STATUS.md).
 
 ## Images
 
-Status: **implemented (JPEG XL v2 + OpenEXR v2 + `moxcms` CMS)** in `rustmpeg-image`.
-
-- JPEG XL (`crates/rustmpeg-image/src/jxl/`, see [`docs/JXL.md`](docs/JXL.md)):
-  - ISO/IEC 18181-2 container parser and writer (`jxlc`, `jxlp`, `jxll`, `Exif`, `xml `, `brob`) with architectural policy rejection of `jbrd` legacy JPEG reconstruction.
-  - ISO/IEC 18181-1 Annex B/C/D/E/F/G/H/I/J bitstream reader/writer, HybridUint, prefix histograms, 12-bit rANS decoder and encoder (`write_ans_histogram`, `encode_ans_slice`), 2D LZ77 special distances and match finder, compressed ICC stream decoding (`read_icc` / `decode_icc`) and encoding (`write_icc` / `encode_icc`), Modular engine (14 predictors, `SelfCorrecting`, 4-context adaptive `MaConfig` trees, 42 RCTs, `Palette` forward/inverse, `Squeeze` forward/inverse), VarDCT engine (27 `TransformType`s, `DequantMatrixSet`, 2D DCT/IDCT, XYB + CIE 1931 XYZ / Bradford gamut matrices for Display P3 and Rec.2020 PQ/HLG, `std::simd::f32x4` Gaborish + inverse Gaborish pre-sharpening, 3-stage EPF), and Annex J synthesis features (`Splines` centripetal Catmull-Rom + 32-point IDCT + 2D `erf`, `Noise` `XorShift128Plus` + 5x5 high-pass kernel, `Patches`, and `LfFrame`).
-  - Clean-room Apache-2.0 `JxlEncoder` (v1 & v2 `ModularLossless` and `VarDctLossy`). First stable beta for the verified feature subset; measured oracle comparisons, workspace gate results and remaining limitations are recorded in the canonical [`docs/JXL.md`](docs/JXL.md). Full conformance is not established.
-- Color management (`crates/rustmpeg-image/src/cms.rs`): pure-Rust ICCv4 and CICP transforms via `moxcms`.
-- OpenEXR (`crates/rustmpeg-image/src/exr/`, see [`docs/OPENEXR.md`](docs/OPENEXR.md)):
-  - OpenEXR v2/v3 file header and multipart header parser/writer, 29 standard attribute types + `Opaque` round-trip, `TileDesc` (`OneLevel`, `MipmapLevels`, `RipmapLevels`, `RoundDown`, `RoundUp`), and normative header/window/channel/multipart validation.
-  - 11 codecs (`None`, `Rle`, `Zips`, `Zip`, `Piz` 16-bit LUT + 2D Haar wavelet `wenc14`/`wdec14`/`wenc16`/`wdec16` + 58-bit canonical `Huf`, `Pxr24`, `B44`, `B44a`, `Dwaa` and `Dwab` v0/v1/v2 with closed-form perceptual LUTs + 8x8 DCT/IDCT + BT.709 CSC, and `Zstd` 24-byte `zstd-exr` container + 2/4-byte channel sorting + row delta + Blosc byte shuffle + pure-Rust RFC 8878 Zstandard frame decoder/encoder) plus self-contained RFC 1950/1951 `zlib`/`DEFLATE` with dynamic/fixed/stored block selection.
-  - Single-part and multi-part flat scanline, flat tiled, deep scanline (`deepscanline`), and deep tiled (`deeptile`) decoder (`ExrDecoder`) and encoder (`ExrEncoder`), Luminance/Chroma (`Y` + `RY` + `BY`) subsampled reconstruction/encoding, `displayWindow` vs `dataWindow` framing (`to_display_video_frame`), and automatic `generate_mipmaps()` / `generate_ripmaps()` pyramid generation.
-  - Oracle verification against the official OpenEXR 3.5.2 tools and the `openexr-kit` conformance corpus is recorded in [`docs/OPENEXR.md`](docs/OPENEXR.md) §3.
-  - Provenance: not clean-room. The container/chunk layout, validation limits, DWA classification rules and perceptual tables, DCT constants, B44 conversions, PIZ/Huffman conventions, and Zstd-EXR container are derived in part from OpenEXR 3.5.2 `OpenEXRCore` (BSD-3-Clause). Affected files carry `Apache-2.0 AND BSD-3-Clause`; `deflate.rs` remains independent RFC 1950/1951 code. See [`THIRD_PARTY.md`](THIRD_PARTY.md).
+Status: **stable** across JPEG XL (`JxlDecoder` + `JxlEncoder`), OpenEXR (`ExrDecoder` + `ExrEncoder`, 13 codecs including clean-room ITU-T T.814 `HTJ2K256`/`HTJ2K32`), and `moxcms` CMS. Authoritative scopes and oracle verification are maintained in [`docs/JXL.md`](docs/JXL.md) and [`docs/OPENEXR.md`](docs/OPENEXR.md).
 
 ## Containers and transport
 
@@ -583,21 +467,7 @@ codec in the matrix.
 
 ## License audit
 
-Status: **clean** (2026-10-27).
-
-- 137 cargo packages and 161 Rust source files audited; all permissive, no
-  GPL/LGPL/AGPL/MPL/SSPL/BUSL/CDLA.
-- One OpenAPV APV conformance vector (`qp_F.apv`) is committed as test data under
-  BSD-3-Clause and attributed in `THIRD_PARTY.md` and `NOTICE`.
-- `quinn` removed: it pulled `ring` (C/assembly) and `webpki-root-certs`
-  (CDLA-Permissive-2.0). No dependency build script compiles C/C++/assembly now.
-- SPDX headers added to every Rust source file. VVC files with VTM-derived
-  algorithms/tables record `Apache-2.0 AND BSD-3-Clause`; AV2 files with
-  dav2d-derived conformance data record `Apache-2.0 AND BSD-2-Clause`;
-  `rustmpeg-video` declares the combined package expression.
-- Audit script: `python3 scripts/check-licenses.py`.
-- Policy: `LICENSING.md`; audit report: `docs/LICENSE-AUDIT.md`; third-party
-  notices: `THIRD_PARTY.md`.
+Policy is in [`LICENSING.md`](LICENSING.md), full third-party attributions in [`THIRD_PARTY.md`](THIRD_PARTY.md), and automated verification via `python3 scripts/check-licenses.py`.
 
 ## Verification tools available locally
 

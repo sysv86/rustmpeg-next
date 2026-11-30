@@ -1,36 +1,34 @@
 # rustmpeg-audio
 
-Audio codecs and PCM handling for `rustmpeg-next`: Opus, FLAC, LPCM, LC3/LC3plus, and IAMF lossless,
-plus a deterministic procedural synthesiser for test material.
+Pure-Rust audio codecs, spatial rendering, and PCM handling for `rustmpeg-next`:
+**Opus**, **FLAC**, **LPCM**, **Bluetooth LC3**, **LC3plus**, and **IAMF / OAR**,
+plus a deterministic procedural synthesiser (`synth`) for test material.
 
 Part of the [rustmpeg-next](https://github.com/sysv86/rustmpeg-next) framework.
-See the repository `README.md` for status, supported formats, and build
-instructions.
+See the repository [`README.md`](../../README.md) for workspace build commands
+and [`docs/AUDIO-STATUS.md`](../../docs/AUDIO-STATUS.md) for the full feature
+matrix, verified scopes, and external oracle commands across all six components.
 
-The [audio verification status](../../docs/AUDIO-STATUS.md) records the measured
-stable-beta scopes for FLAC, LPCM and Bluetooth LC3, reproducible oracle tests,
-and the remaining Opus, LC3plus and IAMF/OAR work.
+## Components
 
-## FLAC
-
-Native and Ogg FLAC encode and decode are implemented: STREAMINFO with the
-unencoded-audio MD5, an optional SEEKTABLE, stereo decorrelation selected per
-frame, wasted-bit removal, fixed and LPC subframes, partitioned Rice residuals,
-seeking, and 4- to 32-bit samples in 1 to 8 channels.
-
-The encoder is verified with the reference `flac` decoder (`flac -t` plus
-decode-to-raw byte equality) and compared against `flac -8` on a small corpus.
-Encoder status, the measured sizes, and the features that are still missing
-(Vorbis comments and other metadata writers, exhaustive model search, variable
-block size, Ogg streaming) are recorded in
-[`docs/FLAC-ENCODER.md`](../../docs/FLAC-ENCODER.md).
+- **FLAC** — native and single-stream Ogg FLAC encoder/decoder (4–32 bit, 1–8 ch,
+  STREAMINFO with MD5, SEEKTABLE, `VORBIS_COMMENT`, `PADDING`, sample-accurate
+  seeking).
+- **LPCM** — all 10 interleaved integer and IEEE 754 float LE/BE formats (1–8 ch).
+- **Bluetooth LC3** — 7.5/10 ms, 8–48 kHz, 1–8 ch, 16/24/32-bit PCM, Appendix B PLC.
+- **LC3plus** — 2.5/5 ms normal and 2.5/5/10 ms 48/96 kHz High-Resolution
+  encoder/decoder, 1–8 ch, 16/24/32-bit PCM, PLC.
+- **Opus** — unified `OpusDecoder` (SILK + CELT + Hybrid + redundancy + PLC),
+  `OpusMultistreamDecoder` (RFC 7845), `CeltEncoder` (48 kHz), and `SilkNbEncoder`.
+- **IAMF / OAR** — `IamfDecoder` (LPCM/FLAC/Opus, scalable channel layouts,
+  Ambisonics FOA/HOA channel & projection modes, Mix Presentations, Parameter
+  Blocks) and `OarRenderer` (BS.2051 / SN3D).
 
 ## Procedural synthesis
 
-`rustmpeg_audio::synth` renders a seed into a short stereo clip. Every parameter
-is derived from the seed: root note and scale, chord, tempo, envelopes,
-modulation depth, noise colour, and stereo placement. The families are `pad`,
-`pluck`, `percussion`, `glitch`, `ambient`, `sweep`, and `chord`.
+`rustmpeg_audio::synth` renders a deterministic seed into a short stereo clip
+across seven families (`pad`, `pluck`, `percussion`, `glitch`, `ambient`,
+`sweep`, `chord`):
 
 ```rust
 use rustmpeg_audio::synth::{Family, SynthConfig, render};
@@ -48,26 +46,9 @@ std::fs::write("pad.wav", output.wav_bytes())?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The example writes FLAC directly through the existing encoder, with optional
-WAV and interleaved PCM output:
-
 ```bash
 cargo run -p rustmpeg-audio --release --example flac_generate -- out.flac \
     --seed 12345 --family pad --duration 4 --rate 48000 --bits 16 \
     --wav out.wav --pcm out.pcm
-
-# A random seed is printed so the clip can be reproduced.
-cargo run -p rustmpeg-audio --release --example flac_generate -- out.flac --seed random
-
 cargo run -p rustmpeg-audio --release --example flac_generate -- --list-families
 ```
-
-`--family auto` (the default) picks a family from the seed. Rendering is
-deterministic for a fixed seed, family, sample rate, bit depth, and duration.
-
-A local diversity experiment compares 32 seed-driven clips with FFmpeg `sine`,
-`anoisesrc`, and `aevalsrc` corpora. It records the metric definitions, the
-exact commands, and the honest conclusion that hand-varied FFmpeg parameters can
-match the pairwise feature spread while the seed-driven generator guarantees
-reproducible, distinct clips. See
-[`docs/benchmarks/AUDIO_DIVERSITY.md`](../../docs/benchmarks/AUDIO_DIVERSITY.md).

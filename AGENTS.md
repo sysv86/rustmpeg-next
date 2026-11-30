@@ -289,7 +289,6 @@ conflict instead of proceeding.
 - [`Licenses/`](Licenses/) — full license texts (Apache-2.0, BSD-2-Clause,
   BSD-3-Clause) plus the component-to-license map. A convenience mirror only:
   the root files above stay canonical.
-- [`docs/LICENSE-AUDIT.md`](docs/LICENSE-AUDIT.md) — latest audit result.
 - [`scripts/check-licenses.py`](scripts/check-licenses.py) — repeatable audit.
 - `Cargo.toml` files — `license = "Apache-2.0"` at the workspace root and on
   original-only crates; `rustmpeg-audio` and `rustmpeg-image` declare

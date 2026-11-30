@@ -161,12 +161,13 @@ duplicate alpha planes and timecode presence are rejected. Finite binary32
 values, including signed zero, subnormals and extended-range samples, are supported.
 
 The stable beta designation applies only to the verified feature subset. It is
-not a claim of full ISO/IEC 18181 conformance. Remaining
-limits include nonconstant effective extra-channel upsampling factors above 8,
-encoding subsampled extra planes or rendered spot-color planes, VarDCT encoding
-of associated alpha, near-lossless encoding with explicit extra planes,
-nonfinite input samples, and unsupported extra-channel
-sample formats. Constant finite extra planes with cumulative factors 16, 32
+not a claim of full ISO/IEC 18181 conformance. VarDCT associated-alpha encoding, near-lossless Modular encoding with integer
+explicit extra planes, unrendered spot-color extra-plane encoding, and VarDCT
+lossy encoding/decoding of `Uint32(17..=31)` are supported.
+Remaining limits include nonconstant effective extra-channel upsampling factors
+above 8, encoding subsampled extra planes, near-lossless encoding with floating
+extra planes, nonfinite input samples, and unsupported extra-channel sample
+formats. Constant finite extra planes with cumulative factors 16, 32
 and 64 have internal regular-frame coverage but failed external oracle decoding;
 interoperability is not established, and these experimental factors are outside
 the stable beta scope. LF frames with cumulative factors above 8

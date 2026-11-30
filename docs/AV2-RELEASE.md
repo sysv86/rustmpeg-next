@@ -298,7 +298,7 @@ The reduced in-tree `find_mv_stack` was replaced with the full AV2 v1.0.0
 candidates, sorting/truncation, `WarpParamStack`, per-4x4 `Mvs`/`SubMvs`), and
 the encoder now emits `LOCALWARP` and `EXTENDWARP` in addition to `WARPMV` and
 `WARP_NEWMV`/`DELTAWARP`. See
-[`docs/av2/UNIT8_ENCODER.md`](av2/UNIT8_ENCODER.md) §"2026-11-11 update".
+`UNIT8_ENCODER.md` (archived unit log) §"2026-11-11 update".
 
 | Command | Result |
 | :-- | :-- |
@@ -319,7 +319,7 @@ recorded as a blocker rather than a pass.
 ## Stock AVM streams
 
 The flag sets are the recorded ones in
-[`docs/av2/UNIT8_DECODER.md`](av2/UNIT8_DECODER.md) §"AVM attempt" (the
+`UNIT8_DECODER.md` (archived unit log) §"AVM attempt" (the
 87-flag tool-disable list), plus `--reduced-tx-type-set=2
 --reduced-tx-part-set=1` for intra/segmentation, `--enable-warped-motion=1
 --enable-warp-delta=1` for warp, the recorded `--aq-mode=3` command for
@@ -334,7 +334,7 @@ segmentation, and `--film-grain-test=1` for grain.
 
 The key-frame 1-LSB difference on the multi-frame AVM streams is the same
 intra/inter reconstruction difference already recorded in
-[`docs/av2/UNIT12_DECODER.md`](av2/UNIT12_DECODER.md); it is unrelated to loop
+`UNIT12_DECODER.md` (archived unit log); it is unrelated to loop
 filters and remains with the filters disabled. The inter frames are not
 decodable because the chroma syntax desynchronises on sub-8x8 chroma and the
 chroma intra mode index lands outside the AV2 enumeration, so they are not a
@@ -421,7 +421,7 @@ Rejected with a typed error (not silent misdecoding):
 | 8. Warped motion (OBMC N/A) | DONE | `cargo test -p rustmpeg-video --test av2_warp` → pass; 17-case recorded matrix; 12-bit 3/3 exact; 21-case warp/newmv matrix 2026-11-11 (64x64/256x192 8-bit QP 20/100/140, 10/12-bit, 4:2:2/4:4:4) → 20/21 `encoder recon == our decoder == dav2d`, `LOCALWARP`/`EXTENDWARP` counts > 0 on affine content | Recorded matrix passes. Out of matrix: one 256x192 QP 20 frame-1 luma-only divergence in the 21-case re-verification; six-parameter warp deltas are not emitted; the §7.12.2.7 temporal motion-field scan is unreachable (`use_ref_frame_mvs = 0`, rejected otherwise); stock AVM inter streams are blocked by chroma syntax desync (WIP patch preserved, not shipped) |
 | 9. Transform types, lossless WHT, DPCM, inter lossless, partitions | DONE | `... av2_unit9_encoder_dav2d_byte_exact`, `... av2_unit9_decoder_dav2d_byte_exact`, `... av2_unit9_encoder_dav2d_tx_partition` → all pass; full sets 0–3; inter lossless and `SPLIT`/`HORZ`/`VERT` partitions byte-exact, counts > 0 | Recorded matrix passes. Out of matrix: intra and 4-way/5-way transform partitions and lossless palette/DIP/CfL rejected; long transform sets not emitted |
 | 10. Extended partitions + partition RDO | DONE | `... av2_extended_partitions_decoder_dav2d_byte_exact -- --ignored` → pass; 37 decoder + 7 encoder cases | Non-square luma intra is DC-only; extended search at 64x64 only; `dav2d` SIGSEGV on some 4:2:2/4:4:4 cells is skipped |
-| 11. Palette, IntraBC, ISP | DONE | 30-case screen-content matrix in [`docs/av2/UNIT11_ENCODER.md`](av2/UNIT11_ENCODER.md); `check_av2.py full` with screen tools off → 84/84 | ISP does not exist in AV2 v1.0.0; sub-pixel/global IntraBC rejected; one IntraBC block per frame; palette cache not reused |
+| 11. Palette, IntraBC, ISP | DONE | 30-case screen-content matrix in `UNIT11_ENCODER.md` (archived unit log); `check_av2.py full` with screen tools off → 84/84 | ISP does not exist in AV2 v1.0.0; sub-pixel/global IntraBC rejected; one IntraBC block per frame; palette cache not reused |
 | 12. Film grain | DONE | `... av2_film_grain_decoder_dav2d_byte_exact -- --ignored` → pass; 9 targeted rows; AVM gradient byte-exact grain on/off | `mc_identity = 1`, `show_existing_frame`, multiple model slots, and non-slot-0 reuse not covered |
 | 13. Robustness, matrix, close-out | DONE | `cargo test -p rustmpeg-video --lib av2_ -- --ignored --nocapture` → 12/12; `check_av2.py full` → 84/84; `quick` → 9/9; gates below | Unrelated VVC test flake noted above; no AV2 gap |
 

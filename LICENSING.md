@@ -47,7 +47,7 @@ libopus, libFLAC, and liblc3 are used only as external behavioral oracles for
 validation. Test fixtures are generated media data, not code, and do not inherit
 the license of the tools that produced them.
 
-The latest audit is recorded in [`docs/LICENSE-AUDIT.md`](docs/LICENSE-AUDIT.md).
+Run `python3 scripts/check-licenses.py` to audit all Cargo dependencies and Rust SPDX headers.
 
 ### Package license expression
 

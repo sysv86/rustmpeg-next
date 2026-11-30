@@ -48,4 +48,4 @@ License compliance is checked with:
 python3 scripts/check-licenses.py
 ```
 
-The latest result is recorded in [`docs/LICENSE-AUDIT.md`](../docs/LICENSE-AUDIT.md).
+Run `python3 scripts/check-licenses.py` to reproduce the full audit.

@@ -322,7 +322,9 @@ cargo run -p rustmpeg-audio --example lc3_decode -- <in.lc3> <out.pcm> [16|24]
 # Deterministic procedural audio synthesis -> FLAC
 cargo run -p rustmpeg-audio --example flac_generate -- <out.flac> [seed] [seconds]
 
-# Opus SILK narrowband encoder and vector verification helpers
+# Opus unified vector decoder, CELT 48 kHz encoder, and SILK NB encoder helpers
+cargo run -p rustmpeg-audio --release --example opus_vectors -- <in.bit> <out.s16le> 48000 2
+cargo run -p rustmpeg-audio --release --example opus_celt_encode -- <in.s16le> <out.bit> 2 960 120
 cargo run -p rustmpeg-audio --example opus_silk_encode -- <in.s16le> <out.opus>
 cargo run -p rustmpeg-audio --example opus_silk_vectors
 ```
@@ -352,8 +354,10 @@ cargo run -p rustmpeg-image --example jxl_encode -- --integer out.jxl 31
 # Probe and decode a JXL file (or synthetic test stream) into JxlImage and VideoFrame
 cargo run -p rustmpeg-image --example jxl_decode -- [--native] [--float] [--no-spot] [in.jxl] [raw_pixels] [metadata_directory] [frame_directory]
 
-# Encode and decode a synthetic 64x64 RGBA HALF image across all 11 OpenEXR v2 codecs
+# Encode and decode a synthetic 64x64 RGBA HALF image across all 13 OpenEXR codecs (incl. HTJ2K256/HTJ2K32)
 cargo run -p rustmpeg-image --example exr_encode
+# Bidirectional OpenEXR 3.5.x oracle gate (requires libOpenEXRCore + exrinfo)
+python3 scripts/check-exr-oracle.py
 ```
 
 ## Vulkan benchmark

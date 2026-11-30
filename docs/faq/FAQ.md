@@ -98,11 +98,11 @@ byte-exactly. The failure is an oracle limitation, not a stream defect.
 **Is AV2 conformant?**
 
 For superblock-aligned sizes and the configurations recorded in
-[`../av2/`](../av2/) and [`../../NOTES.md`](../../NOTES.md), the decoded output is
+[`../AV2-RELEASE.md`](../AV2-RELEASE.md) and [`../../NOTES.md`](../../NOTES.md), the decoded output is
 byte-exact against `dav2d`. Edge sizes that are not superblock-aligned are not
 `dav2d`-conformant yet, and in-loop tools are still being brought in under the
 release-unit briefs. The decoder rejects syntax outside its implemented subset, so
-do not claim full AV2 conformance. Per-tool status is in the AV2 unit documents;
+do not claim full AV2 conformance. Per-tool status is in [`../AV2-RELEASE.md`](../AV2-RELEASE.md);
 a claim without a recorded `dav2d` run is not evidence.
 
 **Which codecs are intentionally absent?**
@@ -169,9 +169,8 @@ DAV2D=$ORACLE/dav2d \
 ```
 
 Compare Y4M frame payloads, not headers. AVM is used as a second encoder oracle
-for streams the project's encoder cannot yet produce; the exact AVM flags for the
-segmentation attempt are recorded in
-[`../av2/UNIT5_DECODER.md`](../av2/UNIT5_DECODER.md).
+for streams the project's encoder cannot yet produce; see
+[`../AV2-RELEASE.md`](../AV2-RELEASE.md).
 
 **Are oracle sources allowed in the repository?**
 
