@@ -466,6 +466,181 @@ fn subpel_filter(filter: usize, extent: usize, phase: i32) -> [i8; 8] {
     MC_SUBPEL_FILTERS[filter][phase as usize - 1]
 }
 
+/// Reference/current luma frame-size ratio in Q14, §7.13.3.17.
+#[inline]
+fn reference_scale(reference: usize, current: usize) -> i64 {
+    (((reference as i64) << 14) + current as i64 / 2) / current as i64
+}
+
+/// Q10 start and step for one plane axis. The caller has already converted
+/// the motion vector to signed sixteenth-plane-sample units, including chroma
+/// subsampling (the ordinary, non-prescaled MV path in §7.13.3.17).
+#[inline]
+fn scaled_axis(origin: i32, mv_q16: i32, scale: i64) -> (i64, i64) {
+    let orig = i64::from(origin) * 16 + i64::from(mv_q16) + 8;
+    let base = orig * scale - (8 << 14);
+    let start = ((base.abs() + 128) >> 8) * base.signum() + 32;
+    let step = (scale + 8) >> 4;
+    (start, step)
+}
+
+/// Scaled translational prediction (§7.13.3.17–18), with the same plane
+/// coordinates and signed Q4 MV convention as `mc_predict_block`.
+/// `ref_size` and `cur_size` are the actual **luma frame** dimensions, even
+/// for chroma. `ref_w` and `ref_h` are the coded reference **plane** extents
+/// used for edge clipping, not the visible dimensions or allocation stride.
+/// The identical-scale case retains the existing unscaled implementation.
+#[allow(clippy::too_many_arguments)]
+pub fn mc_predict_block_scaled<BD: BitDepth>(
+    bd: BD,
+    dst: &mut [BD::Pixel],
+    dst_off: usize,
+    dst_stride: usize,
+    ref_data: &[BD::Pixel],
+    ref_stride: usize,
+    ref_w: i32,
+    ref_h: i32,
+    ref_size: (usize, usize),
+    cur_size: (usize, usize),
+    bx_px: i32,
+    by_px: i32,
+    bw: usize,
+    bh: usize,
+    mv_y_q16: i32,
+    mv_x_q16: i32,
+    filter: usize,
+) {
+    let scale_x = reference_scale(ref_size.0, cur_size.0);
+    let scale_y = reference_scale(ref_size.1, cur_size.1);
+    if scale_x == 1 << 14 && scale_y == 1 << 14 {
+        mc_predict_block(
+            bd, dst, dst_off, dst_stride, ref_data, ref_stride, ref_w, ref_h, bx_px, by_px, bw, bh,
+            mv_y_q16, mv_x_q16, filter,
+        );
+        return;
+    }
+
+    scaled_interpolate(
+        ref_data,
+        ref_stride,
+        ref_w,
+        ref_h,
+        scaled_axis(bx_px, mv_x_q16, scale_x),
+        scaled_axis(by_px, mv_y_q16, scale_y),
+        bw,
+        bh,
+        filter,
+        10,
+        |row, col, value| dst[dst_off + row * dst_stride + col] = bd.iclip_pixel(value),
+    );
+}
+
+/// Scaled compound preparation for the existing 8/10-bit Q4 blend pipeline.
+/// §7.13.3.16 specifies Q4 predictions at every depth. The legacy 12-bit
+/// blend path expects Q2 instead, so scaled 12-bit compound is deliberately
+/// rejected rather than mixing incompatible intermediate representations.
+#[allow(clippy::too_many_arguments)]
+pub fn mc_predict_block_scaled_prep<BD: BitDepth>(
+    bd: BD,
+    dst: &mut [i32],
+    ref_data: &[BD::Pixel],
+    ref_stride: usize,
+    ref_w: i32,
+    ref_h: i32,
+    ref_size: (usize, usize),
+    cur_size: (usize, usize),
+    bx_px: i32,
+    by_px: i32,
+    bw: usize,
+    bh: usize,
+    mv_y_q16: i32,
+    mv_x_q16: i32,
+    filter: usize,
+) -> Result<()> {
+    let scale_x = reference_scale(ref_size.0, cur_size.0);
+    let scale_y = reference_scale(ref_size.1, cur_size.1);
+    if scale_x == 1 << 14 && scale_y == 1 << 14 {
+        mc_predict_block_prep(
+            bd, dst, ref_data, ref_stride, ref_w, ref_h, bx_px, by_px, bw, bh, mv_y_q16, mv_x_q16,
+            filter,
+        );
+        return Ok(());
+    }
+    if bd.bitdepth() > 10 {
+        return Err(crate::av2::error::Av2Error::Unsupported(
+            "scaled 12-bit compound prediction".into(),
+        ));
+    }
+    scaled_interpolate(
+        ref_data,
+        ref_stride,
+        ref_w,
+        ref_h,
+        scaled_axis(bx_px, mv_x_q16, scale_x),
+        scaled_axis(by_px, mv_y_q16, scale_y),
+        bw,
+        bh,
+        filter,
+        6,
+        |row, col, value| dst[row * bw + col] = value,
+    );
+    Ok(())
+}
+
+/// §7.13.3.18 full-reference-area separable interpolation. Each sample has
+/// its own integer position and filter phase. The filter table is halved,
+/// so subtract one bit from the normative horizontal and vertical shifts.
+#[allow(clippy::too_many_arguments)]
+fn scaled_interpolate<P: Pixel>(
+    reference: &[P],
+    stride: usize,
+    ref_w: i32,
+    ref_h: i32,
+    (start_x, step_x): (i64, i64),
+    (start_y, step_y): (i64, i64),
+    w: usize,
+    h: usize,
+    filter: usize,
+    vertical_shift: u32,
+    mut store: impl FnMut(usize, usize, i32),
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let max_x = i64::from(ref_w - 1);
+    let max_y = i64::from(ref_h - 1);
+    let int_y = start_y >> 10;
+    let ext_h = ((((h - 1) as i64 * step_y + 1023) >> 10) + 8) as usize;
+    let mut intermediate = vec![0i32; ext_h * w];
+    for c in 0..w {
+        let p = start_x + step_x * c as i64;
+        let fx = subpel_filter(filter, w, ((p >> 6) & 15) as i32);
+        let int_x = p >> 10;
+        let xs =
+            core::array::from_fn::<_, 8, _>(|t| (int_x + t as i64 - 3).clamp(0, max_x) as usize);
+        for r in 0..ext_h {
+            let y = (int_y + r as i64 - 3).clamp(0, max_y) as usize;
+            let mut sum = 0i32;
+            for t in 0..8 {
+                sum += reference[y * stride + xs[t]].to_i32() * i32::from(fx[t]);
+            }
+            intermediate[r * w + c] = (sum + 2) >> 2;
+        }
+    }
+    for r in 0..h {
+        let p = (start_y & 1023) + step_y * r as i64;
+        let fy = subpel_filter(filter, h, ((p >> 6) & 15) as i32);
+        let offset = (p >> 10) as usize;
+        for c in 0..w {
+            let mut sum = 0i32;
+            for t in 0..8 {
+                sum += intermediate[(offset + t) * w + c] * i32::from(fy[t]);
+            }
+            store(r, c, (sum + (1 << (vertical_shift - 1))) >> vertical_shift);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn interpolate_subpel_block_q16<BD: BitDepth>(
     bd: BD,
@@ -991,6 +1166,274 @@ pub fn blend_compound_prep<BD: BitDepth>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaled_mc_coordinates_follow_signed_q10_rounding() {
+        // Non-integer, different luma ratios on each axis; signed Q4 MV
+        // already includes the chroma shift when applicable.
+        assert_eq!(scaled_axis(0, 0, reference_scale(256, 205)), (159, 1279));
+        assert_eq!(scaled_axis(0, 0, reference_scale(192, 154)), (158, 1277));
+        assert_eq!(
+            scaled_axis(0, -15, reference_scale(256, 205)),
+            (-1039, 1279)
+        );
+        assert_eq!(scaled_axis(7, -3, reference_scale(128, 205)), (4195, 639));
+        assert_eq!(scaled_axis(3, 1, reference_scale(256, 205)), (4076, 1279));
+        assert_eq!(scaled_axis(5, -1, reference_scale(192, 154)), (6462, 1277));
+        assert_eq!(scaled_axis(0, 0, reference_scale(16, 8)), (544, 2048));
+        assert_eq!(scaled_axis(0, 0, reference_scale(8, 16)), (-224, 512));
+        assert_eq!(scaled_axis(4, -3, reference_scale(8, 8)), (3936, 1024));
+    }
+
+    #[test]
+    fn scaled_mc_matches_normative_small_block_vectors() {
+        use crate::av2::pixel::BitDepth8;
+        // Independent scalar evaluation of §7.13.3.17–18 using the full
+        // 128-sum taps: asymmetric scales, signed MV, four-tap kernels,
+        // left-edge clipping, and padded coded reference samples.
+        let reference: Vec<u8> = (0..16)
+            .flat_map(|y| (0..24).map(move |x| ((19 + 13 * x + 29 * y + 5 * x * y) % 256) as u8))
+            .collect();
+        let expected = [
+            [
+                41, 44, 69, 93, 63, 67, 97, 127, 81, 86, 121, 156, 100, 106, 146, 187,
+            ],
+            [
+                43, 51, 72, 97, 63, 72, 97, 127, 81, 92, 121, 153, 100, 113, 145, 171,
+            ],
+        ];
+        let expected_prep = [
+            [
+                652, 711, 1104, 1494, 1000, 1072, 1554, 2031, 1297, 1381, 1937, 2503, 1602, 1696,
+                2330, 2993,
+            ],
+            [
+                688, 817, 1147, 1550, 1000, 1154, 1549, 2030, 1297, 1475, 1931, 2449, 1602, 1804,
+                2324, 2738,
+            ],
+        ];
+        for filter in 0..3 {
+            let mut dst = [255u8; 6 * 6];
+            let mut prep = [0i32; 16];
+            mc_predict_block_scaled(
+                BitDepth8,
+                &mut dst,
+                7,
+                6,
+                &reference,
+                24,
+                24,
+                16,
+                (17, 13),
+                (12, 20),
+                0,
+                1,
+                4,
+                4,
+                9,
+                -15,
+                filter,
+            );
+            mc_predict_block_scaled_prep(
+                BitDepth8,
+                &mut prep,
+                &reference,
+                24,
+                24,
+                16,
+                (17, 13),
+                (12, 20),
+                0,
+                1,
+                4,
+                4,
+                9,
+                -15,
+                filter,
+            )
+            .unwrap();
+            let actual: Vec<u8> = (1..5)
+                .flat_map(|y| dst[y * 6 + 1..y * 6 + 5].iter().copied())
+                .collect();
+            assert_eq!(actual, expected[usize::from(filter == 1)]);
+            assert_eq!(prep, expected_prep[usize::from(filter == 1)]);
+            assert_eq!(dst[0], 255);
+            assert_eq!(dst[35], 255);
+        }
+
+        // The chroma plane is half-size but its scale is still computed from
+        // the odd luma dimensions, not rounded chroma dimensions.
+        let chroma: Vec<u8> = (0..8)
+            .flat_map(|y| (0..12).map(move |x| ((19 + 13 * x + 29 * y + 5 * x * y) % 256) as u8))
+            .collect();
+        let mut dst = [0u8; 16];
+        mc_predict_block_scaled(
+            BitDepth8,
+            &mut dst,
+            0,
+            4,
+            &chroma,
+            12,
+            12,
+            8,
+            (17, 13),
+            (12, 20),
+            5,
+            4,
+            4,
+            4,
+            -3,
+            1,
+            2,
+        );
+        assert_eq!(
+            dst,
+            [
+                116, 13, 58, 78, 59, 87, 128, 151, 84, 138, 215, 238, 147, 211, 173, 207
+            ]
+        );
+    }
+
+    #[test]
+    fn scaled_mc_preserves_unscaled_output_and_high_depth_constants() {
+        use crate::av2::pixel::{BitDepth8, BitDepth16};
+        let reference: Vec<u8> = (0..256)
+            .map(|i| ((i * 31 + i / 16 * 7) % 256) as u8)
+            .collect();
+        for filter in 0..3 {
+            let mut original = [0u8; 32];
+            let mut scaled = [0u8; 32];
+            let mut original_prep = [0i32; 32];
+            let mut scaled_prep = [0i32; 32];
+            mc_predict_block(
+                BitDepth8,
+                &mut original,
+                0,
+                8,
+                &reference,
+                16,
+                16,
+                16,
+                2,
+                3,
+                8,
+                4,
+                -5,
+                7,
+                filter,
+            );
+            mc_predict_block_scaled(
+                BitDepth8,
+                &mut scaled,
+                0,
+                8,
+                &reference,
+                16,
+                16,
+                16,
+                (15, 13),
+                (15, 13),
+                2,
+                3,
+                8,
+                4,
+                -5,
+                7,
+                filter,
+            );
+            mc_predict_block_prep(
+                BitDepth8,
+                &mut original_prep,
+                &reference,
+                16,
+                16,
+                16,
+                2,
+                3,
+                8,
+                4,
+                -5,
+                7,
+                filter,
+            );
+            mc_predict_block_scaled_prep(
+                BitDepth8,
+                &mut scaled_prep,
+                &reference,
+                16,
+                16,
+                16,
+                (15, 13),
+                (15, 13),
+                2,
+                3,
+                8,
+                4,
+                -5,
+                7,
+                filter,
+            )
+            .unwrap();
+            assert_eq!(scaled, original);
+            assert_eq!(scaled_prep, original_prep);
+        }
+
+        for depth in [10, 12] {
+            let bd = BitDepth16::new(depth);
+            let value = ((1u16 << depth) - 1) - 3;
+            let reference = [value; 16 * 16];
+            let mut dst = [0u16; 8 * 8];
+            let mut prep = [0i32; 8 * 8];
+            for filter in 0..3 {
+                mc_predict_block_scaled(
+                    bd,
+                    &mut dst,
+                    0,
+                    8,
+                    &reference,
+                    16,
+                    16,
+                    16,
+                    (16, 16),
+                    (8, 32),
+                    0,
+                    12,
+                    8,
+                    8,
+                    -23,
+                    -31,
+                    filter,
+                );
+                assert_eq!(dst, [value; 64]);
+                let result = mc_predict_block_scaled_prep(
+                    bd,
+                    &mut prep,
+                    &reference,
+                    16,
+                    16,
+                    16,
+                    (16, 16),
+                    (8, 32),
+                    0,
+                    12,
+                    8,
+                    8,
+                    -23,
+                    -31,
+                    filter,
+                );
+                if depth == 10 {
+                    result.unwrap();
+                    assert_eq!(prep, [i32::from(value) * 16; 64]);
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(crate::av2::error::Av2Error::Unsupported(_))
+                    ));
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_mv_clamp_bounds() {

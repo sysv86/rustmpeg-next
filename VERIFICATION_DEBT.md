@@ -1,6 +1,64 @@
 # Verification Debt (`rustmpeg-next` H.266/VVC)
 
-## Stabilization wave 4 (2026-11-29)
+## Stabilization waves 6–7 (2026-11-30)
+
+The release-example matrix passes 188/198 cases: 86/86 AV2 and 102/112
+VVC (including the VTM-only 12-bit case). These are case counts, not unique
+streams or a full standards-conformance result. The remaining failures are
+the five-picture external RA10 and LD10 CABAC termination errors, external
+LDP10 reconstruction divergence (first different byte 98,304), the generated
+full stripe RA10 CABAC termination error, and six nonexact crop cases
+(`32_32_0`, `32_64_32`, `32_32_48`, `32_80_64`, `64_48_0`, `64_16_64`).
+Both VVC oracles agree for all ten failures. All 74 crop streams decode;
+68 are exact. The independently encoded two-picture stripe LD/LDP probes
+and IDR + POC 4 RA prefix match both oracles, but do not establish full
+multi-picture inter conformance.
+
+All 71 AV2 generator streams reproduce byte-for-byte, and the VVC generator
+produces 97 cases with exact reproduction of the 95 preceding streams and
+the retained regression pairs. The expanded deterministic robustness
+suite runs 4,402 AV2 mutations (2,156 accepted, 2,246 rejected) and 8,613
+VVC mutations (1,763 accepted, 6,850 rejected). Neither suite observes an
+abnormal exit, timeout or unexpected acceptance. VVC additionally reports
+zero empty outputs and zero unexpected reserved-NAL discard results. The
+VVC suite uses 96 seeds; the known failing full stripe RA10 is excluded,
+while its passing two-picture prefix is included. These are bounded mutation
+checks, not a security certification.
+
+Workspace formatting, all-target check, Clippy with warnings denied,
+workspace tests (1,061 passed, zero failed, 24 ignored), license audit,
+workspace release build, release-example build and diff check pass. All
+17 separately executed AV2 oracle tests pass without skips. License audit
+checks 138 packages and 247 SPDX headers. No new dependencies or unsafe
+code are introduced by these waves.
+
+Remaining unsupported tools and verification scope are tracked in the
+[VVC status](docs/vvc/STATUS.md) and [AV2 status](docs/AV2-RELEASE.md).
+Stable beta is not established for either codec.
+
+## Historical stabilization wave 5 (2026-11-30)
+
+Wave 5 resolves the single-reference CDF gradient divergence and implements
+tile CDF averaging and compound-reference neighbor counting. Resolution-changing
+8/10-bit output is independently compared picture by picture, including true
+scaled translational and compound references. Wide-angle chroma transform
+selection, lossless edge TU iteration, strict IVF validation and film-grain
+output have independent regression evidence. VVC PPS-coded implicit partition
+boundaries, reference edges, joint-tree ISP chroma and SBT implicit MTS and
+coefficient zero-out have verified fixes. Three complex VVC inter streams and
+two AV2 bidirectional pyramid probes remain failures, alongside broader VVC
+crop coverage gaps and unsupported scaled warp.
+Final workspace gates: formatting, check, Clippy with warnings denied, debug
+build, tests (1,050 passed, zero failed, 24 ignored), license audit, release
+example build and diff check pass. All 17 explicitly run AV2 oracle tests pass.
+The integrated release-example smoke matrix passes 93/96 cases (66/66 AV2,
+27/30 VVC, including one VTM-only 12-bit case). Known AV2 bidirectional
+failures and the broader VVC crop sweep are separate from this matrix.
+See the latest [VVC status](docs/vvc/STATUS.md) and
+[AV2 status](docs/AV2-RELEASE.md) for measured scope and remaining failures.
+Stable beta is not established.
+
+## Historical stabilization wave 4 (2026-11-29)
 
 The integrated smoke matrix passes 39/42 cases: all 18 AV2 cases and 21/24
 VVC cases. Complex VVC RA10/LD10/LDP10 still reject CABAC termination.

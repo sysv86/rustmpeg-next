@@ -1603,6 +1603,24 @@ pub fn derive_chroma_txtp(seed: u32, t_dim: &TxfmInfo, tx: usize) -> u32 {
     }
 }
 
+/// Derives the intra chroma kernel after directional wide-angle mode mapping
+/// (AV2 v1.0.0 §5.20.7.28–29, §5.20.8.3).
+pub fn derive_intra_chroma_txtp(mode: u8, angle_delta: i8, tx: usize) -> u32 {
+    let dim = &TXFM_DIMENSIONS[tx];
+    let mode = if is_directional_mode(mode) {
+        let angle = MODE_TO_ANGLE[mode as usize] as i32 + i32::from(angle_delta) * ANGLE_STEP;
+        wide_angle_mapping(mode, 4 * dim.w as usize, 4 * dim.h as usize, angle).0
+    } else {
+        mode
+    };
+    let modes = &crate::av2::tables::TXTP_FROM_UVMODE;
+    derive_chroma_txtp(
+        u32::from(modes[(mode as usize).min(modes.len() - 1)]),
+        dim,
+        tx,
+    )
+}
+
 /// Picks the transform kernel with the best coefficient compaction from the
 /// transform types that the block's transform set can actually signal.
 ///
@@ -1727,6 +1745,22 @@ mod tests {
         assert_eq!(wide_angle_mapping(7, 8, 4, 225), (3, 45));
         // Square blocks are unchanged.
         assert_eq!(wide_angle_mapping(3, 8, 8, 45), (3, 45));
+    }
+
+    #[test]
+    fn intra_chroma_transform_follows_wide_angle_mode() {
+        let tx = |w, h| {
+            TXFM_DIMENSIONS
+                .iter()
+                .position(|d| d.w == w && d.h == h)
+                .unwrap()
+        };
+        assert_eq!(derive_intra_chroma_txtp(3, 0, tx(2, 4)), txtp::DCT_ADST);
+        assert_eq!(derive_intra_chroma_txtp(7, 3, tx(4, 2)), txtp::DCT_DCT);
+        assert_eq!(derive_intra_chroma_txtp(8, -3, tx(2, 4)), txtp::DCT_ADST);
+        assert_eq!(derive_intra_chroma_txtp(8, 0, tx(2, 4)), txtp::ADST_DCT);
+        assert_eq!(derive_intra_chroma_txtp(3, 0, tx(2, 2)), txtp::DCT_DCT);
+        assert_eq!(derive_intra_chroma_txtp(7, 0, tx(8, 4)), txtp::DCT_DCT);
     }
 
     #[test]

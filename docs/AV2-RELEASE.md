@@ -1,6 +1,113 @@
 # AV2 release close-out (units 1–13)
 
-## Stabilization wave 4 (2026-11-29)
+## Stabilization waves 6–7 (2026-11-30)
+
+The bidirectional pyramid failures were caused by discarded frame units in
+packed IVF packets, not coefficient or compound prediction math. The
+decoder now processes all supported frame units in sequence and implements
+single-layer implicit output scheduling (§7.3.3–6, §7.21.3–6, §7.23).
+`decode_packet_frames` returns all pictures ready for display, and
+`flush_frames` drains pending output at end of stream. The legacy
+`decode_packet` API rejects packed/delayed output that it cannot represent.
+The IVF decoder and example use the new API. The two original pyramid
+streams and their repacketized variants produce 28/28 exact pictures;
+four further 8/10-bit fixed/resized and multi-keyframe probes produce 48/48
+exact pictures.
+
+Regular derived-order show-existing frame (SEF) output (§5.18.3) is
+verified for single-layer non-output inter references. Four stock AVM
+monotonic-output streams produce 28/28 exact pictures. The five additional
+stock grain-bearing streams and five independently derived active-SEF
+grain variants match AVM and dav2d in both grain modes (140/140 output
+pictures). Active variants change only two SEF headers and the associated
+IVF lengths; they are not claimed to be unmodified AVM output. Film grain
+is applied to a clone of the displayed reconstruction, not to reference
+pixels or inherited CDFs.
+
+The generator reproduces all 71 streams byte-for-byte, including the
+derived SEF cases. Regression provenance is in
+[`tests/data/av2/README.md`](../crates/rustmpeg-video/tests/data/av2/README.md).
+The differential runner compares variable-size grain fixtures using
+`--av2-resized-grain-input`.
+
+The final integrated release-example matrix passes all 86 AV2 cases against
+AVM and dav2d. All 17 separately executed oracle tests pass. A 71-seed,
+4,402-mutation robustness run yields 2,156 accepted and 2,246 rejected
+inputs, with zero abnormal exits, timeouts or unexpected header acceptances.
+These checks are bounded and do not establish full AV2 conformance.
+
+Remaining blockers: scaled warp, broader textured-chroma/inter coverage,
+the historical QP20 discrepancy, explicit-order or intra-reference SEF,
+leading SEF, TIP, restricted switch, bridge/RAS, open-loop keyframes and
+multi-frame-header/embedded-layer output ordering. The unsupported output
+variants are explicitly rejected by the current decoder. The draft 12-bit
+path is outside AV2 v1.0.0. Stable beta is not established.
+
+## Historical stabilization wave 5 (2026-11-30)
+
+The single-reference CDF context now counts only higher candidate indices
+after a lower reference has been rejected (§8.3.2). The 24-stream independent
+gradient sweep (96 pictures) matches AVM and dav2d, including the four
+previously non-exact gradient probes with reference averaging on and off.
+Tile CDF averaging (§8.2.4) uses the first power-of-two subset of up to eight
+tiles, shifts each inverse-CDF contribution before accumulation, retains the
+first tile's adaptation rate, and decays counts after the aggregate (§7.5).
+Six four-picture flat/gradient probes with one, two, four and eight tiles
+match both oracles. The multi-tile regression checks the actual signalled
+averaging mode and an inherited context after a multi-tile picture.
+
+The decoder example supports `--frames-dir` for resolution-changing streams.
+The two previously failing four-picture resize probes are exact, but do
+not select differently sized references. An additional two-picture CPU-3
+AVM gradient probe does select a 256x192 reference at 205x154: before scaled
+translation, 31,560 luma samples differed; afterwards both pictures match
+both oracles. Seven additional scaled-reference streams with nonconstant
+chroma match both oracles, including 2:1 downscaling, 1:2 upscaling and
+non-integer ratios; instrumented local runs confirm nonzero motion vectors
+on scaled chroma prediction. Independent 8/10-bit four-picture compound probes
+select mixed-size references at 2:1 scaling; all pictures match both oracles.
+Scaled warp and scaled draft-12-bit compound return Unsupported.
+
+Compound-reference CDF context now counts every normative NPosBuf neighbor
+(§8.3.2) in both encoder and decoder. Previously failing seven-picture
+one-sided compound streams now match both oracles at noninteger downscaling
+(8/10-bit), 2:1 downscaling and 1:2 upscaling. Instrumented runs confirm actual
+non-unity compound prediction: 36/36 pictures across these four streams and
+the two four-picture probes are exact. Two lag-6 bidirectional pyramid probes
+still fail coefficient decoding after the first exact picture, despite full
+external-oracle agreement. They remain blockers.
+
+Chroma intra transform selection uses the remapped wide-angle mode and actual
+angle delta (AV2 v1.0.0 §5.20.7.28–29 and §5.20.8.3). All 17 previously
+tested textured key pictures match both oracles after this correction, and
+12 corresponding two-picture streams match in full. Five second-picture
+oracle disagreements are excluded from the passing set.
+
+All sixteen independently encoded AVM film-grain parameter sets (48 pictures)
+match both external decoders with synthesis enabled and disabled; every
+picture changes when synthesis is enabled. The harness checks both modes
+with `--av2-grain-input`, including a nontrivial-grain requirement.
+
+The IVF helpers require version 0, a 32-byte header and AV02 FourCC,
+distinguish partial packet headers from clean EOF, reject truncated payloads
+and bound individual packets to 256 MiB. This resource limit is
+implementation-specific. Lossless intra TU iteration now stops at the coded
+MI extent before prediction and coefficient parsing (§5.20.7.24). The
+independent 56x40 and 72x56 lossless streams previously panicked; both now
+match AVM and dav2d. The matching encoder change preserves reconstruction
+equality. The final 34-seed, 2,108-mutation robustness run under a 512 MiB
+process limit yielded 1,142 accepted, 966 rejected, zero abnormal exits,
+zero timeouts and zero unexpected header acceptances. Acceptance is not
+proof of malformed-stream validity. This is a scoped result, not exhaustive
+fuzzing.
+
+The final release-example smoke matrix passes all 66 AV2 cases, including
+51 independently generated AVM fixtures; all 17 explicitly run ignored AV2
+oracle tests pass. AVM `e0e3aa8` and dav2d `cef3280` are the external oracles.
+The two known bidirectional pyramid failures are outside that passing matrix.
+Stable beta is not established.
+
+## Historical stabilization wave 4 (2026-11-29)
 
 Reference CDF selection and averaging (`avg_cdf_type=0`) follow AV2 v1.0.0
 §5.18.3 and §6.17.2 for the supported ordinary tile path. The decoder retains

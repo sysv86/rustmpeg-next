@@ -418,6 +418,10 @@ pub struct IvfHeader {
     pub num_frames: u32,
 }
 
+// Bound the memory consumed by a single untrusted temporal unit. This is an
+// IVF helper resource limit, not a restriction of the AV2 bitstream syntax.
+const MAX_IVF_PACKET_BYTES: usize = 256 * 1024 * 1024;
+
 /// IVF container writer for AV2 packetized bitstreams (`AV02` FourCC).
 pub struct IvfWriter<W: Write> {
     writer: W,
@@ -469,6 +473,11 @@ impl<W: Write> IvfWriter<W> {
 
     /// Writes a single temporal unit packet with its presentation timestamp (`pts`) and 12-byte IVF frame header.
     pub fn write_packet(&mut self, pts: u64, payload: &[u8]) -> Result<()> {
+        if payload.len() > MAX_IVF_PACKET_BYTES {
+            return Err(Av2Error::InvalidInput(
+                "IVF packet exceeds the 256 MiB resource limit".into(),
+            ));
+        }
         let mut frame_hdr = [0u8; 12];
         let size = payload.len() as u32;
         frame_hdr[0..4].copy_from_slice(&size.to_le_bytes());
@@ -516,8 +525,20 @@ impl<R: Read> IvfReader<R> {
                 "IVF stream does not start with DKIF magic".into(),
             ));
         }
+        let version = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let header_size = u16::from_le_bytes([hdr[6], hdr[7]]);
+        if version != 0 || header_size != 32 {
+            return Err(Av2Error::InvalidHeader(
+                "unsupported IVF version or header size".into(),
+            ));
+        }
         let mut fourcc = [0u8; 4];
         fourcc.copy_from_slice(&hdr[8..12]);
+        if &fourcc != b"AV02" {
+            return Err(Av2Error::InvalidHeader(
+                "IVF stream does not contain AV02 packets".into(),
+            ));
+        }
         let width = u16::from_le_bytes([hdr[12], hdr[13]]);
         let height = u16::from_le_bytes([hdr[14], hdr[15]]);
         let timebase_den = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
@@ -540,13 +561,21 @@ impl<R: Read> IvfReader<R> {
     /// Reads the next IVF packet, or returns `Ok(None)` at EOF.
     pub fn read_packet(&mut self) -> Result<Option<IvfPacket>> {
         let mut frame_hdr = [0u8; 12];
-        match self.reader.read_exact(&mut frame_hdr) {
+        // Only EOF before the first byte is a clean end of stream. A partially
+        // read packet header is corruption, not an end-of-stream marker.
+        match self.reader.read_exact(&mut frame_hdr[..1]) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
             Err(e) => return Err(Av2Error::IoError(e.to_string())),
         }
+        self.reader.read_exact(&mut frame_hdr[1..])?;
         let size =
             u32::from_le_bytes([frame_hdr[0], frame_hdr[1], frame_hdr[2], frame_hdr[3]]) as usize;
+        if size > MAX_IVF_PACKET_BYTES {
+            return Err(Av2Error::InvalidHeader(
+                "IVF packet exceeds the 256 MiB resource limit".into(),
+            ));
+        }
         let pts = u64::from_le_bytes([
             frame_hdr[4],
             frame_hdr[5],
@@ -557,11 +586,102 @@ impl<R: Read> IvfReader<R> {
             frame_hdr[10],
             frame_hdr[11],
         ]);
-        let mut data = vec![0u8; size];
+        // Read incrementally rather than allocating the declared size before
+        // checking that the underlying stream actually contains the payload.
+        let mut data = Vec::new();
         self.reader
-            .read_exact(&mut data)
-            .map_err(|e| Av2Error::IoError(e.to_string()))?;
+            .by_ref()
+            .take(size as u64)
+            .read_to_end(&mut data)?;
+        if data.len() != size {
+            return Err(Av2Error::InvalidHeader(
+                "truncated IVF packet payload".into(),
+            ));
+        }
         Ok(Some(IvfPacket { pts, data }))
+    }
+}
+
+#[cfg(test)]
+mod ivf_tests {
+    use super::*;
+
+    fn header() -> Vec<u8> {
+        IvfWriter::new(Vec::new(), 64, 64, 30, 1, 1).unwrap().writer
+    }
+
+    #[test]
+    fn ivf_packet_roundtrip_and_clean_eof() {
+        let mut writer = IvfWriter::new(Vec::new(), 64, 64, 30, 1, 2).unwrap();
+        writer.write_packet(7, &[1, 2, 3]).unwrap();
+        writer.write_packet(9, &[4, 5]).unwrap();
+        let mut reader = IvfReader::new(writer.writer.as_slice()).unwrap();
+        assert_eq!(
+            reader.read_packet().unwrap(),
+            Some(IvfPacket {
+                pts: 7,
+                data: vec![1, 2, 3],
+            })
+        );
+        assert_eq!(
+            reader.read_packet().unwrap(),
+            Some(IvfPacket {
+                pts: 9,
+                data: vec![4, 5],
+            })
+        );
+        assert_eq!(reader.read_packet().unwrap(), None);
+    }
+
+    #[test]
+    fn ivf_rejects_incompatible_container_headers() {
+        for (offset, replacement) in [
+            (4, [1, 0, 32, 0]),
+            (4, [0, 0, 31, 0]),
+            (4, [0, 0, 33, 0]),
+            (8, *b"AV01"),
+            (8, *b"VP90"),
+        ] {
+            let mut data = header();
+            data[offset..offset + 4].copy_from_slice(&replacement);
+            assert!(matches!(
+                IvfReader::new(data.as_slice()),
+                Err(Av2Error::InvalidHeader(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn ivf_rejects_oversized_packet_before_payload_read() {
+        let mut data = header();
+        data.extend_from_slice(&1_073_741_864u32.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&[1, 2, 3]);
+        let mut reader = IvfReader::new(data.as_slice()).unwrap();
+        assert!(matches!(
+            reader.read_packet(),
+            Err(Av2Error::InvalidHeader(_))
+        ));
+        assert_eq!(reader.reader, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn ivf_rejects_partial_header_and_payload() {
+        for len in 1..12 {
+            let mut data = header();
+            data.extend_from_slice(&[0; 12][..len]);
+            let mut reader = IvfReader::new(data.as_slice()).unwrap();
+            assert!(reader.read_packet().is_err(), "header length {len}");
+        }
+        let mut data = header();
+        data.extend_from_slice(&(MAX_IVF_PACKET_BYTES as u32).to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&[1, 2, 3]);
+        let mut reader = IvfReader::new(data.as_slice()).unwrap();
+        assert!(matches!(
+            reader.read_packet(),
+            Err(Av2Error::InvalidHeader(_))
+        ));
     }
 }
 

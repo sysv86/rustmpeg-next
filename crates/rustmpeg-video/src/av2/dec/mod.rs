@@ -44,10 +44,9 @@
 //! picture receives the normative synthesis of §7.21.7; reference frames stay
 //! clean (§7.21.1).
 //!
-//! Not yet decoded: inter-intra/local/extended warp modes, `NEWMV` residuals
-//! outside the warp path, and switchable subpel filters. Lossless (QP 0)
-//! streams are rejected because the encoder's current lossless transform path
-//! is not reference-conformant.
+//! Lossless (QP 0) intra decoding is verified for recorded geometries,
+//! including partial edge coding blocks. Scaled warped prediction and scaled
+//! compound prediction in the experimental draft 12-bit path are unsupported.
 //!
 //! The decoder mirrors the encoder bitstream exactly. For streams produced by
 //! other encoders only the syntax subset above is supported; unsupported syntax
@@ -68,7 +67,7 @@ use crate::av2::headers::{
     FilmGrainData, FrameHeader, FrameType, NUM_REF_FRAMES, ObuType, PRIMARY_REF_NONE,
     REFS_PER_FRAME, SequenceHeader,
 };
-use crate::av2::pixel::{BitDepth8, BitDepth16, Pixel};
+use crate::av2::pixel::{BitDepth, BitDepth8, BitDepth16, Pixel};
 use crate::av2::segment::SegmentMap;
 use std::sync::Arc;
 
@@ -77,6 +76,65 @@ pub(crate) struct DecodedTileGroup<'a> {
     pub fh: FrameHeader,
     pub tiles: Vec<&'a [u8]>,
     pub n_cols: usize,
+    pub obu_type: ObuType,
+}
+
+fn is_tile_group_obu(obu: ObuType) -> bool {
+    matches!(
+        obu,
+        ObuType::ClosedLoopKf
+            | ObuType::OpenLoopKf
+            | ObuType::TileGrp
+            | ObuType::LeadingTileGrp
+            | ObuType::Switch
+            | ObuType::Ras
+    )
+}
+
+fn is_frame_obu(obu: ObuType) -> bool {
+    is_tile_group_obu(obu)
+        || matches!(
+            obu,
+            ObuType::LeadingSef
+                | ObuType::Sef
+                | ObuType::LeadingTip
+                | ObuType::Tip
+                | ObuType::Bridge
+        )
+}
+
+fn starts_frame(obu: &Obu<'_>) -> bool {
+    is_frame_obu(obu.obu_type)
+        && (!is_tile_group_obu(obu.obu_type) || obu.payload.first().is_some_and(|b| b & 0x80 != 0))
+}
+
+/// §7.3.3–6: a temporal unit can carry non-output coded frame units
+/// before its coded output frame unit. Each tile-group frame begins with
+/// is_first_tile_group; continuation groups stay with that frame. Header
+/// OBUs between frames must not be applied to the preceding picture.
+fn frame_units<'a, 'b>(obus: &'a [Obu<'b>]) -> Vec<&'a [Obu<'b>]> {
+    let mut units = Vec::new();
+    let mut start = 0;
+    let mut end = None;
+    for (idx, obu) in obus.iter().enumerate() {
+        if starts_frame(obu)
+            && let Some(previous_end) = end
+        {
+            units.push(&obus[start..previous_end]);
+            start = previous_end;
+        }
+        if is_frame_obu(obu.obu_type) {
+            end = Some(idx + 1);
+        }
+    }
+    if let Some(end) = end {
+        units.push(&obus[start..end]);
+        start = end;
+    }
+    if start < obus.len() {
+        units.push(&obus[start..]);
+    }
+    units
 }
 
 /// Finds and parses the coded frame in a temporal unit.
@@ -86,12 +144,18 @@ pub(crate) fn decode_group<'a>(
     ref_info: &[RefFrameInfo; 16],
 ) -> Result<Option<DecodedTileGroup<'a>>> {
     let mut frame_fh: Option<FrameHeader> = None;
+    let mut frame_obu_type = ObuType::TileGrp;
     let mut tile_slots: Vec<Option<&'a [u8]>> = Vec::new();
     for obu in obus {
         if matches!(
             obu.obu_type,
             ObuType::ClosedLoopKf | ObuType::OpenLoopKf | ObuType::TileGrp
         ) {
+            if !tile_slots.is_empty() && tile_slots.iter().all(Option::is_some) {
+                return Err(Av2Error::Unsupported(
+                    "multiple coded frames within one temporal unit".to_string(),
+                ));
+            }
             let slice = hls::parse_tile_group_slice(seq, obu, ref_info, frame_fh.as_ref())?;
             if frame_fh.is_none() {
                 let fh = slice.fh.ok_or_else(|| {
@@ -103,6 +167,7 @@ pub(crate) fn decode_group<'a>(
                     (fh.tiling.t.cols.max(1) as usize) * (fh.tiling.t.rows.max(1) as usize);
                 tile_slots = vec![None; n_tiles];
                 frame_fh = Some(fh);
+                frame_obu_type = obu.obu_type;
             }
             for (offset, payload) in slice.tiles.into_iter().enumerate() {
                 let idx = slice.tg_start + offset;
@@ -112,11 +177,25 @@ pub(crate) fn decode_group<'a>(
                         tile_slots.len()
                     )));
                 }
-                tile_slots[idx] = Some(payload);
+                if tile_slots[idx].replace(payload).is_some() {
+                    return Err(Av2Error::BitstreamError(format!(
+                        "duplicate tile {idx} in temporal unit"
+                    )));
+                }
             }
-            if tile_slots.iter().all(Option::is_some) {
-                break;
+        } else if obu.obu_type == ObuType::Sef {
+            if frame_fh.is_some() {
+                return Err(Av2Error::BitstreamError(
+                    "SEF shares a coded frame unit".to_string(),
+                ));
             }
+            frame_fh = Some(hls::parse_sef(seq, obu, ref_info)?);
+            frame_obu_type = ObuType::Sef;
+        } else if is_frame_obu(obu.obu_type) {
+            return Err(Av2Error::Unsupported(format!(
+                "frame OBU type {:?}",
+                obu.obu_type
+            )));
         }
     }
     let Some(fh) = frame_fh else {
@@ -132,7 +211,12 @@ pub(crate) fn decode_group<'a>(
         })
         .collect::<Result<Vec<_>>>()?;
     let n_cols = fh.tiling.t.cols.max(1) as usize;
-    Ok(Some(DecodedTileGroup { fh, tiles, n_cols }))
+    Ok(Some(DecodedTileGroup {
+        fh,
+        tiles,
+        n_cols,
+        obu_type: frame_obu_type,
+    }))
 }
 
 /// One decoded frame with its timing and coding metadata.
@@ -146,6 +230,14 @@ pub struct DecodedFrame<P: Pixel> {
     pub poc: u8,
     /// Frame-level base quantizer index.
     pub qidx: u16,
+}
+
+/// One implicit-output picture, potentially shared by several reference slots.
+struct PendingOutput<P: Pixel> {
+    frame: DecodedFrame<P>,
+    order: i32,
+    id: u64,
+    slots: u16,
 }
 
 /// Stateful AV2 decoder for pixel type `P`.
@@ -163,6 +255,7 @@ pub struct Decoder<P: Pixel> {
     /// Whether output-side film grain synthesis is applied (§7.21.1).
     apply_grain: bool,
     frames_decoded: u64,
+    pending_output: Vec<PendingOutput<P>>,
 }
 
 impl<P: Pixel> Default for Decoder<P> {
@@ -183,6 +276,7 @@ impl<P: Pixel> Decoder<P> {
             grain_models: [None; 8],
             apply_grain: true,
             frames_decoded: 0,
+            pending_output: Vec::new(),
         }
     }
 
@@ -248,6 +342,198 @@ impl<P: Pixel> Decoder<P> {
         self.seq.as_ref()
     }
 
+    /// Flushes all remaining implicit output pictures in display order at
+    /// end of stream (§7.21.5). Calling this again returns an empty vector.
+    pub fn flush_frames(&mut self) -> Vec<DecodedFrame<P>> {
+        // The <= comparison in §7.21.5 selects the highest eligible slot
+        // when equal output hints occur (aliases are still output only once).
+        self.pending_output
+            .sort_by_key(|p| (p.order, p.slots.leading_zeros()));
+        self.pending_output.drain(..).map(|p| p.frame).collect()
+    }
+
+    fn output_pending_where(
+        &mut self,
+        mut eligible: impl FnMut(&PendingOutput<P>) -> bool,
+        out: &mut Vec<DecodedFrame<P>>,
+    ) -> bool {
+        let Some((idx, _)) = self
+            .pending_output
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| eligible(p))
+            .min_by_key(|(_, p)| (p.order, p.slots.trailing_zeros()))
+        else {
+            return false;
+        };
+        // A pending picture is a unique decoded frame, not a reference slot.
+        // Removing it also removes all aliases from output eligibility.
+        out.push(self.pending_output.swap_remove(idx).frame);
+        true
+    }
+
+    fn output_lower(&mut self, order: i32, out: &mut Vec<DecodedFrame<P>>) {
+        while self.output_pending_where(|p| p.order < order, out) {}
+    }
+
+    fn output_successive(&mut self, order: i32, out: &mut Vec<DecodedFrame<P>>) {
+        // §7.21.3–4: stop at the first missing successive order hint.
+        for k in 1..=NUM_REF_FRAMES as i32 {
+            let Some(target) = order.checked_add(k) else {
+                break;
+            };
+            if !self.output_pending_where(|p| p.order == target, out) {
+                break;
+            }
+            while self.output_pending_where(|p| p.order == target, out) {}
+        }
+    }
+
+    fn schedule_output(
+        &mut self,
+        frame: DecodedFrame<P>,
+        fh: &FrameHeader,
+        obu_type: ObuType,
+        out: &mut Vec<DecodedFrame<P>>,
+    ) {
+        // §5.18.2: a closed-loop random access point starts a new CVS.
+        if obu_type == ObuType::ClosedLoopKf {
+            out.extend(self.flush_frames());
+        }
+        // The public packet path rejects embedded-layer and restricted-switch
+        // frames. For this single-layer subset §7.21.6 output_ordering is the
+        // full reconstructed OrderHint, not its signalled low bits.
+        let order = fh.display_order_hint;
+        let id = self.frames_decoded;
+        let mut current = Some(frame);
+        // §7.23: output eligible references before overwriting their slots.
+        // New implicit pictures become eligible as their slots are refreshed.
+        for slot in 0..NUM_REF_FRAMES {
+            let bit = 1u16 << slot;
+            if fh.refresh_frame_flags & bit == 0 {
+                continue;
+            }
+            if let Some(old) = self.pending_output.iter().find(|p| p.slots & bit != 0) {
+                let old_order = old.order;
+                let old_id = old.id;
+                self.output_lower(old_order, out);
+                self.output_pending_where(|p| p.id == old_id, out);
+                self.output_successive(old_order, out);
+            }
+            if fh.show_implicit != 0 {
+                if let Some(frame) = current.take() {
+                    self.pending_output.push(PendingOutput {
+                        frame,
+                        order,
+                        id,
+                        slots: bit,
+                    });
+                } else if fh.frame_type != FrameType::Key
+                    && let Some(pending) = self.pending_output.iter_mut().find(|p| p.id == id)
+                {
+                    // The picture may already have been output during an
+                    // earlier slot refresh; do not make it eligible again.
+                    pending.slots |= bit;
+                }
+            }
+        }
+        if fh.show_immediate != 0 {
+            self.output_lower(order, out);
+            if let Some(frame) = current {
+                out.push(frame);
+            }
+            self.output_successive(order, out);
+        }
+    }
+
+    fn decode_packet_impl<BD: BitDepth<Pixel = P>>(
+        &mut self,
+        data: &[u8],
+        single: bool,
+        bit_depth: impl Fn(&SequenceHeader) -> Result<BD>,
+    ) -> Result<Vec<DecodedFrame<P>>> {
+        let obus = hls::split_obus(data)?;
+        let units = obus.split(|obu| obu.obu_type == ObuType::Td);
+        if single {
+            // Reject multiple frame-bearing temporal units before decoding
+            // anything. The legacy Option API cannot return all their output.
+            let coded_units = obus.iter().filter(|obu| starts_frame(obu)).count();
+            if coded_units > 1 || !self.pending_output.is_empty() {
+                return Err(Av2Error::Unsupported(
+                    "multiple or delayed output pictures require decode_packet_frames".to_string(),
+                ));
+            }
+        }
+        let mut out = Vec::new();
+        for temporal_unit in units {
+            let mut had_output_unit = false;
+            let mut had_frame = false;
+            for unit in frame_units(temporal_unit) {
+                self.update_headers(unit)?;
+                let seq = self.seq.clone().ok_or_else(|| {
+                    Av2Error::BitstreamError("frame before sequence header".to_string())
+                })?;
+                let Some(group) = decode_group(&seq, unit, &self.ref_info)? else {
+                    continue;
+                };
+                let fh = &group.fh;
+                if had_output_unit || (had_frame && group.obu_type == ObuType::ClosedLoopKf) {
+                    return Err(Av2Error::BitstreamError(
+                        "coded frame after output frame unit or noninitial closed-loop keyframe"
+                            .to_string(),
+                    ));
+                }
+                if group.obu_type == ObuType::OpenLoopKf || seq.max_mlayer_id != 0 {
+                    return Err(Av2Error::Unsupported(
+                        "open-loop keyframe or embedded-layer output ordering".to_string(),
+                    ));
+                }
+                if single && fh.show_immediate == 0 {
+                    return Err(Av2Error::Unsupported(
+                        "non-immediate output requires decode_packet_frames".to_string(),
+                    ));
+                }
+                if fh.show_immediate == 0 && fh.refresh_frame_flags == 0 {
+                    return Err(Av2Error::BitstreamError(
+                        "non-immediate frame has no reference refresh slots".to_string(),
+                    ));
+                }
+                let bd = bit_depth(&seq)?;
+                if fh.show_existing_frame != 0 {
+                    self.output_existing_frame(fh, &mut out)?;
+                    had_frame = true;
+                    had_output_unit = true;
+                    continue;
+                }
+                let grain = self.frame_grain(fh)?;
+                let prev_segmap = self.previous_segment_map(fh);
+                let (rec, seg_map, ccso_map, cdf) = frame::decode_frame_with_context(
+                    bd,
+                    &seq,
+                    fh,
+                    &group.tiles,
+                    &self.dpb,
+                    group.n_cols,
+                    prev_segmap,
+                    (
+                        self.previous_cdf(fh),
+                        self.reference_cdf(fh, fh.secondary_ref_frame),
+                    ),
+                )?;
+                let frame = self.finish_frame(rec, grain, fh, seg_map, ccso_map, cdf);
+                self.schedule_output(frame, fh, group.obu_type, &mut out);
+                had_frame = true;
+                had_output_unit = fh.show_immediate != 0 || fh.show_implicit != 0;
+            }
+        }
+        if self.seq.is_none() {
+            return Err(Av2Error::BitstreamError(
+                "frame before sequence header".to_string(),
+            ));
+        }
+        Ok(out)
+    }
+
     fn previous_segment_map(&self, fh: &FrameHeader) -> Option<&SegmentMap> {
         if fh.segmentation.enabled == 0
             || fh.primary_ref_frame == PRIMARY_REF_NONE
@@ -262,6 +548,64 @@ impl<P: Pixel> Decoder<P> {
         self.seg_maps
             .get(slot as usize)
             .and_then(|map| map.as_ref())
+    }
+
+    /// §7.21.1 and §7.21.6: a derived-order SEF emits the stored
+    /// reconstruction, without decoding tiles or refreshing reference state.
+    fn output_existing_frame(
+        &mut self,
+        fh: &FrameHeader,
+        out: &mut Vec<DecodedFrame<P>>,
+    ) -> Result<()> {
+        let slot = usize::try_from(fh.existing_frame_idx)
+            .map_err(|_| Av2Error::BitstreamError("negative SEF reference slot".to_string()))?;
+        let info = self
+            .ref_info
+            .get(slot)
+            .copied()
+            .filter(|r| r.present)
+            .ok_or_else(|| {
+                Av2Error::BitstreamError("SEF references an unavailable frame".to_string())
+            })?;
+        // Do not use ReferenceDpb::get_slot: its fallback would substitute a
+        // different reference on a missing slot.
+        let rec = self
+            .dpb
+            .slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                Av2Error::BitstreamError("SEF reference reconstruction is absent".to_string())
+            })?;
+        // §5.18.3 saves the derived-order SEF's grain configuration before
+        // output. Resolve that configuration now, and synthesize only on an
+        // output copy, never on the reference reconstruction.
+        let grain = self.frame_grain(fh)?;
+        let frame = DecodedFrame {
+            frame: match grain {
+                Some((data, seed)) if self.apply_grain => {
+                    let mut picture = rec.as_ref().clone();
+                    crate::av2::filmgrain::apply_film_grain(&mut picture, &data, seed);
+                    picture.to_raw()
+                }
+                _ => rec.to_raw(),
+            },
+            frame_type: fh.frame_type,
+            poc: fh.frame_offset,
+            qidx: info.qidx,
+        };
+        self.output_lower(fh.display_order_hint, out);
+        out.push(frame);
+        self.output_successive(fh.display_order_hint, out);
+        for alias in &mut self.ref_info {
+            if alias.present && alias.frame_counter == info.frame_counter {
+                alias.sef_shown = true;
+            }
+        }
+        // The SEF has no refresh flags and does not alter saved CDFs,
+        // segmentation, motion fields, or the stored order hint.
+        self.frames_decoded += 1;
+        Ok(())
     }
 
     fn previous_cdf(&self, fh: &FrameHeader) -> Option<&CdfContext> {
@@ -343,6 +687,7 @@ impl<P: Pixel> Decoder<P> {
                     poc: poc as i32,
                     display_order_hint: fh.display_order_hint,
                     showable: fh.show_immediate != 0 || fh.show_implicit != 0,
+                    sef_shown: false,
                     frame_counter: self.frames_decoded,
                     ns: restoration_ns,
                     width: fh.width,
@@ -367,75 +712,53 @@ impl<P: Pixel> Decoder<P> {
 }
 
 impl Decoder<u8> {
-    /// Decodes one temporal unit (OBU packet) into a reconstructed 8-bit frame.
-    ///
-    /// Returns `Ok(None)` when the packet contains no coded frame (for example a
-    /// temporal delimiter or a standalone sequence header).
+    /// Legacy single-immediate-picture API. Returns `Ok(None)` for
+    /// header-only packets. Use `decode_packet_frames` for packets containing
+    /// multiple temporal units or delayed pictures.
     pub fn decode_packet(&mut self, data: &[u8]) -> Result<Option<DecodedFrame<u8>>> {
-        let obus = hls::split_obus(data)?;
-        self.update_headers(&obus)?;
-        let seq = self
-            .seq
-            .clone()
-            .ok_or_else(|| Av2Error::BitstreamError("frame before sequence header".to_string()))?;
-        let Some(group) = decode_group(&seq, &obus, &self.ref_info)? else {
-            return Ok(None);
-        };
-        let grain = self.frame_grain(&group.fh)?;
-        let prev_segmap = self.previous_segment_map(&group.fh);
-        let (rec, seg_map, ccso_map, cdf) = frame::decode_frame_with_context(
-            BitDepth8,
-            &seq,
-            &group.fh,
-            &group.tiles,
-            &self.dpb,
-            group.n_cols,
-            prev_segmap,
-            (
-                self.previous_cdf(&group.fh),
-                self.reference_cdf(&group.fh, group.fh.secondary_ref_frame),
-            ),
-        )?;
-        let out = self.finish_frame(rec, grain, &group.fh, seg_map, ccso_map, cdf);
-        Ok(Some(out))
+        Ok(self
+            .decode_packet_impl(data, true, Self::packet_bit_depth)?
+            .pop())
+    }
+
+    fn packet_bit_depth(seq: &SequenceHeader) -> Result<BitDepth8> {
+        if seq.hbd != 0 {
+            return Err(Av2Error::InvalidInput(
+                "8-bit decoder requires 8-bit AV2 input".to_string(),
+            ));
+        }
+        Ok(BitDepth8)
+    }
+
+    /// Decodes all temporal units in a packet and returns zero or more
+    /// pictures in display order. Call `flush_frames` at end of stream.
+    pub fn decode_packet_frames(&mut self, data: &[u8]) -> Result<Vec<DecodedFrame<u8>>> {
+        self.decode_packet_impl(data, false, Self::packet_bit_depth)
     }
 }
 
 impl Decoder<u16> {
-    /// Decodes one temporal unit (OBU packet) into a reconstructed high-bit-depth frame.
+    /// Legacy single-immediate-picture high-bit-depth API. Use
+    /// `decode_packet_frames` for packed or delayed pictures.
     pub fn decode_packet(&mut self, data: &[u8]) -> Result<Option<DecodedFrame<u16>>> {
-        let obus = hls::split_obus(data)?;
-        self.update_headers(&obus)?;
-        let seq = self
-            .seq
-            .clone()
-            .ok_or_else(|| Av2Error::BitstreamError("frame before sequence header".to_string()))?;
-        let Some(group) = decode_group(&seq, &obus, &self.ref_info)? else {
-            return Ok(None);
-        };
+        Ok(self
+            .decode_packet_impl(data, true, Self::packet_bit_depth)?
+            .pop())
+    }
+
+    fn packet_bit_depth(seq: &SequenceHeader) -> Result<BitDepth16> {
         if !matches!(seq.hbd, 1 | 2) {
             return Err(Av2Error::InvalidInput(
                 "16-bit decoder requires 10-bit or 12-bit AV2 input".to_string(),
             ));
         }
-        let bd = BitDepth16::new(if seq.hbd == 2 { 12 } else { 10 });
-        let grain = self.frame_grain(&group.fh)?;
-        let prev_segmap = self.previous_segment_map(&group.fh);
-        let (rec, seg_map, ccso_map, cdf) = frame::decode_frame_with_context(
-            bd,
-            &seq,
-            &group.fh,
-            &group.tiles,
-            &self.dpb,
-            group.n_cols,
-            prev_segmap,
-            (
-                self.previous_cdf(&group.fh),
-                self.reference_cdf(&group.fh, group.fh.secondary_ref_frame),
-            ),
-        )?;
-        let out = self.finish_frame(rec, grain, &group.fh, seg_map, ccso_map, cdf);
-        Ok(Some(out))
+        Ok(BitDepth16::new(if seq.hbd == 2 { 12 } else { 10 }))
+    }
+
+    /// Decodes all temporal units in a high-bit-depth packet, in coding
+    /// order, returning output pictures in display order.
+    pub fn decode_packet_frames(&mut self, data: &[u8]) -> Result<Vec<DecodedFrame<u16>>> {
+        self.decode_packet_impl(data, false, Self::packet_bit_depth)
     }
 }
 
@@ -445,10 +768,9 @@ pub fn decode_ivf<R: std::io::Read>(reader: R) -> Result<Vec<DecodedFrame<u8>>> 
     let mut decoder = Decoder::<u8>::new();
     let mut out = Vec::new();
     while let Some(packet) = ivf.read_packet()? {
-        if let Some(frame) = decoder.decode_packet(&packet.data)? {
-            out.push(frame);
-        }
+        out.extend(decoder.decode_packet_frames(&packet.data)?);
     }
+    out.extend(decoder.flush_frames());
     Ok(out)
 }
 
@@ -459,6 +781,578 @@ mod tests {
     use super::*;
     use crate::av2::headers::PixelLayout;
     use crate::av2::{Encoder, EncoderConfig};
+
+    #[test]
+    fn packed_temporal_units_match_single_picture_api() {
+        macro_rules! check {
+            ($pixel:ty, $depth:expr) => {{
+                let cfg = EncoderConfig {
+                    width: 32,
+                    height: 32,
+                    bit_depth: $depth,
+                    layout: PixelLayout::I420,
+                    base_qidx: 100,
+                    keyint: 60,
+                    rate_control: crate::av2::ratectrl::RateControlMode::ConstantQp {
+                        base_qidx: 100,
+                    },
+                    ..EncoderConfig::default()
+                };
+                let mut enc = Encoder::<$pixel>::new(cfg).unwrap();
+                let mut packets = Vec::new();
+                for t in 0..3 {
+                    let raw = RawFrame::<$pixel>::generate_synthetic(
+                        32,
+                        32,
+                        $depth,
+                        PixelLayout::I420,
+                        t,
+                    );
+                    packets.push(enc.encode_raw_frame(&raw).unwrap().data);
+                }
+                let packed = packets.concat();
+                let mut single = Decoder::<$pixel>::new();
+                assert!(matches!(
+                    single.decode_packet(&packed),
+                    Err(Av2Error::Unsupported(_))
+                ));
+                assert_eq!(single.frames_decoded(), 0);
+                let expected: Vec<_> = packets
+                    .iter()
+                    .map(|p| single.decode_packet(p).unwrap().unwrap())
+                    .collect();
+                let mut packed_decoder = Decoder::<$pixel>::new();
+                let actual = packed_decoder.decode_packet_frames(&packed).unwrap();
+                assert_eq!(actual.len(), expected.len());
+                assert_eq!(packed_decoder.frames_decoded(), 3);
+                assert!(packed_decoder.flush_frames().is_empty());
+                for (a, b) in actual.iter().zip(&expected) {
+                    assert_eq!((a.poc, a.qidx, a.frame_type), (b.poc, b.qidx, b.frame_type));
+                    assert_eq!(a.frame.y, b.frame.y);
+                    assert_eq!(a.frame.u, b.frame.u);
+                    assert_eq!(a.frame.v, b.frame.v);
+                }
+            }};
+        }
+        check!(u8, 8);
+        check!(u16, 10);
+    }
+
+    #[test]
+    fn implicit_output_orders_successors_overwrites_and_end_flush() {
+        fn enqueue(
+            dec: &mut Decoder<u8>,
+            out: &mut Vec<DecodedFrame<u8>>,
+            order: i32,
+            immediate: bool,
+            implicit: bool,
+            slots: u16,
+            obu: ObuType,
+        ) {
+            let fh = FrameHeader {
+                frame_type: if obu == ObuType::ClosedLoopKf {
+                    FrameType::Key
+                } else {
+                    FrameType::Inter
+                },
+                frame_offset: order as u8,
+                display_order_hint: order,
+                show_immediate: u8::from(immediate),
+                show_implicit: u8::from(implicit),
+                refresh_frame_flags: slots,
+                ..FrameHeader::default()
+            };
+            dec.frames_decoded += 1;
+            dec.schedule_output(
+                DecodedFrame {
+                    frame: RawFrame::new(8, 8, 8, PixelLayout::I420),
+                    frame_type: fh.frame_type,
+                    poc: fh.frame_offset,
+                    qidx: 100,
+                },
+                &fh,
+                obu,
+                out,
+            );
+        }
+        let mut dec = Decoder::<u8>::new();
+        let mut out = Vec::new();
+        enqueue(
+            &mut dec,
+            &mut out,
+            0,
+            true,
+            false,
+            0xff,
+            ObuType::ClosedLoopKf,
+        );
+        enqueue(&mut dec, &mut out, 4, false, true, 1 << 1, ObuType::TileGrp);
+        enqueue(
+            &mut dec,
+            &mut out,
+            2,
+            false,
+            true,
+            (1 << 2) | (1 << 5),
+            ObuType::TileGrp,
+        );
+        assert_eq!(out.iter().map(|f| f.poc).collect::<Vec<_>>(), [0]);
+        enqueue(&mut dec, &mut out, 1, true, false, 1 << 3, ObuType::TileGrp);
+        assert_eq!(out.iter().map(|f| f.poc).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(dec.pending_output.len(), 1);
+        enqueue(&mut dec, &mut out, 3, true, false, 1 << 5, ObuType::TileGrp);
+        assert_eq!(
+            out.iter().map(|f| f.poc).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+        assert!(dec.flush_frames().is_empty());
+
+        // An overwritten implicit reference triggers lower and successive
+        // eligible pictures, even if the overwriting frame has no output.
+        enqueue(&mut dec, &mut out, 9, false, true, 1 << 2, ObuType::TileGrp);
+        enqueue(&mut dec, &mut out, 7, false, true, 1 << 3, ObuType::TileGrp);
+        enqueue(
+            &mut dec,
+            &mut out,
+            8,
+            false,
+            true,
+            (1 << 4) | (1 << 5),
+            ObuType::TileGrp,
+        );
+        enqueue(
+            &mut dec,
+            &mut out,
+            10,
+            false,
+            false,
+            1 << 5,
+            ObuType::TileGrp,
+        );
+        assert_eq!(
+            out.iter().map(|f| f.poc).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 7, 8, 9]
+        );
+        assert!(dec.pending_output.is_empty());
+
+        // EOF drains by full order hint, not by decoding order or low bits.
+        enqueue(
+            &mut dec,
+            &mut out,
+            260,
+            false,
+            true,
+            1 << 1,
+            ObuType::TileGrp,
+        );
+        enqueue(
+            &mut dec,
+            &mut out,
+            255,
+            false,
+            true,
+            1 << 2,
+            ObuType::TileGrp,
+        );
+        enqueue(
+            &mut dec,
+            &mut out,
+            257,
+            false,
+            true,
+            1 << 3,
+            ObuType::TileGrp,
+        );
+        assert_eq!(
+            dec.flush_frames().iter().map(|f| f.poc).collect::<Vec<_>>(),
+            [255, 1, 4]
+        );
+        assert!(dec.flush_frames().is_empty());
+        // A new closed-loop sequence flushes old delayed output first.
+        enqueue(
+            &mut dec,
+            &mut out,
+            12,
+            false,
+            true,
+            1 << 1,
+            ObuType::TileGrp,
+        );
+        enqueue(
+            &mut dec,
+            &mut out,
+            0,
+            true,
+            false,
+            0xff,
+            ObuType::ClosedLoopKf,
+        );
+        assert_eq!(&out.iter().map(|f| f.poc).collect::<Vec<_>>()[8..], [12, 0]);
+        assert!(dec.flush_frames().is_empty());
+    }
+
+    #[test]
+    fn frame_unit_partition_preserves_continuation_tiles_and_next_headers() {
+        let tile = |payload: &'static [u8]| Obu {
+            obu_type: ObuType::TileGrp,
+            tlayer_id: 0,
+            payload,
+        };
+        let header = Obu {
+            obu_type: ObuType::Fgm,
+            tlayer_id: 0,
+            payload: &[1],
+        };
+        let obus = [
+            header.clone(),
+            tile(&[0x80]),
+            tile(&[0]),
+            header,
+            tile(&[0x80]),
+        ];
+        let units = frame_units(&obus);
+        assert_eq!(
+            units.iter().map(|unit| unit.len()).collect::<Vec<_>>(),
+            [3, 2]
+        );
+        assert_eq!(units[0][2].payload, &[0]);
+        assert_eq!(units[1][0].obu_type, ObuType::Fgm);
+    }
+
+    #[test]
+    fn av2_scaled_bidir_pyramid_packed_and_split_byte_exact() {
+        // Independently generated stock AVM e0e3aa88112d9852cd18443c693148b73fb3fdf7:
+        // 128x96 I420, seven frames, resize denominator 10/key denominator 8,
+        // lag 6, GF pyramid height 2, QP 100. The reference bytes are the
+        // identical visible reconstructions from AVM and current dav2d.
+        const IVF: &[u8] = include_bytes!("../../../tests/data/av2/bidir-pyramid.ivf");
+        const EXPECTED: &[u8] = include_bytes!("../../../tests/data/av2/bidir-pyramid.raw");
+        let check = |frames: &[DecodedFrame<u8>]| {
+            assert_eq!(
+                frames.iter().map(|f| f.poc).collect::<Vec<_>>(),
+                [0, 1, 2, 3, 4, 5, 6]
+            );
+            assert_eq!((frames[0].frame.width, frames[0].frame.height), (128, 96));
+            assert!(
+                frames[1..]
+                    .iter()
+                    .all(|f| (f.frame.width, f.frame.height) == (102, 77))
+            );
+            let bytes: Vec<_> = frames.iter().flat_map(|f| raw8_bytes(&f.frame)).collect();
+            assert_eq!(bytes, EXPECTED);
+        };
+        check(&decode_ivf(IVF).unwrap());
+        let mut reader = crate::av2::container::IvfReader::new(IVF).unwrap();
+        let mut packed = Decoder::<u8>::new();
+        let mut split = Decoder::<u8>::new();
+        let mut packed_frames = Vec::new();
+        let mut split_frames = Vec::new();
+        let mut packet_counts = Vec::new();
+        while let Some(packet) = reader.read_packet().unwrap() {
+            let frames = packed.decode_packet_frames(&packet.data).unwrap();
+            packet_counts.push(frames.len());
+            packed_frames.extend(frames);
+            // Repack the base-layer OBUs into separate temporal units; all
+            // tile payloads and headers remain unchanged.
+            let mut unit = Vec::new();
+            for obu in hls::split_obus(&packet.data).unwrap() {
+                if obu.obu_type == ObuType::Td && !unit.is_empty() {
+                    split_frames.extend(split.decode_packet_frames(&unit).unwrap());
+                    unit.clear();
+                }
+                unit.extend(crate::av2::obu::write_obu(
+                    obu.obu_type,
+                    obu.tlayer_id,
+                    0,
+                    0,
+                    obu.payload,
+                ));
+            }
+            if !unit.is_empty() {
+                split_frames.extend(split.decode_packet_frames(&unit).unwrap());
+            }
+        }
+        assert_eq!(packet_counts, [1, 2, 2, 1, 1]);
+        assert_eq!(packed.frames_decoded(), 7);
+        assert_eq!(split.frames_decoded(), 7);
+        packed_frames.extend(packed.flush_frames());
+        split_frames.extend(split.flush_frames());
+        check(&packed_frames);
+        check(&split_frames);
+
+        // At EOF after the second IVF packet, POC 4 remains queued while POC
+        // 1 and 2 have been returned. Drain it once even across a gap.
+        let mut reader = crate::av2::container::IvfReader::new(IVF).unwrap();
+        let mut dec = Decoder::<u8>::new();
+        let first = reader.read_packet().unwrap().unwrap();
+        let second = reader.read_packet().unwrap().unwrap();
+        assert_eq!(dec.decode_packet(&first.data).unwrap().unwrap().poc, 0);
+        assert!(matches!(
+            dec.decode_packet(&second.data),
+            Err(Av2Error::Unsupported(_))
+        ));
+        assert_eq!(dec.frames_decoded(), 1);
+        let frames = dec.decode_packet_frames(&second.data).unwrap();
+        assert_eq!(frames.iter().map(|f| f.poc).collect::<Vec<_>>(), [1, 2]);
+        let flushed = dec.flush_frames();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].poc, 4);
+        let offset = 18432 + 3 * 11832;
+        assert_eq!(
+            raw8_bytes(&flushed[0].frame),
+            &EXPECTED[offset..offset + 11832]
+        );
+        assert!(dec.flush_frames().is_empty());
+    }
+
+    #[test]
+    fn av2_stock_sef_pyramid_byte_exact_and_no_reference_refresh() {
+        // The same independently generated source and lag6 settings as the
+        // implicit-output pyramid fixture, with --monotonic-output-order=1.
+        // AVM and current dav2d produce identical output to that fixture.
+        const IVF: &[u8] = include_bytes!("../../../tests/data/av2/sef-pyramid.ivf");
+        const EXPECTED: &[u8] = include_bytes!("../../../tests/data/av2/bidir-pyramid.raw");
+        let mut dec = Decoder::<u8>::new();
+        let mut reader = crate::av2::container::IvfReader::new(IVF).unwrap();
+        let mut frames = Vec::new();
+        let mut sef_count = 0;
+        while let Some(pkt) = reader.read_packet().unwrap() {
+            let obus = hls::split_obus(&pkt.data).unwrap();
+            if let Some(sef) = obus.iter().find(|obu| obu.obu_type == ObuType::Sef) {
+                let seq = dec.seq.as_ref().unwrap();
+                let fh = hls::parse_sef(seq, sef, &dec.ref_info).unwrap();
+                let slot = fh.existing_frame_idx as usize;
+                // A malformed trailing marker must fail before changing state.
+                let mut bad = sef.payload.to_vec();
+                *bad.last_mut().unwrap() &= !0x02;
+                assert!(
+                    hls::parse_sef(
+                        seq,
+                        &Obu {
+                            payload: &bad,
+                            ..sef.clone()
+                        },
+                        &dec.ref_info
+                    )
+                    .is_err()
+                );
+                let old_refs = dec.dpb.slots.clone();
+                let old_cdfs = dec.cdf_contexts.clone();
+                let shown = dec.decode_packet(&pkt.data).unwrap().unwrap();
+                assert_eq!(shown.poc, fh.frame_offset);
+                assert!(dec.ref_info[slot].sef_shown);
+                for i in 0..NUM_REF_FRAMES {
+                    match (&old_refs[i], &dec.dpb.slots[i]) {
+                        (Some(a), Some(b)) => assert!(Arc::ptr_eq(a, b)),
+                        (None, None) => (),
+                        _ => panic!("SEF changed DPB slot {i}"),
+                    }
+                    match (&old_cdfs[i], &dec.cdf_contexts[i]) {
+                        (Some(a), Some(b)) => assert!(Arc::ptr_eq(a, b)),
+                        (None, None) => (),
+                        _ => panic!("SEF changed CDF slot {i}"),
+                    }
+                }
+                let count = dec.frames_decoded();
+                assert!(matches!(
+                    dec.decode_packet_frames(&pkt.data),
+                    Err(Av2Error::BitstreamError(_))
+                ));
+                assert_eq!(dec.frames_decoded(), count);
+                frames.push(shown);
+                sef_count += 1;
+            } else {
+                frames.extend(dec.decode_packet_frames(&pkt.data).unwrap());
+            }
+        }
+        assert_eq!(sef_count, 2);
+        assert!(dec.flush_frames().is_empty());
+        assert_eq!(
+            frames.iter().map(|f| f.poc).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .flat_map(|f| raw8_bytes(&f.frame))
+                .collect::<Vec<_>>(),
+            EXPECTED
+        );
+        // Seven reconstructions (including two hidden pictures) plus two
+        // SEF frame units advance the normative FrameCounter (§7.23).
+        assert_eq!(dec.frames_decoded(), 9);
+        assert_eq!(
+            decode_ivf(IVF)
+                .unwrap()
+                .iter()
+                .flat_map(|f| raw8_bytes(&f.frame))
+                .collect::<Vec<_>>(),
+            EXPECTED
+        );
+    }
+
+    #[test]
+    fn av2_sef_film_grain_preserves_clean_references() {
+        // Stock AVM --film-grain-test=1, --monotonic-output-order=1 produces
+        // SEFs with apply_grain=0. The active fixture replaces only the two
+        // SEF headers with apply_grain=1, fgm_id=0, seeds 0x1234/0xabcd.
+        // Both AVM and current dav2d independently accept both streams and
+        // agree on every output byte with grain enabled and disabled.
+        const STOCK: &[u8] = include_bytes!("../../../tests/data/av2/sef-grain-stock.ivf");
+        const ACTIVE: &[u8] = include_bytes!("../../../tests/data/av2/sef-grain-pyramid.ivf");
+        const CLEAN: &[u8] = include_bytes!("../../../tests/data/av2/bidir-pyramid.raw");
+        const GRAINED: &[u8] = include_bytes!("../../../tests/data/av2/sef-grain-pyramid.raw");
+        for (ivf, active) in [(STOCK, false), (ACTIVE, true)] {
+            let mut on = Decoder::<u8>::new();
+            let mut off = Decoder::<u8>::new();
+            off.set_apply_grain(false);
+            let mut reader = crate::av2::container::IvfReader::new(ivf).unwrap();
+            let mut bytes_on = Vec::new();
+            let mut bytes_off = Vec::new();
+            let mut poc = Vec::new();
+            let mut sef_count = 0;
+            while let Some(pkt) = reader.read_packet().unwrap() {
+                let obus = hls::split_obus(&pkt.data).unwrap();
+                let sef = obus.iter().find(|obu| obu.obu_type == ObuType::Sef);
+                let previous = on.dpb.slots.clone();
+                let previous_cdfs = on.cdf_contexts.clone();
+                if let Some(sef) = sef {
+                    let fh = hls::parse_sef(on.seq.as_ref().unwrap(), sef, &on.ref_info).unwrap();
+                    assert_eq!(fh.film_grain.present != 0, active);
+                    if active {
+                        assert_eq!(fh.film_grain.id, 0);
+                        assert_eq!(
+                            fh.film_grain.seed,
+                            if sef_count == 0 { 0x1234 } else { 0xabcd }
+                        );
+                    }
+                    sef_count += 1;
+                }
+                let pictures_on = on.decode_packet_frames(&pkt.data).unwrap();
+                let pictures_off = off.decode_packet_frames(&pkt.data).unwrap();
+                assert_eq!(pictures_on.len(), pictures_off.len());
+                for (a, b) in pictures_on.iter().zip(&pictures_off) {
+                    assert_eq!(a.poc, b.poc);
+                    poc.push(a.poc);
+                    let a = raw8_bytes(&a.frame);
+                    let b = raw8_bytes(&b.frame);
+                    if sef.is_some() {
+                        assert_eq!(a != b, active);
+                    }
+                    bytes_on.extend(a);
+                    bytes_off.extend(b);
+                }
+                for i in 0..NUM_REF_FRAMES {
+                    match (&on.dpb.slots[i], &off.dpb.slots[i]) {
+                        (Some(a), Some(b)) => {
+                            assert_eq!(raw8_bytes(&a.to_raw()), raw8_bytes(&b.to_raw()));
+                            if sef.is_some() {
+                                assert!(Arc::ptr_eq(a, previous[i].as_ref().unwrap()));
+                            }
+                        }
+                        (None, None) => (),
+                        _ => panic!("grain changed DPB occupancy"),
+                    }
+                    if sef.is_some() {
+                        match (&previous_cdfs[i], &on.cdf_contexts[i]) {
+                            (Some(a), Some(b)) => assert!(Arc::ptr_eq(a, b)),
+                            (None, None) => (),
+                            _ => panic!("SEF changed CDF occupancy"),
+                        }
+                    }
+                }
+            }
+            assert_eq!(poc, [0, 1, 2, 3, 4, 5, 6]);
+            assert_eq!(sef_count, 2);
+            assert!(on.flush_frames().is_empty());
+            assert!(off.flush_frames().is_empty());
+            assert_eq!(bytes_off, CLEAN);
+            let mut expected = GRAINED.to_vec();
+            if !active {
+                // The stock stream's two SEF pictures are clean, and the
+                // other five pictures are unchanged by the header rewrite.
+                for frame in [2, 4] {
+                    let start = 18432 + (frame - 1) * 11832;
+                    expected[start..start + 11832].copy_from_slice(&CLEAN[start..start + 11832]);
+                }
+            }
+            assert_eq!(bytes_on, expected);
+        }
+    }
+
+    #[test]
+    fn nonoutput_frame_before_output_in_one_temporal_unit() {
+        let cfg = EncoderConfig {
+            width: 32,
+            height: 32,
+            bit_depth: 8,
+            layout: PixelLayout::I420,
+            base_qidx: 100,
+            keyint: 60,
+            rate_control: crate::av2::ratectrl::RateControlMode::ConstantQp { base_qidx: 100 },
+            ..EncoderConfig::default()
+        };
+        let mut enc = Encoder::<u8>::new(cfg).unwrap();
+        let packets: Vec<_> = (0..3)
+            .map(|t| {
+                enc.encode_raw_frame(&RawFrame::generate_synthetic(
+                    32,
+                    32,
+                    8,
+                    PixelLayout::I420,
+                    t,
+                ))
+                .unwrap()
+                .data
+            })
+            .collect();
+        let mut baseline = Decoder::<u8>::new();
+        let first = baseline.decode_packet(&packets[0]).unwrap().unwrap();
+        let seq = baseline.seq.as_ref().unwrap();
+        assert!(seq.monotonic);
+        let obus = hls::split_obus(&packets[1]).unwrap();
+        let group = decode_group(seq, &obus, &baseline.ref_info)
+            .unwrap()
+            .unwrap();
+        let mut hidden = group.fh;
+        hidden.show_immediate = 0;
+        assert_ne!(hidden.refresh_frame_flags, 0);
+        let tiles: Vec<_> = group.tiles.iter().map(|t| t.to_vec()).collect();
+        let mut combined = crate::av2::obu::write_temporal_delimiter_obu();
+        combined.extend(crate::av2::obu::write_frame_and_tile_group_obu(
+            seq,
+            &hidden,
+            ObuType::TileGrp,
+            &tiles,
+        ));
+        for obu in hls::split_obus(&packets[2]).unwrap() {
+            if obu.obu_type != ObuType::Td {
+                combined.extend(crate::av2::obu::write_obu(
+                    obu.obu_type,
+                    obu.tlayer_id,
+                    0,
+                    0,
+                    obu.payload,
+                ));
+            }
+        }
+        baseline.decode_packet(&packets[1]).unwrap().unwrap();
+        let expected = baseline.decode_packet(&packets[2]).unwrap().unwrap();
+        let mut dec = Decoder::<u8>::new();
+        let initial = dec.decode_packet_frames(&packets[0]).unwrap();
+        assert_eq!(raw8_bytes(&initial[0].frame), raw8_bytes(&first.frame));
+        assert!(matches!(
+            dec.decode_packet(&combined),
+            Err(Av2Error::Unsupported(_))
+        ));
+        assert_eq!(dec.frames_decoded(), 1);
+        let output = dec.decode_packet_frames(&combined).unwrap();
+        assert_eq!(dec.frames_decoded(), 3);
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].poc, 2);
+        assert_eq!(raw8_bytes(&output[0].frame), raw8_bytes(&expected.frame));
+        assert!(dec.flush_frames().is_empty());
+    }
 
     #[test]
     fn reference_cdf_follows_refresh_slots_and_header_selection() {
@@ -560,13 +1454,23 @@ mod tests {
     #[test]
     #[ignore = "requires a locally generated AVM average-CDF stream and both oracles"]
     fn av2_external_average_reference_cdf_byte_exact() {
-        let avm = crate::av2::test_support::oracle_file("AVM_AVG_CDF_IVF")
-            .expect("set AVM_AVG_CDF_IVF to the four-frame fixture");
+        external_average_cdf_byte_exact("AVM_AVG_CDF_IVF", false);
+    }
+
+    #[test]
+    #[ignore = "requires a locally generated AVM multi-tile average-CDF stream and both oracles"]
+    fn av2_external_average_tile_cdf_byte_exact() {
+        external_average_cdf_byte_exact("AVM_TILE_CDF_IVF", true);
+    }
+
+    fn external_average_cdf_byte_exact(fixture_env: &str, tile_average: bool) {
+        let avm = crate::av2::test_support::oracle_file(fixture_env)
+            .expect("set the fixture environment variable to the four-frame fixture");
         let dav2d = crate::av2::test_support::oracle_bin("DAV2D", "dav2d")
             .expect("set DAV2D to the external oracle binary");
         let avmdec = crate::av2::test_support::oracle_bin("AVMDEC", "avmdec")
             .expect("set AVMDEC to the external oracle binary");
-        let prefix = format!("rustmpeg-avm-avg-cdf-{}", std::process::id());
+        let prefix = format!("rustmpeg-avm-avg-cdf-{fixture_env}-{}", std::process::id());
         let dav_out = std::env::temp_dir().join(format!("{prefix}-dav.y4m"));
         let avm_out = std::env::temp_dir().join(format!("{prefix}-avm.y4m"));
         assert!(
@@ -611,10 +1515,17 @@ mod tests {
             let obus = hls::split_obus(&packet.data).unwrap();
             dec.update_headers(&obus).unwrap();
             let seq = dec.seq.as_ref().unwrap();
-            assert!(seq.avg_cdf && seq.avg_cdf_type == 0);
+            assert!(seq.avg_cdf && seq.avg_cdf_type == u8::from(tile_average));
             if let Some(group) = decode_group(seq, &obus, &dec.ref_info).unwrap() {
                 let fh = &group.fh;
-                if fh.primary_ref_frame != PRIMARY_REF_NONE
+                if tile_average {
+                    if group.tiles.len() > 1
+                        && fh.primary_ref_frame != PRIMARY_REF_NONE
+                        && fh.no_cross_frame_context == 0
+                    {
+                        blends += 1;
+                    }
+                } else if fh.primary_ref_frame != PRIMARY_REF_NONE
                     && fh.secondary_ref_frame != PRIMARY_REF_NONE
                     && fh.no_cross_frame_context == 0
                 {
@@ -634,7 +1545,87 @@ mod tests {
                 actual.push(raw8_bytes(&frame.frame));
             }
         }
-        assert!(blends > 0, "fixture must blend distinct inherited CDFs");
+        assert!(
+            blends > 0,
+            "fixture must exercise the selected averaging mode"
+        );
+        assert_eq!(actual.len(), 4);
+        let dav_expected = read_y4m_frames(&dav_out);
+        let avm_expected = read_y4m_frames(&avm_out);
+        std::fs::remove_file(dav_out).unwrap();
+        std::fs::remove_file(avm_out).unwrap();
+        assert_eq!(dav_expected, avm_expected, "external oracles disagree");
+        assert_eq!(actual, dav_expected);
+    }
+
+    /// Four-frame gradient encoded independently with three available references
+    /// on the final picture and reference-CDF averaging disabled.
+    #[test]
+    #[ignore = "requires a locally generated AVM gradient stream and both oracles"]
+    fn av2_external_three_reference_gradient_byte_exact() {
+        let fixture = crate::av2::test_support::oracle_file("AVM_GRADIENT_IVF")
+            .expect("set AVM_GRADIENT_IVF to the four-frame gradient fixture");
+        let dav2d = crate::av2::test_support::oracle_bin("DAV2D", "dav2d")
+            .expect("set DAV2D to the external oracle binary");
+        let avmdec = crate::av2::test_support::oracle_bin("AVMDEC", "avmdec")
+            .expect("set AVMDEC to the external oracle binary");
+        let prefix = format!("rustmpeg-avm-gradient-{}", std::process::id());
+        let dav_out = std::env::temp_dir().join(format!("{prefix}-dav.y4m"));
+        let avm_out = std::env::temp_dir().join(format!("{prefix}-avm.y4m"));
+        assert!(
+            std::process::Command::new(dav2d)
+                .arg("-i")
+                .arg(&fixture)
+                .arg("-o")
+                .arg(&dav_out)
+                .args([
+                    "--threads",
+                    "1",
+                    "--framedelay",
+                    "1",
+                    "--strict",
+                    "1",
+                    "--filmgrain",
+                    "0",
+                    "-q"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new(avmdec)
+                .args(["--threads=1", "--skip-film-grain", "-o"])
+                .arg(&avm_out)
+                .arg(&fixture)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut reader = crate::av2::container::IvfReader::new(std::io::BufReader::new(
+            std::fs::File::open(fixture).unwrap(),
+        ))
+        .unwrap();
+        let mut dec = Decoder::<u8>::new();
+        dec.set_apply_grain(false);
+        let mut actual = Vec::new();
+        let mut three_refs = false;
+        while let Some(packet) = reader.read_packet().unwrap() {
+            let obus = hls::split_obus(&packet.data).unwrap();
+            dec.update_headers(&obus).unwrap();
+            let seq = dec.seq.as_ref().unwrap();
+            assert!(!seq.avg_cdf, "fixture must disable reference CDF averaging");
+            if let Some(group) = decode_group(seq, &obus, &dec.ref_info).unwrap() {
+                three_refs |= group.fh.n_ref_frames >= 3;
+            }
+            if let Some(frame) = dec.decode_packet(&packet.data).unwrap() {
+                actual.push(raw8_bytes(&frame.frame));
+            }
+        }
+        assert!(
+            three_refs,
+            "fixture must exercise three available references"
+        );
         assert_eq!(actual.len(), 4);
         let dav_expected = read_y4m_frames(&dav_out);
         let avm_expected = read_y4m_frames(&avm_out);
@@ -2741,6 +3732,11 @@ mod tests {
             }
         }
         check_case!(u16, raw16_bytes, 256, 192, 10, 0, 2, false, true);
+        // Lossless intra transforms must stop at the coded MI extent even
+        // when a partition or backing plane extends past the picture edge.
+        for (w, h) in [(56, 40), (72, 56)] {
+            check_case!(u8, raw8_bytes, w, h, 8, 0, 2, false, false);
+        }
 
         // Reduced transform sets 0-3 at three quantizers.
         for reduced in [0u8, 1, 2, 3] {

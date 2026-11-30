@@ -39,9 +39,7 @@ use crate::av2::quantizer::dequantize_coef;
 use crate::av2::scan::SCANS;
 use crate::av2::screen::{MAX_PALETTE_COLORS, palette_color_context};
 use crate::av2::segment::{SegmentMap, neg_deinterleave};
-use crate::av2::tables::{
-    REORDERED_DIR_Y_MODE, REORDERED_NONDIR_Y_MODE, TXFM_DIMENSIONS, TXTP_FROM_UVMODE,
-};
+use crate::av2::tables::{REORDERED_DIR_Y_MODE, REORDERED_NONDIR_Y_MODE, TXFM_DIMENSIONS};
 use crate::av2::transform::derive_chroma_txtp;
 
 /// `CeilLog2(x)` for the palette delta bit-width update (AV2 Spec v1.0.0
@@ -725,6 +723,8 @@ pub struct CoefDecodeParams<'a> {
     pub lossless: bool,
     /// Intra chroma mode (used to derive the chroma transform kernel).
     pub uv_mode: usize,
+    /// Chroma intra angle delta (AngleDeltaUV).
+    pub uv_angle: i8,
     /// Luma intra prediction mode and angle delta (`Md_Idx_To_Type`).
     pub y_mode: usize,
     /// Luma intra angle delta (`AngleDeltaY`).
@@ -807,12 +807,14 @@ fn derive_txtp(
         if p.chroma_dctonly {
             return Ok(txtp::DCT_DCT as u16);
         }
-        let seed = if p.intra {
-            TXTP_FROM_UVMODE[p.uv_mode.min(TXTP_FROM_UVMODE.len() - 1)] as u32
-        } else {
-            p.y_txtp & 0xFF
-        };
-        return Ok(derive_chroma_txtp(seed, t_dim, p.tx) as u16);
+        if p.intra {
+            return Ok(crate::av2::transform::derive_intra_chroma_txtp(
+                p.uv_mode as u8,
+                p.uv_angle,
+                p.tx,
+            ) as u16);
+        }
+        return Ok(derive_chroma_txtp(p.y_txtp & 0xFF, t_dim, p.tx) as u16);
     }
 
     if p.intra {
@@ -1343,6 +1345,7 @@ mod tests {
             fsc: false,
             lossless: true,
             uv_mode: 0,
+            uv_angle: 0,
             y_mode: 0,
             y_angle: 0,
             mrl_index: 0,

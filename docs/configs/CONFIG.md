@@ -248,6 +248,8 @@ cargo run -p rustmpeg-video --example av2_encode -- <out.ivf> \
 
 # Decode IVF to Y4M
 cargo run -p rustmpeg-video --example av2_decode -- <in.ivf> <out.y4m> [bit_depth] [grain 0|1]
+# Resolution-changing stream: write one Y4M file per picture
+cargo run -p rustmpeg-video --example av2_decode -- <in.ivf> <new-dir> 8 0 --frames-dir
 ```
 
 `av2_encode` defaults: `frames 3`, `width 64`, `height 64`, `qp 100`,
@@ -270,7 +272,13 @@ Behaviour:
 - `obmc 1` is accepted but has no effect: AV2 v1.0.0 has no OBMC tool.
 - `palette 1` and `intrabc 1` enable those tools on intra/key frames.
 - `av2_decode` takes a third argument `bit_depth`; values above 8 select the
-  16-bit decoder path. Output is Y4M.
+  16-bit decoder path. Output is Y4M. A single Y4M stream requires constant
+  picture geometry. The optional fifth argument `--frames-dir` writes a
+  separate Y4M file with the actual decoded geometry for each picture, into
+  a new directory. Existing directories are rejected to prevent mixing runs.
+  The IVF reader accepts version 0, a 32-byte header and AV02 FourCC only.
+  The IVF reader and writer limit individual packets to 256 MiB; this is an
+  implementation resource limit, not an AV2 syntax limit.
 
 Examples:
 

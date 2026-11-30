@@ -44,6 +44,9 @@ pub struct RefFrameInfo {
     pub display_order_hint: i32,
     /// Whether the reference was marked for implicit or immediate output.
     pub showable: bool,
+    /// A derived-order SEF has already displayed this non-output picture.
+    /// All reference slots with the same frame counter share this state.
+    pub sef_shown: bool,
     /// Decode counter shared by every slot refreshed by the same picture.
     pub frame_counter: u64,
     /// Resolved frame-level NS Wiener filters per plane (`RefFrameLrWienerNs`,
@@ -1279,6 +1282,24 @@ pub fn parse_frame_header(
     parse_frame_header_at_layer(seq, br, obu_type, ref_info, 0)
 }
 
+/// Parses the complete regular show-existing OBU (§5.18.3, §6.17).
+/// The verified subset uses the stored reference's order hint.
+pub(crate) fn parse_sef(
+    seq: &SequenceHeader,
+    obu: &Obu<'_>,
+    ref_info: &[RefFrameInfo; NUM_REF_FRAMES],
+) -> Result<FrameHeader> {
+    let mut br = BitReader::new(obu.payload);
+    let fh = parse_frame_header_at_layer(seq, &mut br, ObuType::Sef, ref_info, obu.tlayer_id)?;
+    br.trailing_bits()?;
+    if !br.is_exhausted() {
+        return Err(Av2Error::BitstreamError(
+            "extra bytes after SEF header".to_string(),
+        ));
+    }
+    Ok(fh)
+}
+
 fn parse_frame_header_at_layer(
     seq: &SequenceHeader,
     br: &mut BitReader<'_>,
@@ -1291,15 +1312,74 @@ fn parse_frame_header_at_layer(
     fh.primary_ref_frame = PRIMARY_REF_NONE;
     fh.secondary_ref_frame = PRIMARY_REF_NONE;
 
-    fh.id = br.get_vlc()? as u8;
+    let mfh_id = br.get_vlc()?;
+    if obu_type == ObuType::Sef && mfh_id != 0 {
+        return Err(Av2Error::Unsupported(
+            "SEF with multi-frame header".to_string(),
+        ));
+    }
+    fh.id = mfh_id as u8;
     if fh.id == 0 {
-        let seq_id = br.get_vlc()? as u8;
-        if seq_id != seq.id {
+        let seq_id = br.get_vlc()?;
+        if seq_id != u32::from(seq.id) {
             return Err(Av2Error::BitstreamError(format!(
                 "frame header references sequence header {seq_id}, active is {}",
                 seq.id
             )));
         }
+    }
+
+    if obu_type == ObuType::Sef {
+        if seq.reduced_still_picture_header || seq.max_mlayer_id != 0 {
+            return Err(Av2Error::Unsupported(
+                "SEF with still picture or embedded layers".to_string(),
+            ));
+        }
+        let slot = br.get_bits(seq.ref_frames_log2 as u32)? as usize;
+        if slot >= seq.ref_frames as usize {
+            return Err(Av2Error::BitstreamError(
+                "SEF reference slot out of range".to_string(),
+            ));
+        }
+        let derive_order = br.get_bit()? != 0;
+        if !derive_order {
+            return Err(Av2Error::Unsupported("explicit-order SEF".to_string()));
+        }
+        let info = ref_info.get(slot).filter(|r| r.present).ok_or_else(|| {
+            Av2Error::BitstreamError("SEF references an unavailable frame".to_string())
+        })?;
+        if info.showable || info.sef_shown {
+            return Err(Av2Error::BitstreamError(
+                "derived-order SEF requires an unshown non-output frame".to_string(),
+            ));
+        }
+        if info.is_intra {
+            return Err(Av2Error::Unsupported(
+                "SEF of an intra reference".to_string(),
+            ));
+        }
+        if info.mlayer_id != 0
+            || if seq.tlayer_dependency_present {
+                seq.tlayer_dependencies[tlayer_id as usize] & (1 << info.tlayer_id) == 0
+            } else {
+                tlayer_id < info.tlayer_id
+            }
+        {
+            return Err(Av2Error::BitstreamError(
+                "SEF references an ineligible layer".to_string(),
+            ));
+        }
+        fh.show_existing_frame = 1;
+        fh.existing_frame_idx = slot as i8;
+        fh.show_immediate = 1;
+        fh.frame_type = FrameType::Inter;
+        fh.frame_offset = info.poc as u8;
+        fh.display_order_hint = info.display_order_hint;
+        fh.width = info.width;
+        fh.height = info.height;
+        fh.quant.yac = info.qidx;
+        parse_frame_grain_config(seq, &mut fh, br)?;
+        return Ok(fh);
     }
 
     match obu_type {
@@ -2212,6 +2292,21 @@ fn parse_frame_header_at_layer(
     // global_motion_params() (AV2 Spec v1.0.0 §5.18.9.1)
     parse_global_motion_params(seq, &mut fh, br, ref_info)?;
 
+    parse_frame_grain_config(seq, &mut fh, br)?;
+
+    // Derived per-segment quantizers and lossless flags were computed directly
+    // above (AV2 Spec §5.18.1 / §7.14.4).
+
+    Ok(fh)
+}
+
+/// §5.18.10.1: ordinary output and show-existing frames share the same
+/// film_grain_config syntax; non-output pictures do not signal apply_grain.
+fn parse_frame_grain_config(
+    seq: &SequenceHeader,
+    fh: &mut FrameHeader,
+    br: &mut BitReader<'_>,
+) -> Result<()> {
     if seq.film_grain_present && (fh.show_immediate != 0 || fh.show_implicit != 0) {
         fh.film_grain.present = if seq.reduced_still_picture_header {
             1
@@ -2224,10 +2319,7 @@ fn parse_frame_header_at_layer(
         }
     }
 
-    // Derived per-segment quantizers and lossless flags were computed directly
-    // above (AV2 Spec §5.18.1 / §7.14.4).
-
-    Ok(fh)
+    Ok(())
 }
 
 /// Parses a `film_grain_obu()` payload (§5.14) into the models it updates.

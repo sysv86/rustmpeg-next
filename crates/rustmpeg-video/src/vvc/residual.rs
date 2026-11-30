@@ -289,8 +289,9 @@ fn encode_last_sig_coeff(
     let (pos_x, pos_y) = scan.xy[scan_pos_last];
     let group_idx_x = GROUP_IDX[pos_x];
     let group_idx_y = GROUP_IDX[pos_y];
-    let max_last_pos_x = GROUP_IDX[width.min(32) - 1];
-    let max_last_pos_y = GROUP_IDX[height.min(32) - 1];
+    let (coded_w, coded_h) = scan.coded_extent();
+    let max_last_pos_x = GROUP_IDX[coded_w - 1];
+    let max_last_pos_y = GROUP_IDX[coded_h - 1];
 
     let (last_x_base, last_y_base) = if is_luma {
         (LAST_X_LUMA, LAST_Y_LUMA)
@@ -364,8 +365,9 @@ fn decode_last_sig_coeff(
 ) -> Result<usize, VvcError> {
     let width = scan.width;
     let height = scan.height;
-    let max_last_pos_x = GROUP_IDX[width.min(32) - 1];
-    let max_last_pos_y = GROUP_IDX[height.min(32) - 1];
+    let (coded_w, coded_h) = scan.coded_extent();
+    let max_last_pos_x = GROUP_IDX[coded_w - 1];
+    let max_last_pos_y = GROUP_IDX[coded_h - 1];
     let (last_x_base, last_y_base) = if is_luma {
         (LAST_X_LUMA, LAST_Y_LUMA)
     } else {

@@ -221,7 +221,7 @@ pub struct VvcNalUnit {
     pub nal_type: VvcNalType,
     /// `nuh_layer_id`.
     pub layer_id: u8,
-    /// `nuh_temporal_id_plus1 - 1`, saturated at zero.
+    /// `nuh_temporal_id_plus1 - 1`.
     pub temporal_id: u8,
     /// Raw NAL bytes starting with the 2-byte VVC NAL unit header.
     pub raw: Vec<u8>,
@@ -785,9 +785,11 @@ fn validate_frame_planes(frame: &I420Frame) -> Result<(), VvcError> {
 ///
 /// A stream larger than 256 MiB, a NAL unit larger than 64 MiB, or more than
 /// 65 536 NAL units is rejected with [`VvcError::LimitExceeded`].  NAL units
-/// shorter than the 2-byte VVC header are skipped.  Empty input yields an empty
-/// vector; non-empty input that yields no NAL unit at all (no start code, or
-/// only headers too short to be a NAL) is rejected with [`VvcError::Bitstream`].
+/// shorter than the 2-byte VVC header are skipped. Future-version NAL units
+/// (reserved header bit set or layer ID above 55) are discarded per H.266
+/// §7.4.2.2 but still count toward the resource limit. Empty input or input
+/// consisting entirely of discarded NAL units yields an empty vector.
+/// Non-empty input without any complete NAL header is a bitstream error.
 pub fn parse_annexb_nals(data: &[u8]) -> Result<Vec<VvcNalUnit>, VvcError> {
     if data.len() > MAX_ACCESS_UNIT_BYTES {
         return Err(VvcError::LimitExceeded(format!(
@@ -797,6 +799,7 @@ pub fn parse_annexb_nals(data: &[u8]) -> Result<Vec<VvcNalUnit>, VvcError> {
     }
 
     let mut out = Vec::new();
+    let mut nal_count = 0;
     let mut i = 0usize;
     let mut nal_start: Option<usize> = None;
     while i < data.len() {
@@ -811,7 +814,7 @@ pub fn parse_annexb_nals(data: &[u8]) -> Result<Vec<VvcNalUnit>, VvcError> {
             if let Some(start) = nal_start
                 && start < i
             {
-                push_nal_unit(&mut out, &data[start..i])?;
+                push_nal_unit(&mut out, &mut nal_count, &data[start..i])?;
             }
             i += sc_len;
             nal_start = Some(i);
@@ -822,9 +825,9 @@ pub fn parse_annexb_nals(data: &[u8]) -> Result<Vec<VvcNalUnit>, VvcError> {
     if let Some(start) = nal_start
         && start < data.len()
     {
-        push_nal_unit(&mut out, &data[start..])?;
+        push_nal_unit(&mut out, &mut nal_count, &data[start..])?;
     }
-    if out.is_empty() && !data.is_empty() {
+    if nal_count == 0 && !data.is_empty() {
         return Err(VvcError::Bitstream(
             "Annex-B input contains no start code or NAL unit".to_string(),
         ));
@@ -833,7 +836,11 @@ pub fn parse_annexb_nals(data: &[u8]) -> Result<Vec<VvcNalUnit>, VvcError> {
 }
 
 /// Convert one raw Annex-B NAL unit and append it.
-fn push_nal_unit(out: &mut Vec<VvcNalUnit>, raw: &[u8]) -> Result<(), VvcError> {
+fn push_nal_unit(
+    out: &mut Vec<VvcNalUnit>,
+    nal_count: &mut usize,
+    raw: &[u8],
+) -> Result<(), VvcError> {
     if raw.len() < 2 {
         return Ok(());
     }
@@ -843,14 +850,29 @@ fn push_nal_unit(out: &mut Vec<VvcNalUnit>, raw: &[u8]) -> Result<(), VvcError> 
             raw.len()
         )));
     }
-    if out.len() >= MAX_NALS_PER_ACCESS_UNIT {
+    if *nal_count >= MAX_NALS_PER_ACCESS_UNIT {
         return Err(VvcError::LimitExceeded(format!(
             "access unit has more than {MAX_NALS_PER_ACCESS_UNIT} NAL units"
         )));
     }
+    *nal_count += 1;
+    // H.266 §7.4.2.2: these are invalid header values, not
+    // alternate encodings of layer 0 or temporal sublayer 0.
+    if raw[0] & 0x80 != 0 {
+        return Err(VvcError::Bitstream("nonzero forbidden_zero_bit".into()));
+    }
     let layer_id = raw[0] & 0x3F;
+    // Future-version headers must not enter the current parameter-set or
+    // picture state. The payload is intentionally not interpreted.
+    if raw[0] & 0x40 != 0 || layer_id > 55 {
+        return Ok(());
+    }
+    let temporal_id_plus1 = raw[1] & 0x07;
+    if temporal_id_plus1 == 0 {
+        return Err(VvcError::Bitstream("zero nuh_temporal_id_plus1".into()));
+    }
     let nal_type = VvcNalType::from_u8((raw[1] >> 3) & 0x1F);
-    let temporal_id = (raw[1] & 0x07).saturating_sub(1);
+    let temporal_id = temporal_id_plus1 - 1;
     let rbsp = bits::ebsp_to_rbsp(&raw[2..]);
     out.push(VvcNalUnit {
         nal_type,
@@ -3657,7 +3679,7 @@ mod tests {
         // the allocation bounded instead of panicking.
         let mut many = Vec::new();
         for _ in 0..(MAX_NALS_PER_ACCESS_UNIT + 8) {
-            many.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x08]);
+            many.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x09]);
         }
         let err = parse_annexb_nals(&many).expect_err("NAL count limit");
         assert!(matches!(err, VvcError::LimitExceeded(_)), "{err}");
@@ -3701,9 +3723,41 @@ mod tests {
         assert!(matches!(err, VvcError::Bitstream(_)), "{err}");
 
         // A well-formed NAL still parses.
-        let nals = parse_annexb_nals(&[0x00, 0x00, 0x01, 0x00, 0x78]).expect("one NAL");
+        let nals = parse_annexb_nals(&[0x00, 0x00, 0x01, 0x00, 0x79]).expect("one NAL");
         assert_eq!(nals.len(), 1);
         assert_eq!(nals[0].nal_type, VvcNalType::Sps);
+    }
+
+    #[test]
+    fn invalid_nal_header_is_not_normalized() {
+        for (header, diagnostic) in [
+            ([0x80, 0x79], "forbidden_zero_bit"),
+            ([0x00, 0x78], "nuh_temporal_id_plus1"),
+        ] {
+            let data = [0, 0, 1, header[0], header[1], 0x80];
+            let err = parse_annexb_nals(&data).expect_err("invalid NAL header");
+            assert!(
+                matches!(err, VvcError::Bitstream(ref message) if message.contains(diagnostic))
+            );
+        }
+    }
+
+    #[test]
+    fn future_version_nals_are_discarded_before_payload_parsing() {
+        let valid = [0, 0, 1, 0, 0x79, 0x80];
+        let expected = parse_annexb_nals(&valid).unwrap();
+        for header in [0x40, 56, 63] {
+            let ignored = [0, 0, 1, header, 0x79, 0x80];
+            assert!(parse_annexb_nals(&ignored).unwrap().is_empty());
+            let joined = [ignored, valid, ignored].concat();
+            assert_eq!(parse_annexb_nals(&joined).unwrap(), expected);
+        }
+        let ignored = [0, 0, 1, 0x40, 0x79, 0x80];
+        let flood = ignored.repeat(MAX_NALS_PER_ACCESS_UNIT + 1);
+        assert!(matches!(
+            parse_annexb_nals(&flood),
+            Err(VvcError::LimitExceeded(_))
+        ));
     }
 
     fn sps_info(ctu_log2: u8, coded: (u32, u32)) -> VvcSpsInfo {
@@ -4103,7 +4157,11 @@ mod tests {
             let stream = annexb(&raws);
             let err = decode_annexb_to_i420(&[stream.as_slice()])
                 .expect_err("only layer 0 at temporal sub-layer 0 is part of the subset");
-            assert!(matches!(err, VvcError::Unsupported(_)), "{err}");
+            if temporal_id_plus1 == 0 {
+                assert!(matches!(err, VvcError::Bitstream(_)), "{err}");
+            } else {
+                assert!(matches!(err, VvcError::Unsupported(_)), "{err}");
+            }
         }
     }
 

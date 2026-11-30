@@ -1,6 +1,90 @@
 # H.266 / VVC Implementation Status (`rustmpeg-video::vvc`)
 
-## Video stabilization wave 4 (2026-11-29)
+## Video stabilization waves 6–7 (2026-11-30)
+
+The native-depth general decoder now handles local dual-tree mode
+constraints and inter-only split limits (§7.3.11.4, §6.4.2–3), inherits
+half-pel interpolation flags for merge candidates, and derives rounded
+AMVP candidates and bounded HMVP ordering (§8.5.2.9). Affine AMVR syntax
+checks all control-point MVDs. GPM stores partition motion in the actual
+4x4 motion grid for subsequent predictors (§8.5.7.3). Affine prediction
+uses independent per-list control points, fixed-point subblock centres,
+averaged chroma motion vectors, native-depth PROF and corrected affine
+filter tap origin/internal weighted prediction.
+
+The 74-stream crop sweep improves from 65 decodes / 53 exact in wave 5
+to 74 decodes / 68 exact. The six remaining nonexact cases have respectively
+31, 20, 35, 27, 58 and 35 differing samples, down from 282, 245, 243,
+285, 475 and 347. All 47 prior targeted controls remain exact.
+The two-picture complex Low Delay and Low Delay P probes are exact to
+VTM and VVdeC. The valid IDR + POC 4 prefix of the five-picture complex
+Random Access probe is also exact to both independent decoders.
+The complete Random Access stream still fails CABAC termination at POC 2.
+
+The integrated release-example matrix passes 102/112 VVC cases (including
+one VTM-only 12-bit case). In addition to the six crop mismatches and full
+stripe RA failure, the five-picture external RA10 and LD10 streams reject
+CABAC termination, while external LDP10 reconstructs nonexactly from byte
+98,304. VTM and VVdeC agree on all ten failures. The expanded 96-seed
+robustness suite exercises 8,613 mutations: 1,763 accepted, 6,850 rejected,
+and zero abnormal exits, timeouts, unexpected acceptances, empty outputs
+or unexpected reserved-NAL discard results. The full failing stripe RA
+is not a robustness seed; its passing two-picture prefix is included.
+
+The Annex-B parser rejects nonzero forbidden bits and zero temporal IDs
+instead of normalizing them. H.266 §7.4.2.2 future-version reserved
+headers are discarded before payload parsing and count toward the NAL
+resource limit. A reserved-bit insertion preserves the complete output
+against VVdeC; VTM 24.0 rejects that synthetic reserved NAL. Both local
+reserved-bit and reserved-layer insertion checks preserve the original
+decoded samples; external reserved-layer handling is not a dual-oracle pass.
+The CLI rejects inputs yielding no decoded pictures.
+
+The fixture generator reconstructs the original moving-stripe source
+byte-for-byte from a deterministic formula. The `--crop-matrix` option
+generates the full 74-stream sweep. Ten retained regression pairs have
+reproducible input, bitstream and reconstruction evidence, described in
+[`tests/data/vvc/README.md`](../../crates/rustmpeg-video/tests/data/vvc/README.md).
+
+Remaining blockers include the full complex RA stream, six nonexact crop
+streams, legacy SbTMVP centre-only approximation, full long-term DPB marking
+and CRA/GDR recovery, broader chroma/CTU geometry and nonzero legacy BDPCM.
+Stable beta and full H.266 conformance are not established.
+
+## Historical video stabilization wave 5 (2026-11-30)
+
+General coding-tree implicit partition boundaries now use the current PPS
+coded picture dimensions, not the CTU-padded backing plane or SPS display
+geometry. Two independently encoded 10-bit low-delay P, 32x32 and 64x64
+probes with CTU128 now match both VTM 24.0 and VVdeC; both previously failed
+CABAC termination. The fixture generator reproduces their original SHA-256
+digests. Reconstructed reference planes are trimmed to the PPS coded extent
+after in-loop filtering so motion compensation extends the actual picture
+edge rather than uninitialized CTU padding. All nine streams in the original
+small-picture sweep now match both oracles after the additional ISP/SBT fixes.
+The 124 previously exact VTM streams (122 available VVdeC outputs),
+`d_ra8` and all six DPB probes remain exact on the reference-edge snapshot.
+
+Joint-tree ISP reads and reconstructs full-CU chroma residuals on the final
+sub-TU (H.266 V4 §7.3.11.10). The 12 ISP-enabled isolation cases improve
+from 2/12 to 12/12 byte-exact; 12 ISP-disabled controls and six new chroma
+variants also match both oracles. SBT luma CBF inference uses CU dimensions,
+selects the implicit MTS pair (Table 40, §8.7.4.1), and limits a 32-point
+coefficient axis to 16 coded positions (§7.3.11.11, §7.4.12.7). Four generated
+streams with dual-oracle reconstruction are retained as integration fixtures
+in `tests/vvc_isp.rs`, including vertical 4x32 and horizontal 32x4 active TUs.
+
+The expanded 74-crop sweep has 74/74 external-oracle agreement, 65 local
+decodes and 53 byte-exact results; nine reject and twelve reconstruct
+incorrectly. The complex 128x128 RA10/LD10/LDP10 CABAC termination failures
+remain open. Full general-tree geometry and stable-beta status are not
+established.
+
+The final integrated release-example matrix passes 27/30 VVC cases (including
+the existing VTM-only 12-bit case). The three complex external RA10/LD10/LDP10
+streams are the failures. VTM 24.0 and VVdeC 3.3.0-dev agree on all three.
+
+## Historical video stabilization wave 4 (2026-11-29)
 
 The general coding-tree decoder now records the intra CU origin and caps the
 luma deblocking filter length next to subblock-predicted CUs at a CU boundary

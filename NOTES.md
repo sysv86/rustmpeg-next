@@ -1,6 +1,6 @@
 # NOTES — codec progress
 
-Last updated: 2026-11-29.
+Last updated: 2026-11-30.
 
 Status legend: **done** / **partial** / **in progress** / **not started**.
 
@@ -37,11 +37,11 @@ accept hexadecimal, `@file`, or standard input.
 
 ## H.266/VVC
 
-Latest stabilization: `d_ra8`, textured RA10, the BDPCM enable-flag probe and
-eight flat native-depth inter probes are exact; three complex inter probes
-reject CABAC termination. Short-term DPB marking, POC anchors, native-depth reference storage, MMVD, CIIP,
-LMCS, SAO/ALF safety fixes and broader independent testing are recorded in
-[`docs/vvc/STATUS.md`](docs/vvc/STATUS.md). Full conformance is still pending.
+Latest stabilization: complex two-picture LD/LDP and the IDR + POC 4 RA
+prefix match both oracles. The 74-stream crop sweep decodes all streams
+and reconstructs 68 exactly. Full complex RA still fails at POC 2.
+Verified tools, regression provenance and remaining conformance debt are
+recorded in [`docs/vvc/STATUS.md`](docs/vvc/STATUS.md).
 
 Historical status at commit `862baa1`: full-matrix **263 passed / 3 failed / 0 skipped**
 and strict 25-case harness **50/50**, measured with a pristine VTM 24.0 and
@@ -74,10 +74,12 @@ landed on 2026-10-30 and are **DONE for their recorded matrices** (2026-11-12
 final status): deblocking, CDEF, CCSO/GDF, loop restoration,
 segmentation/VAQ, NEWMV/switchable subpel, compound/wedge/CWP, warped motion,
 transform sets/WHT/DPCM, extended partitions, palette/IntraBC, and film grain.
-The latest stabilization matrix passes all 18 AV2 cases, including five
-independent AVM probes and the generated multi-superblock warp regression.
-Single-tile reference CDF averaging is verified on flat streams; scaled warp,
-multi-tile averaging and non-exact gradient inter remain blockers. The historical
+The latest stabilization work verifies gradient inter, reference and tile
+CDF averaging, resolution-changing output, scaled translational and compound
+references, wide-angle chroma transforms, lossless edge TUs, packed pyramid
+output, derived-order SEF and SEF film grain against both external decoders.
+Scaled warp and broader output modes and textured inter coverage remain open.
+The historical
 256x192 QP 20 frame-1 luma divergence has not been reverified in this matrix.
 Release close-out status,
 the per-unit support table, and the exact verification commands are in

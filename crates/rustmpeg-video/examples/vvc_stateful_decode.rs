@@ -97,6 +97,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let mut decoder = VvcDecoder::new();
     let frames = decoder.decode_annexb_stream_vvc_frames(&refs)?;
+    if frames.is_empty() {
+        return Err("input contained no decoded pictures".into());
+    }
 
     let mut out = Vec::new();
     for frame in &frames {

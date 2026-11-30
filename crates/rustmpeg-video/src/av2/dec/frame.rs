@@ -56,8 +56,8 @@ use crate::av2::levels::{
     N_RECT_TX_SIZES, TxPartition, txtp,
 };
 use crate::av2::me::{
-    blend_compound_prep, mc_predict_block, mc_predict_block_prep, mv_clamp_to_integer,
-    read_mv_magnitude, read_mv_residual,
+    blend_compound_prep, mc_predict_block_scaled, mc_predict_block_scaled_prep,
+    mv_clamp_to_integer, read_mv_magnitude, read_mv_residual,
 };
 use crate::av2::partition::{
     PartitionSyntaxConfig, chroma_offset_for_partition, h_partition_midsize,
@@ -281,17 +281,16 @@ pub(super) fn decode_frame_with_context<BD: BitDepth>(
     } else {
         CdfContext::new(fh.quant.yac)
     };
-    if seq.avg_cdf && seq.avg_cdf_type != 0 && tiles.len() > 1 {
-        return Err(Av2Error::Unsupported(
-            "multi-tile CDF averaging".to_string(),
-        ));
-    }
+    let average_tiles = seq.avg_cdf && seq.avg_cdf_type != 0;
     let update_tile = fh.tiling.update as usize;
     if update_tile >= tiles.len() {
         return Err(Av2Error::BitstreamError(
             "context update tile out of range".to_string(),
         ));
     }
+    // §8.2.4: average the first 2^min(3, floor(log2(tile count))) tiles.
+    // The remaining tiles still start with the same initial frame CDF.
+    let tile_log2 = tiles.len().ilog2().min(3);
     let mut saved_cdf = None;
     if fh.width <= 0 || fh.height <= 0 || fh.width > 16384 || fh.height > 16384 {
         return Err(Av2Error::BitstreamError(format!(
@@ -614,8 +613,17 @@ pub(super) fn decode_frame_with_context<BD: BitDepth>(
             sb_decoded_rows: [0u32; 32],
         };
         decoder.decode_tile(root_bs, sb_step4)?;
-        if idx == update_tile {
-            decay_frame_cdf(&mut decoder.cdf);
+        if average_tiles && idx < (1 << tile_log2) {
+            let saved = saved_cdf.get_or_insert_with(|| std::sync::Arc::new(decoder.cdf));
+            apply_frame_cdf_update(
+                std::sync::Arc::make_mut(saved),
+                CdfUpdate::Average {
+                    tile: &decoder.cdf,
+                    index: idx,
+                    log2: tile_log2,
+                },
+            );
+        } else if !average_tiles && idx == update_tile {
             saved_cdf = Some(std::sync::Arc::new(decoder.cdf));
         }
     }
@@ -724,32 +732,60 @@ pub(super) fn decode_frame_with_context<BD: BitDepth>(
     // `save_ccso_params`: return the current frame's CCSO block map so the
     // caller can store it in the refreshed reference slots for a later
     // `sb_reuse_ccso` frame (AV2 Spec v1.0.0 §7.23).
-    let saved_cdf = saved_cdf.ok_or_else(|| {
+    let mut saved_cdf = saved_cdf.ok_or_else(|| {
         Av2Error::BitstreamError("context update tile was not decoded".to_string())
     })?;
+    // §7.5: decay the activation counts only after tile copy/averaging.
+    decay_frame_cdf(std::sync::Arc::make_mut(&mut saved_cdf));
     Ok((rec, seg_map, ccso_blks, saved_cdf))
 }
 
-// §7.5 decay or §6.17.2 blend each CDF row. Mode and motion-vector rows
-// store the count separately; coefficient rows can pack the adaptation word.
-trait CdfRows {
-    fn update_rows(&mut self, secondary: Option<&Self>);
+// Mode and motion-vector rows store the count separately; coefficient rows
+// can pack the adaptation word. Traverse the same fields for all CDF updates.
+enum CdfUpdate<'a, T: ?Sized> {
+    Decay,
+    Blend(&'a T),
+    Average {
+        tile: &'a T,
+        index: usize,
+        log2: u32,
+    },
+}
+
+impl<'a, T: ?Sized> CdfUpdate<'a, T> {
+    fn map<U: ?Sized>(&self, f: impl FnOnce(&'a T) -> &'a U) -> CdfUpdate<'a, U> {
+        match self {
+            Self::Decay => CdfUpdate::Decay,
+            Self::Blend(other) => CdfUpdate::Blend(f(other)),
+            Self::Average { tile, index, log2 } => CdfUpdate::Average {
+                tile: f(tile),
+                index: *index,
+                log2: *log2,
+            },
+        }
+    }
+}
+
+trait CdfRows: Sized {
+    fn update_rows(&mut self, update: CdfUpdate<'_, Self>);
 }
 
 impl<const N: usize> CdfRows for [u16; N] {
-    fn update_rows(&mut self, secondary: Option<&Self>) {
-        if let Some(other) = secondary {
-            crate::av2::cdf::blend_cdf_row(self, other);
-        } else {
-            self[N - 1] = (3 * self[N - 1]) >> 2;
+    fn update_rows(&mut self, update: CdfUpdate<'_, Self>) {
+        match update {
+            CdfUpdate::Decay => crate::av2::cdf::decay_cdf_row_count(self),
+            CdfUpdate::Blend(other) => crate::av2::cdf::blend_cdf_row(self, other),
+            CdfUpdate::Average { tile, index, log2 } => {
+                crate::av2::cdf::avg_cdf_row(self, tile, index, log2);
+            }
         }
     }
 }
 
 impl<T: CdfRows, const N: usize> CdfRows for [T; N] {
-    fn update_rows(&mut self, secondary: Option<&Self>) {
+    fn update_rows(&mut self, update: CdfUpdate<'_, Self>) {
         for (i, row) in self.iter_mut().enumerate() {
-            row.update_rows(secondary.map(|other| &other[i]));
+            row.update_rows(update.map(|other| &other[i]));
         }
     }
 }
@@ -759,18 +795,22 @@ fn decay_frame_cdf(cdf: &mut CdfContext) {
 }
 
 fn update_frame_cdf(cdf: &mut CdfContext, secondary: Option<&CdfContext>) {
+    apply_frame_cdf_update(cdf, secondary.map_or(CdfUpdate::Decay, CdfUpdate::Blend));
+}
+
+fn apply_frame_cdf_update(cdf: &mut CdfContext, update: CdfUpdate<'_, CdfContext>) {
     use crate::av2::cdf::{CdfModeContext, CdfMvContext};
     macro_rules! update_fields {
-        ($kind:ident, $obj:expr, $secondary:expr, $($field:ident),+ $(,)?) => {{
+        ($kind:ident, $obj:expr, $update:expr, $($field:ident),+ $(,)?) => {{
             let $kind { $($field),+ } = $obj;
-            let other = $secondary;
-            $($field.update_rows(other.map(|other| &other.$field));)+
+            let field_update = $update;
+            $($field.update_rows(field_update.map(|other| &other.$field));)+
         }};
     }
     update_fields!(
         CdfModeContext,
         &mut cdf.m,
-        secondary.map(|other| &other.m),
+        update.map(|other| &other.m),
         y_mode_set,
         y_mode_index,
         y_mode_offset,
@@ -902,14 +942,14 @@ fn update_frame_cdf(cdf: &mut CdfContext, secondary: Option<&CdfContext>) {
         cwp_idx,
         fsc_mode
     );
-    for (mv, other_mv) in [
-        (&mut cdf.mv, secondary.map(|other| &other.mv)),
-        (&mut cdf.dmv, secondary.map(|other| &other.dmv)),
+    for (mv, mv_update) in [
+        (&mut cdf.mv, update.map(|other| &other.mv)),
+        (&mut cdf.dmv, update.map(|other| &other.dmv)),
     ] {
         update_fields!(
             CdfMvContext,
             mv,
-            other_mv,
+            mv_update,
             use_most_probable_precision,
             pb_mv_precision,
             use_amvd,
@@ -966,33 +1006,54 @@ fn update_frame_cdf(cdf: &mut CdfContext, secondary: Option<&CdfContext>) {
             .chunks_exact_mut(stride)
             .enumerate()
         {
-            let other =
-                secondary.map(|s| &s.coef.data[start + i * stride..start + (i + 1) * stride]);
-            update_coef_row(row, other, n);
+            let coef_update =
+                update.map(|s| &s.coef.data[start + i * stride..start + (i + 1) * stride]);
+            update_coef_row(row, coef_update, n);
         }
     }
 }
 
-fn update_coef_row(row: &mut [u16], secondary: Option<&[u16]>, n: usize) {
+fn update_coef_row(row: &mut [u16], update: CdfUpdate<'_, [u16]>, n: usize) {
     // Match the representation selected by the entropy decoder. A packed row
     // stores the parameter in the upper byte and the count in the lower byte.
-    let separate = row.len() >= n + 2 && row[n] <= 124;
-    let count = if separate { row[n + 1] } else { row[n] & 0xff };
-    let count = if let Some(other) = secondary {
-        let other_count = if other.len() >= n + 2 && other[n] <= 124 {
-            other[n + 1]
+    let is_separate = |r: &[u16]| r.len() >= n + 2 && r[n] <= 124;
+    let read_count = |r: &[u16]| {
+        if is_separate(r) {
+            r[n + 1]
         } else {
-            other[n] & 0xff
-        };
-        // §6.17.2: blend probabilities in inverse form before rounding.
-        for (primary, saved) in row[..n].iter_mut().zip(&other[..n]) {
-            let inv = 32768 - u32::from(*primary);
-            let saved_inv = 32768 - u32::from(*saved);
-            *primary = (32768 - ((7 * inv + saved_inv + 4) >> 3)) as u16;
+            r[n] & 0xff
         }
-        (7 * count + other_count + 4) >> 3
-    } else {
-        (3 * count) >> 2
+    };
+    if let CdfUpdate::Average { tile, index: 0, .. } = &update {
+        row[..n].fill(32768);
+        row[n] = tile[n];
+        if is_separate(row) {
+            row[n + 1] = 0;
+        } else {
+            row[n] &= 0xff00;
+        }
+    }
+    let separate = is_separate(row);
+    let count = if separate { row[n + 1] } else { row[n] & 0xff };
+    let count = match update {
+        CdfUpdate::Decay => (3 * count) >> 2,
+        CdfUpdate::Blend(other) => {
+            // §6.17.2: blend probabilities in inverse form before rounding.
+            for (primary, saved) in row[..n].iter_mut().zip(&other[..n]) {
+                let inv = 32768 - u32::from(*primary);
+                let saved_inv = 32768 - u32::from(*saved);
+                *primary = (32768 - ((7 * inv + saved_inv + 4) >> 3)) as u16;
+            }
+            (7 * count + read_count(other) + 4) >> 3
+        }
+        CdfUpdate::Average { tile, log2, .. } => {
+            // §8.2.4: shift each inverse probability and count before summing.
+            // The first tile's adaptation rate and storage padding are retained.
+            for (saved, value) in row[..n].iter_mut().zip(&tile[..n]) {
+                *saved = saved.saturating_sub(32768u16.saturating_sub(*value) >> log2);
+            }
+            count + (read_count(tile) >> log2)
+        }
     };
     if separate {
         row[n + 1] = count;
@@ -2149,6 +2210,14 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 for x4 in 0..pw4 {
                     let tx_px = ox + x4 * 4;
                     let ty_px = oy + y4 * 4;
+                    // §5.20.7.24 returns before prediction or coefficient
+                    // parsing if the TU starts outside the coded MI extent.
+                    if ty_px >= rec_ch {
+                        break;
+                    }
+                    if tx_px >= rec_cw {
+                        break;
+                    }
                     let hl = have_left || x4 > 0;
                     let ht = have_top || y4 > 0;
                     let tx4 = ox / 4 + x4;
@@ -2202,6 +2271,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                         fsc: false,
                         lossless: true,
                         uv_mode: uv_mode as usize,
+                        uv_angle,
                         y_mode: y_mode as usize,
                         y_angle,
                         mrl_index: 0,
@@ -2681,6 +2751,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 fsc: false,
                 lossless: seg_lossless,
                 uv_mode: uv_mode as usize,
+                uv_angle,
                 y_mode: y_mode as usize,
                 y_angle,
                 mrl_index: mrl_idx,
@@ -2834,6 +2905,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 fsc: false,
                 lossless: seg_lossless,
                 uv_mode: uv_mode as usize,
+                uv_angle,
                 y_mode: y_mode as usize,
                 y_angle,
                 mrl_index: mrl_idx,
@@ -3284,13 +3356,15 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 let dp = &mut self.rec.planes[0];
                 let off = dp.offset(px_x, px_y);
                 let stride = dp.stride;
-                mc_predict_block_prep(
+                mc_predict_block_scaled_prep(
                     self.bd,
                     &mut self.scratch_mc0[..l_area],
                     &rp0.data,
                     rp0.stride,
                     rp0.coded_width as i32,
                     rp0.coded_height as i32,
+                    (r0.width, r0.height),
+                    (self.rec.width, self.rec.height),
                     px_x as i32,
                     px_y as i32,
                     w,
@@ -3298,14 +3372,16 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                     cmv0.y as i32 * 2,
                     cmv0.x as i32 * 2,
                     0,
-                );
-                mc_predict_block_prep(
+                )?;
+                mc_predict_block_scaled_prep(
                     self.bd,
                     &mut self.scratch_mc1[..l_area],
                     &rp1.data,
                     rp1.stride,
                     rp1.coded_width as i32,
                     rp1.coded_height as i32,
+                    (r1.width, r1.height),
+                    (self.rec.width, self.rec.height),
                     px_x as i32,
                     px_y as i32,
                     w,
@@ -3313,7 +3389,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                     cmv1.y as i32 * 2,
                     cmv1.x as i32 * 2,
                     0,
-                );
+                )?;
                 blend_compound_prep(
                     self.bd,
                     &mut dp.data,
@@ -3336,13 +3412,15 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                     let dp = &mut self.rec.planes[pl];
                     let off = dp.offset(cpx_x, cpx_y);
                     let stride = dp.stride;
-                    mc_predict_block_prep(
+                    mc_predict_block_scaled_prep(
                         self.bd,
                         &mut self.scratch_mc0[..c_area],
                         &rp0.data,
                         rp0.stride,
                         rp0.coded_width as i32,
                         rp0.coded_height as i32,
+                        (r0.width, r0.height),
+                        (self.rec.width, self.rec.height),
                         cpx_x as i32,
                         cpx_y as i32,
                         cw,
@@ -3350,14 +3428,16 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                         (cmv0.y as i32 * 2) >> ss_y,
                         (cmv0.x as i32 * 2) >> ss_x,
                         0,
-                    );
-                    mc_predict_block_prep(
+                    )?;
+                    mc_predict_block_scaled_prep(
                         self.bd,
                         &mut self.scratch_mc1[..c_area],
                         &rp1.data,
                         rp1.stride,
                         rp1.coded_width as i32,
                         rp1.coded_height as i32,
+                        (r1.width, r1.height),
+                        (self.rec.width, self.rec.height),
                         cpx_x as i32,
                         cpx_y as i32,
                         cw,
@@ -3365,7 +3445,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                         (cmv1.y as i32 * 2) >> ss_y,
                         (cmv1.x as i32 * 2) >> ss_x,
                         0,
-                    );
+                    )?;
                     blend_compound_prep(
                         self.bd,
                         &mut dp.data,
@@ -3924,7 +4004,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                     let dp = &mut self.rec.planes[0];
                     let off = dp.offset(px_x, px_y);
                     let stride = dp.stride;
-                    mc_predict_block(
+                    mc_predict_block_scaled(
                         self.bd,
                         &mut dp.data,
                         off,
@@ -3933,6 +4013,8 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                         rp.stride,
                         rp.coded_width as i32,
                         rp.coded_height as i32,
+                        (ref_frame.width, ref_frame.height),
+                        (self.rec.width, self.rec.height),
                         px_x as i32,
                         px_y as i32,
                         w,
@@ -3949,7 +4031,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                         let dp = &mut self.rec.planes[pl_idx];
                         let off = dp.offset(cpx_x, cpx_y);
                         let stride = dp.stride;
-                        mc_predict_block(
+                        mc_predict_block_scaled(
                             self.bd,
                             &mut dp.data,
                             off,
@@ -3958,6 +4040,8 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                             rp.stride,
                             rp.coded_width as i32,
                             rp.coded_height as i32,
+                            (ref_frame.width, ref_frame.height),
+                            (self.rec.width, self.rec.height),
                             cpx_x as i32,
                             cpx_y as i32,
                             cw,
@@ -4071,26 +4155,16 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 let same_refs = self.seq.num_same_ref_comp as usize;
                 let mut n = 0usize;
                 let mut refs = [0usize; 2];
-                let mut cnt = [0u8; 9];
-                if nb.top.is_some() {
-                    cnt[(nb.ref0[0].clamp(-1, 7) + 1) as usize] += 1;
-                    cnt[(nb.ref1[0].clamp(-1, 7) + 1) as usize] += 1;
-                }
-                if nb.left.is_some() {
-                    cnt[(nb.ref0[1].clamp(-1, 7) + 1) as usize] += 1;
-                    cnt[(nb.ref1[1].clamp(-1, 7) + 1) as usize] += 1;
-                }
-                let mut cnt_rem = nb.n_ctx as i32 * 2 - cnt[0] as i32 - cnt[8] as i32;
                 let mut maybe_same_ref = same_refs != 0;
                 let mut dir = 0usize;
                 let mut i = 0usize;
                 while i < n_refs + n - 2 + (maybe_same_ref as usize) {
-                    let cnt_cur = cnt[i + 1] as i32;
-                    cnt_rem -= cnt_cur;
                     let bit = if n == 0 && (i == 2 || (i >= n_refs - 2 && i + 1 >= same_refs)) {
                         1u32
                     } else {
-                        let ctx = (cnt_cur - cnt_rem + 1).clamp(0, 2) as usize;
+                        // The compound and single reference symbols share the
+                        // count_refs context over NPosBuf (§8.3.2).
+                        let ctx = nb.single_ref_ctx(i);
                         if n == 0 {
                             self.msac.decode_bool_adapt(self.cdf.m.comp_ref0(ctx, i))?
                         } else {
@@ -4111,7 +4185,6 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                         maybe_same_ref = (bit == 0) && (i + 1 < same_refs);
                         if bit != 0 {
                             i = i.wrapping_sub(1);
-                            cnt_rem += cnt_cur;
                         }
                     }
                     i = i.wrapping_add(1);
@@ -4445,13 +4518,15 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 ))
             })?;
 
-            mc_predict_block_prep(
+            mc_predict_block_scaled_prep(
                 self.bd,
                 &mut self.scratch_mc0[..w * h],
                 &r0.planes[0].data,
                 r0.planes[0].stride,
                 r0.planes[0].coded_width as i32,
                 r0.planes[0].coded_height as i32,
+                (r0.width, r0.height),
+                (self.rec.width, self.rec.height),
                 px_x as i32,
                 px_y as i32,
                 w,
@@ -4459,14 +4534,16 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 cmv0.y as i32 * 2,
                 cmv0.x as i32 * 2,
                 flt,
-            );
-            mc_predict_block_prep(
+            )?;
+            mc_predict_block_scaled_prep(
                 self.bd,
                 &mut self.scratch_mc1[..w * h],
                 &r1.planes[0].data,
                 r1.planes[0].stride,
                 r1.planes[0].coded_width as i32,
                 r1.planes[0].coded_height as i32,
+                (r1.width, r1.height),
+                (self.rec.width, self.rec.height),
                 px_x as i32,
                 px_y as i32,
                 w,
@@ -4474,7 +4551,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 cmv1.y as i32 * 2,
                 cmv1.x as i32 * 2,
                 flt,
-            );
+            )?;
 
             let dp0 = &mut self.rec.planes[0];
             let off0 = dp0.offset(px_x, px_y);
@@ -4582,13 +4659,15 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                     let off = dp.offset(cpx_x, cpx_y);
                     let stride = dp.stride;
 
-                    mc_predict_block_prep(
+                    mc_predict_block_scaled_prep(
                         self.bd,
                         &mut self.scratch_mc0[..c_area],
                         &rp0.data,
                         rp0.stride,
                         rp0.coded_width as i32,
                         rp0.coded_height as i32,
+                        (r0.width, r0.height),
+                        (self.rec.width, self.rec.height),
                         cpx_x as i32,
                         cpx_y as i32,
                         cw,
@@ -4596,14 +4675,16 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                         (cmv0.y as i32 * 2) >> ss_y,
                         (cmv0.x as i32 * 2) >> ss_x,
                         flt,
-                    );
-                    mc_predict_block_prep(
+                    )?;
+                    mc_predict_block_scaled_prep(
                         self.bd,
                         &mut self.scratch_mc1[..c_area],
                         &rp1.data,
                         rp1.stride,
                         rp1.coded_width as i32,
                         rp1.coded_height as i32,
+                        (r1.width, r1.height),
+                        (self.rec.width, self.rec.height),
                         cpx_x as i32,
                         cpx_y as i32,
                         cw,
@@ -4611,7 +4692,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                         (cmv1.y as i32 * 2) >> ss_y,
                         (cmv1.x as i32 * 2) >> ss_x,
                         flt,
-                    );
+                    )?;
 
                     match comp_type {
                         CompInterType::Average => {
@@ -4808,6 +4889,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                 fsc: false,
                 lossless: seg_lossless,
                 uv_mode: 0,
+                uv_angle: 0,
                 y_mode: 0,
                 y_angle: 0,
                 mrl_index: 0,
@@ -4930,6 +5012,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                         fsc: false,
                         lossless: seg_lossless,
                         uv_mode: 0,
+                        uv_angle: 0,
                         y_mode: 0,
                         y_angle: 0,
                         mrl_index: 0,
@@ -5777,6 +5860,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                     fsc: false,
                     lossless: seg_lossless,
                     uv_mode: 0,
+                    uv_angle: 0,
                     y_mode: 0,
                     y_angle: 0,
                     mrl_index: 0,
@@ -5849,6 +5933,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                     fsc: false,
                     lossless: seg_lossless,
                     uv_mode: 0,
+                    uv_angle: 0,
                     y_mode: 0,
                     y_angle: 0,
                     mrl_index: 0,
@@ -6272,7 +6357,7 @@ fn predict_shared_chroma<BD: BitDepth>(
                         shear.as_ref(),
                     );
                 } else {
-                    mc_predict_block(
+                    mc_predict_block_scaled(
                         bd,
                         &mut dp.data,
                         off,
@@ -6281,6 +6366,8 @@ fn predict_shared_chroma<BD: BitDepth>(
                         rp.stride,
                         rp.coded_width as i32,
                         rp.coded_height as i32,
+                        (reference.width, reference.height),
+                        (rec.width, rec.height),
                         x as i32,
                         y as i32,
                         w,
@@ -6419,6 +6506,54 @@ mod shared_chroma_tests {
             &[150, 1100, 11000, 21000, (93 << 8) | 28, 0, 0, 0]
         );
         assert_eq!(primary.coef.eob_base_y_tok_hf(0, 0), &[200, 21000, 0, 17]);
+    }
+
+    #[test]
+    fn tile_cdf_averaging_rounds_each_contribution_before_count_decay() {
+        let mut first = CdfContext::new(100);
+        let mut second = CdfContext::new(140);
+        first.m.y_mode_set = [1001, 10001, 20001, 93, 17];
+        second.m.y_mode_set = [1000, 14000, 24000, 31, 3];
+        first.mv.joint_shell_set = [22001, 25, 19];
+        second.mv.joint_shell_set = [14000, 31, 3];
+        first
+            .coef
+            .skip(0, 0, 0)
+            .copy_from_slice(&[1001, (31 << 8) | 17]);
+        second
+            .coef
+            .skip(0, 0, 0)
+            .copy_from_slice(&[18000, (93 << 8) | 3]);
+        first
+            .coef
+            .eob_base_y_tok_hf(0, 0)
+            .copy_from_slice(&[1001, 20001, 31, 17]);
+        second
+            .coef
+            .eob_base_y_tok_hf(0, 0)
+            .copy_from_slice(&[901, 28000, (31 << 8) | 3, 0]);
+        let mut saved = first;
+        for (index, tile) in [&first, &second].into_iter().enumerate() {
+            apply_frame_cdf_update(
+                &mut saved,
+                CdfUpdate::Average {
+                    tile,
+                    index,
+                    log2: 1,
+                },
+            );
+        }
+        // Inverse probabilities and counts are shifted separately for each
+        // tile, not after summation; rates come from tile zero.
+        assert_eq!(saved.m.y_mode_set, [1001, 12001, 22001, 93, 9]);
+        assert_eq!(saved.mv.joint_shell_set, [18001, 25, 10]);
+        assert_eq!(saved.coef.skip(0, 0, 0), &[9501, (31 << 8) | 9]);
+        assert_eq!(saved.coef.eob_base_y_tok_hf(0, 0), &[952, 24001, 31, 9]);
+        decay_frame_cdf(&mut saved);
+        assert_eq!(saved.m.y_mode_set, [1001, 12001, 22001, 93, 6]);
+        assert_eq!(saved.mv.joint_shell_set, [18001, 25, 7]);
+        assert_eq!(saved.coef.skip(0, 0, 0), &[9501, (31 << 8) | 6]);
+        assert_eq!(saved.coef.eob_base_y_tok_hf(0, 0), &[952, 24001, 31, 6]);
     }
 
     #[test]

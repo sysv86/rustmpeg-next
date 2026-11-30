@@ -1605,18 +1605,22 @@ impl InterNeighborCtx {
 
     /// Reference-list selection context for reference-list index `ref_list_idx`.
     pub fn single_ref_ctx(&self, ref_list_idx: usize) -> usize {
-        if self.n_ctx == 0 {
-            return 1;
-        }
-        let mut cnt = [0i32; 9];
+        // AV2 v1.0.0 §8.3.2: single_ref shares the comp_ref CDF
+        // selection rule. Only references after the current index contribute
+        // to nextRefsCount; previously rejected indices must not count again.
+        let mut current = 0i32;
+        let mut next = 0i32;
         for i in 0..self.n_ctx {
-            cnt[(self.ref0[i].clamp(-1, 7) + 1) as usize] += 1;
-            cnt[(self.ref1[i].clamp(-1, 7) + 1) as usize] += 1;
+            for reference in [self.ref0[i], self.ref1[i]] {
+                if reference < 0 || reference as usize >= crate::av2::headers::REFS_PER_FRAME {
+                    continue;
+                }
+                let reference = reference as usize;
+                current += i32::from(reference == ref_list_idx);
+                next += i32::from(reference > ref_list_idx);
+            }
         }
-        let mut cnt_rem = self.n_ctx as i32 * 2 - cnt[0] - cnt[8];
-        let cnt_cur = cnt[(ref_list_idx + 1).min(8)];
-        cnt_rem -= cnt_cur;
-        (cnt_cur - cnt_rem + 1).clamp(0, 2) as usize
+        (current - next + 1).clamp(0, 2) as usize
     }
 
     /// `get_snglref_ctx`: 0..=4 context for the single-reference mode symbol.
@@ -1779,6 +1783,32 @@ impl InterNeighborCtx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_ref_context_excludes_previously_rejected_references() {
+        let neighbors = InterNeighborCtx {
+            n_ctx: 2,
+            ref0: [-1, 0],
+            ref1: [-1, -1],
+            ..Default::default()
+        };
+        assert_eq!(neighbors.single_ref_ctx(0), 2);
+        // The first mismatching 64x64 gradient block has these neighbors.
+        // Once reference 0 is rejected, neither current nor later refs occur.
+        assert_eq!(neighbors.single_ref_ctx(1), 1);
+
+        let compound = InterNeighborCtx {
+            n_ctx: 2,
+            ref0: [0, 1],
+            ref1: [2, 7],
+            ..Default::default()
+        };
+        assert_eq!(compound.single_ref_ctx(0), 0);
+        assert_eq!(compound.single_ref_ctx(1), 1);
+        assert_eq!(compound.single_ref_ctx(2), 2);
+        assert_eq!(compound.single_ref_ctx(3), 1);
+        assert_eq!(InterNeighborCtx::default().single_ref_ctx(1), 1);
+    }
 
     #[test]
     fn intra_mode_order_includes_neighbors_for_thin_rectangles() {

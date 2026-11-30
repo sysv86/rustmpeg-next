@@ -2736,6 +2736,7 @@ pub fn interpolate_luma_block_16(
         }
     };
 
+    let tap_origin = if is_affine { 2 } else { 3 };
     let head_room = (14 - bd).max(2);
     let shift1 = 6 - head_room;
     let shift2 = if for_bi_pred { 6 } else { 6 + head_room };
@@ -2764,7 +2765,7 @@ pub fn interpolate_luma_block_16(
                 let px = bx + x as isize + dx;
                 let mut sum = 0i32;
                 for k in 0..8 {
-                    sum += fh[k] * get_p(px + k as isize - 3, py);
+                    sum += fh[k] * get_p(px + k as isize - tap_origin, py);
                 }
                 if for_bi_pred {
                     out[y * w + x] = (sum >> shift1) - (1 << (bd + head_room - 1));
@@ -2784,7 +2785,7 @@ pub fn interpolate_luma_block_16(
                 let px = bx + x as isize + dx;
                 let mut sum = 0i32;
                 for k in 0..8 {
-                    sum += fv[k] * get_p(px, py + k as isize - 3);
+                    sum += fv[k] * get_p(px, py + k as isize - tap_origin);
                 }
                 if for_bi_pred {
                     out[y * w + x] = (sum >> shift1) - (1 << (bd + head_room - 1));
@@ -2801,12 +2802,12 @@ pub fn interpolate_luma_block_16(
     let tmp_h = h + 7;
     let mut tmp = vec![0i32; w * tmp_h];
     for ty in 0..tmp_h {
-        let py = by + ty as isize - 3 + dy;
+        let py = by + ty as isize - tap_origin + dy;
         for x in 0..w {
             let px = bx + x as isize + dx;
             let mut sum = 0i32;
             for k in 0..8 {
-                sum += fh[k] * get_p(px + k as isize - 3, py);
+                sum += fh[k] * get_p(px + k as isize - tap_origin, py);
             }
             tmp[ty * w + x] = sum >> shift1;
         }
@@ -3732,6 +3733,136 @@ fn wp_chroma_entry_active(entry: &super::wp_vb::RefWeightEntry, chroma_log2_deno
         || entry.chroma_weight[1] != id
         || entry.chroma_offset[0] != 0
         || entry.chroma_offset[1] != 0
+}
+
+/// Native-depth affine 4x4 luma prediction in centered internal precision.
+/// H.266 §8.5.6.3.2 Table 30 and §8.5.6.4.
+pub(crate) fn affine_luma_internal_16(
+    plane: &Plane16,
+    bx: usize,
+    by: usize,
+    mv: Mv,
+    prof: Option<(&[i32; 16], &[i32; 16])>,
+) -> Vec<i32> {
+    let mut pred =
+        interpolate_luma_block_16(plane, bx as isize, by as isize, 4, 4, mv, true, true, false);
+    let Some((dx, dy)) = prof else {
+        return pred;
+    };
+    let head_room = (14 - i32::from(plane.bit_depth)).max(2);
+    let mut extended = [0i32; 36];
+    let ox = bx as isize + ((mv.hor + 8) >> 4) as isize - 1;
+    let oy = by as isize + ((mv.ver + 8) >> 4) as isize - 1;
+    for y in 0..6 {
+        for x in 0..6 {
+            extended[y * 6 + x] = if x == 0 || y == 0 || x == 5 || y == 5 {
+                (sample_clamped_16(plane, ox + x as isize, oy + y as isize) << head_room)
+                    - IF_INTERNAL_OFFS
+            } else {
+                pred[(y - 1) * 4 + x - 1]
+            };
+        }
+    }
+    let limit = 1i32 << 13.max(i32::from(plane.bit_depth) + 1);
+    for y in 0..4 {
+        for x in 0..4 {
+            let i = y * 4 + x;
+            let j = (y + 1) * 6 + x + 1;
+            let gx = (extended[j + 1] >> 6) - (extended[j - 1] >> 6);
+            let gy = (extended[j + 6] >> 6) - (extended[j - 6] >> 6);
+            pred[i] += (gx * dx[i] + gy * dy[i]).clamp(-limit, limit - 1);
+        }
+    }
+    pred
+}
+
+/// H.266 §8.5.6.6: combine native-depth, centered intermediate predictions
+/// after affine interpolation (and optional luma PROF).
+pub(crate) fn combine_affine_predictions_16(
+    pred: [Option<Vec<i32>>; 2],
+    ref_idx: [i8; 2],
+    bcw: u8,
+    comp: usize,
+    bit_depth: u8,
+    wp: Option<&super::wp_vb::PredWeightTable>,
+) -> Vec<i32> {
+    let head_room = (14 - i32::from(bit_depth)).max(2);
+    let max = (1i32 << bit_depth) - 1;
+    let entry = |l: usize| {
+        wp.and_then(|t| {
+            let weights = if l == 0 { &t.l0_weights } else { &t.l1_weights };
+            weights.get(usize::try_from(ref_idx[l]).ok()?)
+        })
+    };
+    let denom = wp.map_or(0, |t| {
+        if comp == 0 {
+            t.luma_log2_weight_denom
+        } else {
+            t.chroma_log2_weight_denom
+        }
+    });
+    let active = |l| {
+        entry(l).is_some_and(|e| {
+            if comp == 0 {
+                wp_luma_entry_active(e, denom)
+            } else {
+                wp_chroma_entry_active(e, denom)
+            }
+        })
+    };
+    let weights = |l| {
+        entry(l).map_or((1i32 << denom, 0), |e| {
+            if comp == 0 {
+                (e.luma_weight, e.luma_offset)
+            } else {
+                (e.chroma_weight[comp - 1], e.chroma_offset[comp - 1])
+            }
+        })
+    };
+    let unsigned = |p: Vec<i32>| {
+        p.into_iter()
+            .map(|v| v + IF_INTERNAL_OFFS)
+            .collect::<Vec<_>>()
+    };
+    match pred {
+        [Some(a), Some(b)] => if bcw == BCW_DEFAULT && (active(0) || active(1)) {
+            let (w0, o0) = weights(0);
+            let (w1, o1) = weights(1);
+            super::wp_vb::apply_weighted_pred_bi(
+                &unsigned(a),
+                &unsigned(b),
+                w0,
+                o0,
+                w1,
+                o1,
+                denom,
+                bit_depth,
+            )
+        } else {
+            weighted_average_bi_16(&a, &b, bcw, bit_depth)
+        }
+        .into_iter()
+        .map(i32::from)
+        .collect(),
+        [Some(a), None] | [None, Some(a)] => {
+            // The active list is determined by the valid reference index.
+            let l = usize::from(ref_idx[0] < 0);
+            if active(l) {
+                let (w, o) = weights(l);
+                super::wp_vb::apply_weighted_pred_uni(&unsigned(a), w, o, denom, bit_depth)
+                    .into_iter()
+                    .map(i32::from)
+                    .collect()
+            } else {
+                a.into_iter()
+                    .map(|v| {
+                        ((v + IF_INTERNAL_OFFS + (1 << (head_room - 1))) >> head_room).clamp(0, max)
+                    })
+                    .collect()
+            }
+        }
+        [None, None] => Vec::new(),
+    }
 }
 
 /// Produce 8/10/12-bit luma and multi-chroma-format (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`)

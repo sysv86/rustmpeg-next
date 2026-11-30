@@ -84,9 +84,7 @@ use crate::av2::screen::{
 use crate::av2::segment::{
     SegmentCoder, SegmentMap, VaqPlan, encode_delta_q, encode_segment_id, segment_qindex,
 };
-use crate::av2::tables::{
-    BLOCK_DIMENSIONS, MAX_TXFM_SIZE_FOR_BS, SS_BS, TXFM_DIMENSIONS, TXTP_FROM_UVMODE,
-};
+use crate::av2::tables::{BLOCK_DIMENSIONS, MAX_TXFM_SIZE_FOR_BS, SS_BS, TXFM_DIMENSIONS};
 use crate::av2::threading::{TileJob, execute_tiles_parallel};
 use crate::av2::transform::{fwd_txfm_2d, inv_txfm_add};
 use crate::av2::txpart::{
@@ -3222,6 +3220,14 @@ impl<'a, BD: BitDepth> TileEncodeState<'a, BD> {
                 for x4 in 0..pw4 {
                     let tx_px = ox + x4 * 4;
                     let ty_px = oy + y4 * 4;
+                    // Match the transform-block syntax's coded MI boundary
+                    // check (§5.20.7.24), even when backing planes are padded.
+                    if ty_px >= rec_ch {
+                        break;
+                    }
+                    if tx_px >= rec_cw {
+                        break;
+                    }
                     let hl = have_left || x4 > 0;
                     let ht = have_top || y4 > 0;
                     let tx4 = ox / 4 + x4;
@@ -4781,11 +4787,7 @@ impl<'a, BD: BitDepth> TileEncodeState<'a, BD> {
             let uvt = if seg_lossless && uvtx == 0 {
                 txtp::WHT_WHT as u16
             } else {
-                crate::av2::transform::derive_chroma_txtp(
-                    TXTP_FROM_UVMODE[um as usize] as u32,
-                    uv_tdim,
-                    uvtx,
-                ) as u16
+                crate::av2::transform::derive_intra_chroma_txtp(um, ua, uvtx) as u16
             };
 
             let mut ac_q3 = [0i16; 32 * 32];
@@ -6664,25 +6666,15 @@ impl<'a, BD: BitDepth> TileEncodeState<'a, BD> {
                 let same_refs = self.seqhdr.num_same_ref_comp as usize;
                 let mut n = 0usize;
                 let target_refs = [comp_ref0, comp_ref1];
-                let mut cnt = [0u8; 9];
-                if nb.top.is_some() {
-                    cnt[(nb.ref0[0].clamp(-1, 7) + 1) as usize] += 1;
-                    cnt[(nb.ref1[0].clamp(-1, 7) + 1) as usize] += 1;
-                }
-                if nb.left.is_some() {
-                    cnt[(nb.ref0[1].clamp(-1, 7) + 1) as usize] += 1;
-                    cnt[(nb.ref1[1].clamp(-1, 7) + 1) as usize] += 1;
-                }
-                let mut cnt_rem = nb.n_ctx as i32 * 2 - cnt[0] as i32 - cnt[8] as i32;
                 let mut maybe_same_ref = same_refs != 0;
                 let mut dir = 0usize;
                 let mut i = 0usize;
                 while i < n_refs + n - 2 + (maybe_same_ref as usize) {
-                    let cnt_cur = cnt[i + 1] as i32;
-                    cnt_rem -= cnt_cur;
                     let is_target = i == target_refs[n];
                     if !(n == 0 && (i == 2 || (i >= n_refs - 2 && i + 1 >= same_refs))) {
-                        let ctx = (cnt_cur - cnt_rem + 1).clamp(0, 2) as usize;
+                        // Compound and single reference symbols share the
+                        // count_refs context over NPosBuf (§8.3.2).
+                        let ctx = nb.single_ref_ctx(i);
                         if n == 0 {
                             self.msac
                                 .encode_bool_adapt(is_target as u32, self.cdf.m.comp_ref0(ctx, i));
@@ -6705,7 +6697,6 @@ impl<'a, BD: BitDepth> TileEncodeState<'a, BD> {
                         maybe_same_ref = (!is_target) && (i + 1 < same_refs);
                         if is_target {
                             i = i.wrapping_sub(1);
-                            cnt_rem += cnt_cur;
                         }
                     }
                     i = i.wrapping_add(1);

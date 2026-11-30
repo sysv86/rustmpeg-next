@@ -132,6 +132,8 @@ def av2_cases(experimental):
     # name, format, frame count, QP, tool configuration (CLI order)
     cases = [
         ("lossless", Format(64, 64), 3, 0, ()),
+        ("lossless-edge-56x40", Format(56, 40), 1, 0, ()),
+        ("lossless-edge-72x56", Format(72, 56), 1, 0, ()),
         ("edge", Format(100, 68), 3, 20, ()),
         ("10bit", Format(96, 64, 10), 3, 100, ()),
         ("deblock-10bit", Format(256, 192, 10), 3, 100, (0, 0, 1, 0, 0, 0, 0, 0, 0, 0)),
@@ -259,6 +261,188 @@ def check_av2(args, directory, case=None, source=None):
     return "; ".join(passes)
 
 
+def check_av2_grain(args, directory, case=None, source=None):
+    """Require exact clean and grained output, and actual grain synthesis."""
+    outputs = []
+    fmt = count = None
+    for flag in (0, 1):
+        ours = directory / f"ours-{flag}.y4m"
+        dav = directory / f"dav2d-{flag}.y4m"
+        avm = directory / f"avmdec-{flag}.y4m"
+        run(directory, f"dav2d-{flag}", [
+            args.dav2d, "-i", source, "-o", dav, "--threads", 1,
+            "--framedelay", 1, "--strict", 1, "--filmgrain", flag, "-q",
+        ], args.timeout)
+        run(directory, f"avmdec-{flag}", [
+            args.avmdec, "--threads=1", *(["--skip-film-grain"] if not flag else []),
+            "-o", avm, source,
+        ], args.timeout)
+        if fmt is None:
+            with dav.open("rb") as stream:
+                fmt = y4m_format(stream)
+            if fmt.depth not in (8, 10):
+                raise ValueError("film-grain fixture must use AV2 v1.0.0 bit depth")
+        count = compare_y4m(dav, avm, fmt, count)
+        run(directory, f"decode-{flag}", [
+            args.examples / "av2_decode", source, ours, fmt.depth, flag,
+        ], args.timeout)
+        compare_y4m(ours, dav, fmt, count)
+        outputs.append(ours)
+
+    # Compare actual samples, excluding Y4M headers and frame tags.
+    changed = 0
+    with outputs[0].open("rb") as clean, outputs[1].open("rb") as grained:
+        y4m_format(clean)
+        y4m_format(grained)
+        for a, b in zip(y4m_frames(clean, fmt), y4m_frames(grained, fmt), strict=True):
+            changed += a != b
+    if not changed:
+        raise ValueError("film-grain regression did not change any decoded samples")
+    return f"{count} pictures exact in both grain modes against both oracles; {changed} changed"
+
+
+def numbered_pictures(directory, pattern, first):
+    """Reject gaps, duplicate indices, and unexpected files."""
+    pictures = {}
+    for path in directory.iterdir():
+        match = re.fullmatch(pattern, path.name)
+        if match is None or not path.is_file():
+            raise ValueError(f"unexpected picture file {path.name}")
+        index = int(match[1])
+        if index in pictures:
+            raise ValueError(f"duplicate picture index {index}")
+        pictures[index] = (path, match.groups()[1:])
+    if not pictures or sorted(pictures) != list(range(first, first + len(pictures))):
+        raise ValueError(f"missing or non-contiguous pictures in {directory.name}")
+    return [pictures[i] for i in sorted(pictures)]
+
+
+def single_y4m_picture(path):
+    with path.open("rb") as stream:
+        fmt = y4m_format(stream)
+        frames = y4m_frames(stream, fmt)
+        payload = next(frames, None)
+        if payload is None or next(frames, None) is not None:
+            raise ValueError(f"{path.name}: expected exactly one picture")
+    return fmt, payload
+
+
+def check_av2_resized(args, directory, case=None, source=None, *, grain=0):
+    """Compare variable-size 8/10-bit I420 pictures against two independent oracles."""
+    ours, dav, avm = (directory / name for name in ("ours", "dav2d", "avmdec"))
+    dav.mkdir()
+    avm.mkdir()
+    commands = [
+        ("dav2d", [args.dav2d, "-i", source, "-o", dav / "%n-%w-%h.y4m",
+                   "--threads", 1, "--framedelay", 1, "--strict", 1,
+                   "--filmgrain", grain, "-q"]),
+        ("avmdec", [args.avmdec, "--threads=1", "--i420",
+                    *(["--skip-film-grain"] if not grain else []),
+                    "-o", avm / "%9-%w-%h.yuv", source]),
+    ]
+    failures, passes, completed = [], [], set()
+    for name, command in commands:
+        try:
+            run(directory, name, command, args.timeout)
+            completed.add(name)
+        except (OSError, ValueError) as exc:
+            failures.append(str(exc))
+
+    try:
+        reference = numbered_pictures(dav, r"(\d+)-(\d+)-(\d+)\.y4m", 0)
+        depth = single_y4m_picture(reference[0][0])[0].depth
+        if depth not in (8, 10):
+            raise ValueError(f"unsupported resized fixture depth {depth}")
+        run(directory, "decode", [args.examples / "av2_decode", source, ours,
+                                  depth, grain, "--frames-dir"], args.timeout)
+        completed.add("decode")
+    except (OSError, ValueError) as exc:
+        failures.append(str(exc))
+
+    pictures = {}
+    for name, folder, pattern, first in (
+            ("dav2d", dav, r"(\d+)-(\d+)-(\d+)\.y4m", 0),
+            ("avmdec", avm, r"(\d+)-(\d+)-(\d+)\.yuv", 1),
+            ("decode", ours, r"(\d{8,})\.y4m", 0)):
+        try:
+            pictures[name] = numbered_pictures(folder, pattern, first)
+        except (OSError, ValueError) as exc:
+            failures.append(f"{name}: {exc}")
+
+    # Always compare the external oracles, even when local decoding fails.
+    # A matching prefix from a failed decoder is evidence, not a passing case.
+    if "dav2d" in pictures:
+        reference = pictures["dav2d"]
+        geometry = []
+        for path, dimensions in reference:
+            fmt, _ = single_y4m_picture(path)
+            if (fmt.depth not in (8, 10) or fmt.chroma != "420"
+                    or (fmt.width, fmt.height) != tuple(map(int, dimensions))):
+                raise ValueError(f"{path.name}: expected named 8/10-bit I420 geometry")
+            geometry.append((fmt.width, fmt.height))
+        if len(set(geometry)) < 2:
+            failures.append("resized fixture did not change picture dimensions")
+        for name in ("avmdec", "decode"):
+            if name not in pictures:
+                continue
+            candidate = pictures[name]
+            matched = 0
+            try:
+                for i, ((ref_path, _), (path, dimensions)) in enumerate(
+                        zip(reference, candidate)):
+                    fmt, expected = single_y4m_picture(ref_path)
+                    if name == "avmdec":
+                        if (fmt.width, fmt.height) != tuple(map(int, dimensions)):
+                            raise ValueError(f"picture {i + 1}: geometry differs")
+                        if path.stat().st_size != fmt.frame_bytes:
+                            raise ValueError(f"picture {i + 1}: raw payload length differs")
+                        actual = path.read_bytes()
+                    else:
+                        actual_fmt, actual = single_y4m_picture(path)
+                        if actual_fmt != fmt:
+                            raise ValueError(f"picture {i + 1}: geometry differs")
+                    if actual != expected:
+                        first = next(j for j, (x, y) in enumerate(zip(actual, expected))
+                                     if x != y)
+                        raise ValueError(f"picture {i + 1}: first different byte {first}; "
+                                         f"{sum(x != y for x, y in zip(actual, expected))} differing bytes")
+                    matched += 1
+                if len(candidate) != len(reference):
+                    raise ValueError(f"picture count {len(candidate)} != {len(reference)}")
+                if name in completed and "dav2d" in completed:
+                    passes.append(f"dav2d/{name}: {matched} pictures exact")
+                else:
+                    failures.append(f"dav2d/{name}: {matched} matching pictures, incomplete execution")
+            except (OSError, ValueError, KeyError) as exc:
+                failures.append(f"dav2d/{name}: {matched} matching prefix pictures; {exc}")
+    if failures:
+        raise ValueError("; ".join(passes + failures))
+    return "; ".join(passes)
+
+
+def check_av2_resized_grain(args, directory, case=None, source=None):
+    """Require exact variable-size output in both grain modes."""
+    outputs = []
+    for flag in (0, 1):
+        mode_dir = directory / f"grain-{flag}"
+        mode_dir.mkdir()
+        check_av2_resized(args, mode_dir, source=source, grain=flag)
+        outputs.append(numbered_pictures(mode_dir / "ours", r"(\d{8,})\.y4m", 0))
+    if len(outputs[0]) != len(outputs[1]):
+        raise ValueError("grain changes picture count")
+    changed = 0
+    for (clean, _), (grained, _) in zip(*outputs, strict=True):
+        fmt, before = single_y4m_picture(clean)
+        other_fmt, after = single_y4m_picture(grained)
+        if fmt != other_fmt:
+            raise ValueError("grain changes picture geometry")
+        changed += before != after
+    if not changed:
+        raise ValueError("film-grain regression did not change any decoded samples")
+    return (f"{len(outputs[0])} pictures exact in both grain modes against both oracles; "
+            f"{changed} changed")
+
+
 def check_vvc(args, directory, case=None, source=None):
     output = directory / "ours.yuv"
     oracle = directory / "vtm.yuv"
@@ -331,6 +515,12 @@ def main():
     parser.add_argument("--vtm", default="DecoderApp")
     parser.add_argument("--vvdec", default="vvdecapp")
     parser.add_argument("--av2-input", type=Path, action="append", default=[], help="independent IVF stream")
+    parser.add_argument("--av2-resized-input", type=Path, action="append", default=[],
+                        help="independent variable-size 8/10-bit I420 IVF stream; requires AVM")
+    parser.add_argument("--av2-grain-input", type=Path, action="append", default=[],
+                        help="independent IVF with active film grain; requires AVM")
+    parser.add_argument("--av2-resized-grain-input", type=Path, action="append", default=[],
+                        help="variable-size IVF with active film grain; requires AVM")
     parser.add_argument("--vvc-input", type=Path, action="append", default=[], help="independent 8/10-bit Annex-B stream")
     parser.add_argument("--vvc-manifest", type=Path, action="append", default=[],
                         help="manifest from generate-vvc-oracle-fixtures.py")
@@ -340,6 +530,12 @@ def main():
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("timeout must be positive")
+    if args.av2_resized_input and not args.avmdec:
+        parser.error("--av2-resized-input requires --avmdec")
+    if args.av2_grain_input and not args.avmdec:
+        parser.error("--av2-grain-input requires --avmdec")
+    if args.av2_resized_grain_input and not args.avmdec:
+        parser.error("--av2-resized-grain-input requires --avmdec")
     args.examples = args.examples.resolve()
     tasks = []
     if args.codec in ("av2", "both"):
@@ -347,6 +543,12 @@ def main():
                      for case in av2_cases(args.experimental_av2_12bit))
         tasks.extend((f"av2-external-{i}", check_av2, None, path.resolve())
                      for i, path in enumerate(args.av2_input, 1))
+        tasks.extend((f"av2-resized-{i}", check_av2_resized, None, path.resolve())
+                     for i, path in enumerate(args.av2_resized_input, 1))
+        tasks.extend((f"av2-grain-{i}", check_av2_grain, None, path.resolve())
+                     for i, path in enumerate(args.av2_grain_input, 1))
+        tasks.extend((f"av2-resized-grain-{i}", check_av2_resized_grain, None, path.resolve())
+                     for i, path in enumerate(args.av2_resized_grain_input, 1))
     if args.codec in ("vvc", "both"):
         tasks.extend((f"vvc-{case[0]}", check_vvc, case, None) for case in vvc_cases())
         tasks.extend((f"vvc-external-{i}", check_vvc, None, path.resolve())

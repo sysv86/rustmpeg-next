@@ -41,12 +41,30 @@ impl CoeffScan {
     /// scanned (`getNonzeroTuSize`); the raster indices keep the full block
     /// stride because VTM's `last_sig_coeff` maps into the full block width.
     pub fn new(width: usize, height: usize) -> Self {
+        Self::with_coded_extent(width, height, width.min(32), height.min(32))
+    }
+
+    /// H.266 §7.3.11.11: SBT with MTS reduces a 32-sample axis to 16
+    /// coded coefficients when the other axis is smaller than 64.
+    pub(crate) fn new_sbt(width: usize, height: usize) -> Self {
+        let coded_w = if width == 32 && height < 64 {
+            16
+        } else {
+            width.min(32)
+        };
+        let coded_h = if height == 32 && width < 64 {
+            16
+        } else {
+            height.min(32)
+        };
+        Self::with_coded_extent(width, height, coded_w, coded_h)
+    }
+
+    fn with_coded_extent(width: usize, height: usize, capped_w: usize, capped_h: usize) -> Self {
         assert!(width.is_power_of_two() && height.is_power_of_two());
-        let (log2_cg_w, log2_cg_h) = coefficient_group_log2(width, height);
+        let (log2_cg_w, log2_cg_h) = coefficient_group_log2(capped_w, capped_h);
         let cg_w = 1usize << log2_cg_w;
         let cg_h = 1usize << log2_cg_h;
-        let capped_w = width.min(32);
-        let capped_h = height.min(32);
         let width_in_groups = capped_w >> log2_cg_w;
         let height_in_groups = capped_h >> log2_cg_h;
 
@@ -76,6 +94,13 @@ impl CoeffScan {
             xy,
             group_xy,
         }
+    }
+
+    /// Extent of the coded coefficient region; the transform stride remains
+    /// the full block width. The last grouped diagonal position is its
+    /// bottom-right coefficient.
+    pub(crate) fn coded_extent(&self) -> (usize, usize) {
+        self.xy.last().map_or((0, 0), |&(x, y)| (x + 1, y + 1))
     }
 
     /// Index of the last coefficient group.
