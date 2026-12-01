@@ -3643,9 +3643,11 @@ fn reconstruct_spatial_affine(
             .ok_or_else(|| VvcError::Bitstream("missing affine reference picture".into()))
     };
     let refs = [reference(0)?, reference(1)?];
+    let cw_tot = if g.has_chroma { w / g.sub_w } else { 0 };
+    let ch_tot = if g.has_chroma { h / g.sub_h } else { 0 };
     let mut py = vec![0; w * h];
-    let mut pcb = vec![0; w * h / 4];
-    let mut pcr = vec![0; w * h / 4];
+    let mut pcb = vec![0; cw_tot * ch_tot];
+    let mut pcr = vec![0; cw_tot * ch_tot];
     for sy in 0..rows {
         for sx in 0..cols {
             let i = sy * cols + sx;
@@ -3676,13 +3678,19 @@ fn reconstruct_spatial_affine(
                 py[(sy * 4 + j) * w + sx * 4..(sy * 4 + j) * w + sx * 4 + 4]
                     .copy_from_slice(&y[j * 4..j * 4 + 4]);
             }
-            if sx % 2 == 0 && sy % 2 == 0 {
+            if g.has_chroma && sx.is_multiple_of(g.sub_w) && sy.is_multiple_of(g.sub_h) {
+                let dx_sb = g.sub_w - 1;
+                let dy_sb = g.sub_h - 1;
                 for (comp, out) in [(1, &mut pcb), (2, &mut pcr)] {
                     let pred = std::array::from_fn(|l| {
                         refs[l].map(|r| {
                             let mvs = &vectors[l].0;
-                            let (a, b) = (mvs[i], mvs[(sy + 1) * cols + sx + 1]);
-                            let mv = Mv::new(a.hor + b.hor, a.ver + b.ver).shr_round(1);
+                            let mv = if dx_sb == 0 && dy_sb == 0 {
+                                mvs[i]
+                            } else {
+                                let (a, b) = (mvs[i], mvs[(sy + dy_sb) * cols + sx + dx_sb]);
+                                Mv::new(a.hor + b.hor, a.ver + b.ver).shr_round(1)
+                            };
                             inter::interpolate_chroma_block_format_16(
                                 if comp == 1 { &r.u } else { &r.v },
                                 (bx / g.sub_w) as isize,
@@ -3703,8 +3711,10 @@ fn reconstruct_spatial_affine(
                         g.bit_depth,
                         wp,
                     );
+                    let cx_off = (sx * 4) / g.sub_w;
+                    let cy_off = (sy * 4) / g.sub_h;
                     for j in 0..4 {
-                        let start = (sy * 2 + j) * (w / 2) + sx * 2;
+                        let start = (cy_off + j) * cw_tot + cx_off;
                         out[start..start + 4].copy_from_slice(&c[j * 4..j * 4 + 4]);
                     }
                 }
@@ -5815,8 +5825,10 @@ impl Gen<'_> {
         let max_val = self.max_val();
         let chroma = if comp == 1 { &self.u } else { &self.v };
         let luma = &self.y;
-        let xtb = xc * 2;
-        let ytb = yc * 2;
+        let sw = self.sub_w;
+        let sh = self.sub_h;
+        let xtb = xc * sw;
+        let ytb = yc * sh;
         let avail_l = xc > 0 && self.decoded_at(false, xc - 1, yc);
         let avail_t = yc > 0 && self.decoded_at(false, xc, yc - 1);
         let ctu_h = self.ctu;
@@ -5870,8 +5882,11 @@ impl Gen<'_> {
         let mut count = 0usize;
 
         let top_ds = |x: usize| -> i32 {
-            let lx = 2 * x as isize;
-            if b_ctu_boundary {
+            if sw == 1 && sh == 1 {
+                return py(x as isize, -1);
+            }
+            let lx = (sw * x) as isize;
+            if sh == 1 || b_ctu_boundary {
                 (py(lx - 1, -1) + 2 * py(lx, -1) + py(lx + 1, -1) + 2) >> 2
             } else if vert_collocated {
                 (py(lx, -3) + py(lx - 1, -2) + 4 * py(lx, -2) + py(lx + 1, -2) + py(lx, -1) + 4)
@@ -5888,8 +5903,13 @@ impl Gen<'_> {
             }
         };
         let left_ds = |y: usize| -> i32 {
-            let ly = 2 * y as isize;
-            if vert_collocated {
+            if sw == 1 && sh == 1 {
+                return py(-1, y as isize);
+            }
+            let ly = (sh * y) as isize;
+            if sh == 1 {
+                (py(-3, ly) + 2 * py(-2, ly) + py(-1, ly) + 2) >> 2
+            } else if vert_collocated {
                 (py(-2, ly - 1) + py(-3, ly) + 4 * py(-2, ly) + py(-1, ly) + py(-2, ly + 1) + 4)
                     >> 3
             } else {
@@ -5941,10 +5961,14 @@ impl Gen<'_> {
 
         let mut out = vec![0i32; w * h];
         for y in 0..h {
-            let ly = 2 * y as isize;
+            let ly = (sh * y) as isize;
             for x in 0..w {
-                let lx = 2 * x as isize;
-                let ds = if vert_collocated {
+                let lx = (sw * x) as isize;
+                let ds = if sw == 1 && sh == 1 {
+                    py(lx, ly)
+                } else if sh == 1 {
+                    (py(lx - 1, ly) + 2 * py(lx, ly) + py(lx + 1, ly) + 2) >> 2
+                } else if vert_collocated {
                     (py(lx, ly - 1)
                         + py(lx - 1, ly)
                         + 4 * py(lx, ly)
@@ -6337,19 +6361,17 @@ fn mark_tu(g: &mut Gen<'_>, t: &TuData) {
         } else {
             &mut g.tu_cbf_v
         };
-        for yy in (y / g.sub_h)..((y + h).div_ceil(g.sub_h)).min(g.cgrid_h) {
-            for xx in (x / g.sub_w)..((x + w).div_ceil(g.sub_w)).min(g.cgrid_w) {
+        for yy in y..(y + h).min(g.cgrid_h) {
+            for xx in x..(x + w).min(g.cgrid_w) {
                 // H.266 §8.8.3.5 counts the joint residual flag for both
                 // chroma components, even when only one carries coefficients.
                 cbf_map[yy * g.cgrid_w + xx] = t.cbf || t.joint != 0;
-                if yy < g.tu_c_h && xx < g.tu_c_w {
-                    g.tu_joint_c[yy * g.tu_c_w + xx] = t.joint == 3;
-                }
+                g.dec_c[yy * g.cgrid_w + xx] = true;
             }
         }
-        for yy in y..(y + h).min(g.cgrid_h) {
-            for xx in x..(x + w).min(g.cgrid_w) {
-                g.dec_c[yy * g.cgrid_w + xx] = true;
+        for yy in (y / 2)..((y + h).div_ceil(2)).min(g.tu_c_h) {
+            for xx in (x / 2)..((x + w).div_ceil(2)).min(g.tu_c_w) {
+                g.tu_joint_c[yy * g.tu_c_w + xx] = t.joint == 3;
             }
         }
     }
@@ -6761,20 +6783,14 @@ fn apply_deblock(g: &mut Gen<'_>) {
                 &g.tu_wc, &g.tu_hc, &g.tu_v, cvis_w, cvis_h, g.tu_c_w, g.tu_c_h,
             )
         };
-        // Chroma edges live on a 2-sample grid (4 luma samples at 4:2:0) and
-        // each decision group spans two samples along the edge
-        // (VTM `xEdgeFilterChroma`, `loopLength = pelsInPartChromaV = 2`).
-        let mut x = 2usize;
+        // VTM `xEdgeFilterChroma`: `loopLength = 4 / sub_h` (ver) or `4 / sub_w` (hor),
+        // and chroma edges lie on the 8-sample chroma grid (`GRID_SIZE_CHR = 8`).
+        let group_v = (4 / g.sub_h).max(2);
+        let group_h = (4 / g.sub_w).max(2);
+        let mut x = 8usize;
         while x < cw {
             let mut y = 0usize;
-            // VTM `xEdgeFilterChroma` skips chroma edges that are not on the
-            // 8-sample chroma grid when the minimum chroma part is smaller than
-            // `GRID_SIZE_CHR` (`DeblockingFilter.cpp:1221-1229`).
-            if x % 8 != 0 {
-                x += 2;
-                continue;
-            }
-            while y + 2 <= ch {
+            while y + group_v <= ch {
                 let lc = (y / 2) * tuw + (x / 2 - 1);
                 let rc = (y / 2) * tuw + x / 2;
                 if cmap[lc] != u32::MAX && cmap[rc] != u32::MAX && cmap[lc] != cmap[rc] {
@@ -6782,8 +6798,8 @@ fn apply_deblock(g: &mut Gen<'_>) {
                     let qp = deblock_chroma_qp(g, lc, rc, comp);
                     let plane = if comp == 1 { &mut g.u } else { &mut g.v };
                     let (lp, lq) = chroma_lens(wmap[lc], wmap[rc], false);
-                    let mut lines = [[0i32; 8]; 2];
-                    for (i, line) in lines.iter_mut().enumerate() {
+                    let mut lines = [[0i32; 8]; 4];
+                    for (i, line) in lines.iter_mut().take(group_v).enumerate() {
                         let yy = (y + i).min(ch - 1);
                         for (k, v) in line.iter_mut().enumerate() {
                             let xx =
@@ -6791,8 +6807,17 @@ fn apply_deblock(g: &mut Gen<'_>) {
                             *v = i32::from(plane.get(xx, yy));
                         }
                     }
-                    filter::deblock_chroma_edge(&mut lines, qp, bs, beta_c, tc_c, lp, lq, bd);
-                    for (i, line) in lines.iter().enumerate() {
+                    filter::deblock_chroma_edge(
+                        &mut lines[..group_v],
+                        qp,
+                        bs,
+                        beta_c,
+                        tc_c,
+                        lp,
+                        lq,
+                        bd,
+                    );
+                    for (i, line) in lines.iter().take(group_v).enumerate() {
                         let yy = (y + i).min(ch - 1);
                         for k in 0..8 {
                             let xx =
@@ -6801,18 +6826,14 @@ fn apply_deblock(g: &mut Gen<'_>) {
                         }
                     }
                 }
-                y += 2;
+                y += group_v;
             }
-            x += 2;
+            x += 8;
         }
-        let mut y = 2usize;
+        let mut y = 8usize;
         while y < ch {
-            if y % 8 != 0 {
-                y += 2;
-                continue;
-            }
             let mut x = 0usize;
-            while x + 2 <= cw {
+            while x + group_h <= cw {
                 let tc_cell = ((y / 2 - 1) * tuw) + x / 2;
                 let bc = (y / 2) * tuw + x / 2;
                 if cmap[tc_cell] != u32::MAX && cmap[bc] != u32::MAX && cmap[tc_cell] != cmap[bc] {
@@ -6821,8 +6842,8 @@ fn apply_deblock(g: &mut Gen<'_>) {
                     let plane = if comp == 1 { &mut g.u } else { &mut g.v };
                     let (lp, lq) =
                         chroma_lens(hmap[tc_cell], hmap[bc], y.is_multiple_of(g.ctu / g.sub_h));
-                    let mut lines = [[0i32; 8]; 2];
-                    for (i, line) in lines.iter_mut().enumerate() {
+                    let mut lines = [[0i32; 8]; 4];
+                    for (i, line) in lines.iter_mut().take(group_h).enumerate() {
                         let xx = (x + i).min(cw - 1);
                         for (k, v) in line.iter_mut().enumerate() {
                             let yy =
@@ -6830,8 +6851,17 @@ fn apply_deblock(g: &mut Gen<'_>) {
                             *v = i32::from(plane.get(xx, yy));
                         }
                     }
-                    filter::deblock_chroma_edge(&mut lines, qp, bs, beta_c, tc_c, lp, lq, bd);
-                    for (i, line) in lines.iter().enumerate() {
+                    filter::deblock_chroma_edge(
+                        &mut lines[..group_h],
+                        qp,
+                        bs,
+                        beta_c,
+                        tc_c,
+                        lp,
+                        lq,
+                        bd,
+                    );
+                    for (i, line) in lines.iter().take(group_h).enumerate() {
                         let xx = (x + i).min(cw - 1);
                         for k in 0..8 {
                             let yy =
@@ -6840,9 +6870,9 @@ fn apply_deblock(g: &mut Gen<'_>) {
                         }
                     }
                 }
-                x += 2;
+                x += group_h;
             }
-            y += 2;
+            y += 8;
         }
         let _ = tuh;
     }
@@ -7004,6 +7034,8 @@ fn apply_alf(g: &mut Gen<'_>) -> Result<(), VvcError> {
                     g.vis_w,
                     g.vis_h,
                     ctu,
+                    g.sub_w,
+                    g.sub_h,
                     g.bit_depth,
                 );
             }
@@ -7028,6 +7060,8 @@ fn ccalf_block(
     vis_lw: usize,
     vis_lh: usize,
     ctu_l: usize,
+    sub_w: usize,
+    sub_h: usize,
     bit_depth: u8,
 ) {
     let bd = bit_depth.clamp(8, 12);
@@ -7051,7 +7085,7 @@ fn ccalf_block(
         i32::from(coeffs[6]),
     ];
     for y in y0..(y0 + h).min(ch) {
-        let ly = (y * 2) as isize;
+        let ly = (y * sub_h) as isize;
         let pos = (ly as usize) & (ctu_l - 1);
         let (above, below, below2) = if pos == vb_pos.saturating_sub(2) || pos == vb_pos + 1 {
             (ly - 1, ly + 1, ly + 1)
@@ -7061,7 +7095,7 @@ fn ccalf_block(
             (ly - 1, ly + 1, ly + 2)
         };
         for x in x0..(x0 + w).min(cw) {
-            let lx = (x * 2) as isize;
+            let lx = (x * sub_w) as isize;
             let cur = get(lx, ly);
             let mut sum = c[0] * (get(lx, above) - cur);
             sum += c[1] * (get(lx - 1, ly) - cur);

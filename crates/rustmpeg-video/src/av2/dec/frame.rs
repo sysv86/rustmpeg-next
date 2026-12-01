@@ -3831,16 +3831,14 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
                                 self.frame_mi_w,
                                 self.frame_mi_h,
                             );
-                            if bw4.min(bh4) >= 2 && gm.affine != 0 {
-                                warp_model = Some((
-                                    gm.matrix,
-                                    Some([
-                                        gm.abcd[0] as i32,
-                                        gm.abcd[1] as i32,
-                                        gm.abcd[2] as i32,
-                                        gm.abcd[3] as i32,
-                                    ]),
-                                ));
+                            if bw4.min(bh4) >= 2 {
+                                let shear = (gm.affine != 0).then_some([
+                                    gm.abcd[0] as i32,
+                                    gm.abcd[1] as i32,
+                                    gm.abcd[2] as i32,
+                                    gm.abcd[3] as i32,
+                                ]);
+                                warp_model = Some((gm.matrix, shear));
                                 block_warp_params = gm.matrix;
                             }
                             gmv
@@ -3946,6 +3944,7 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
             if let Some((matrix, abcd)) = warp_model {
                 let is_scaled =
                     ref_frame.width != self.rec.width || ref_frame.height != self.rec.height;
+
                 {
                     let rp = &ref_frame.planes[0];
                     let dp = &mut self.rec.planes[0];
@@ -5414,6 +5413,22 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
     ) -> crate::av2::inter::RefMvStack {
         let is_compound = refs[1] >= 0;
         let derive_wrl = !is_compound && refs[0] >= 0 && bw4 * 4 >= 8 && bh4 * 4 >= 8;
+        let mut global_mv = [MvXY::default(); 2];
+        for list in 0..(1 + usize::from(is_compound)) {
+            let r = refs[list];
+            if r >= 0 {
+                let gm = &self.fh.gmv.m[(r as usize).min(self.fh.gmv.m.len() - 1)];
+                if gm.wm_type != crate::av2::headers::WarpedMotionType::Identity {
+                    global_mv[list] = self.warp_mv_precision(&gm.matrix, bw4, bh4, bx4, by4, true);
+                }
+            }
+        }
+        let global_warp = if derive_wrl {
+            let gm = &self.fh.gmv.m[(refs[0] as usize).min(self.fh.gmv.m.len() - 1)];
+            (gm.wm_type != crate::av2::headers::WarpedMotionType::Identity).then_some(gm.matrix)
+        } else {
+            None
+        };
         find_mv_stack(&MvStackParams {
             map: &self.warp_mi,
             mi_rows: self.frame_mi_h,
@@ -5437,6 +5452,8 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
             frame_distance: &self.refdist,
             warp_bank: &self.warp_bank,
             refmv_bank: self.seq.refmv_bank.then_some(&self.refmv_bank),
+            global_mv,
+            global_warp,
         })
     }
 

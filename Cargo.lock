@@ -706,6 +706,7 @@ dependencies = [
  "rustmpeg-core",
  "rustmpeg-format",
  "rustmpeg-image",
+ "rustmpeg-video",
 ]
 
 [[package]]

@@ -2506,7 +2506,7 @@ fn parse_global_motion_params(
     br: &mut BitReader<'_>,
     ref_info: &[RefFrameInfo; NUM_REF_FRAMES],
 ) -> Result<()> {
-    use crate::av2::warp::{DEFAULT_WARP_PARAMS, setup_shear};
+    use crate::av2::warp::{DEFAULT_WARP_PARAMS, reduce_warp_model, setup_shear};
 
     for m in &mut fh.gmv.m {
         m.wm_type = WarpedMotionType::Identity;
@@ -2589,6 +2589,7 @@ fn parse_global_motion_params(
         matrix[0] = read_global_param(br, prev[0], 0)?;
         matrix[1] = read_global_param(br, prev[1], 1)?;
 
+        reduce_warp_model(&mut matrix);
         fh.gmv.m[r].wm_type = wm_type;
         fh.gmv.m[r].matrix = matrix;
         if let Some(abcd) = setup_shear(&matrix) {

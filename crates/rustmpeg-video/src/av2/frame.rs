@@ -1126,6 +1126,8 @@ impl<'a, BD: BitDepth> TileEncodeState<'a, BD> {
             frame_distance: &self.refdist,
             warp_bank: &self.warp_bank,
             refmv_bank: self.seqhdr.refmv_bank.then_some(&self.refmv_bank),
+            global_mv: [MvXY::default(); 2],
+            global_warp: None,
         })
     }
 

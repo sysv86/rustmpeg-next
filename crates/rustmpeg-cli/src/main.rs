@@ -11,6 +11,7 @@
 mod audio_cmd;
 mod format_cmd;
 mod image_cmd;
+mod video_cmd;
 
 use std::fs;
 use std::io::Read;
@@ -60,6 +61,9 @@ Commands:
   image decode <IN.jxl|exr> <OUT.ppm|pgm|pam> [--exposure 0.0] [--tonemap aces|reinhard|clip] [--16bit]
   format info <FILE.mp4|m4s|mkv|webm|mka>
   format remux <IN> <OUT.mp4|mkv|webm|mka>
+  video info <FILE.vvc|h266|ivf|apv>
+  video encode <IN.y4m> <OUT.vvc|h266|ivf|apv> [--qp 28]
+  video decode <IN.vvc|h266|ivf|apv> <OUT.y4m>
   packet <hex|@file|-> [--stream N] [--timebase NUM DEN]
          [--pts T] [--dts T] [--duration T] [--flags key,discard,eos,corrupt]
   simd sad <hex|@file|-> <hex|@file|->
@@ -107,6 +111,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "audio" => cmd_audio(&args[1..]),
         "image" => image_cmd::cmd_image(&args[1..]),
         "format" => format_cmd::cmd_format(&args[1..]),
+        "video" => video_cmd::cmd_video(&args[1..]),
         "packet" => cmd_packet(&args[1..]),
         "simd" => cmd_simd(&args[1..]),
         "limits" => cmd_limits(&args[1..]),

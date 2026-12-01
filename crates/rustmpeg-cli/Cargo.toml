@@ -21,6 +21,7 @@ rustmpeg-audio.workspace = true
 rustmpeg-core.workspace = true
 rustmpeg-format.workspace = true
 rustmpeg-image.workspace = true
+rustmpeg-video.workspace = true
 
 [lints]
 workspace = true

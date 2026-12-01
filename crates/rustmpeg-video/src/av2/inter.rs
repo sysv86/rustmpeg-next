@@ -284,6 +284,10 @@ pub struct MvStackParams<'a> {
     pub warp_bank: &'a [Vec<[i32; 6]>],
     /// `RefMvBankParams`, or `None` when `enable_refmvbank = 0`.
     pub refmv_bank: Option<&'a RefMvBank>,
+    /// Global motion vector fallback for `refs[0]` (and `refs[1]` when compound) (§7.12.2.20).
+    pub global_mv: [MvXY; 2],
+    /// Global motion warp parameters for `refs[0]` when `derive_wrl` is set (§7.12.2.20).
+    pub global_warp: Option<[i32; 6]>,
 }
 
 /// `RefStackMv` and the arrays that accompany it (§7.12.2).
@@ -820,7 +824,7 @@ impl StackBuilder<'_, '_> {
             }
         }
         if self.stack.count < MAX_REF_MV_STACK {
-            let global = [MvXY::default(); 2];
+            let global = self.p.global_mv;
             let mut found = false;
             if self.prune_count < MAX_PR_NUM {
                 for idx in 0..self.stack.count {
@@ -869,6 +873,9 @@ impl StackBuilder<'_, '_> {
                     for params in bank.iter() {
                         self.add_warp(*params);
                     }
+                }
+                if let Some(gm) = self.p.global_warp {
+                    self.add_warp(gm);
                 }
                 self.add_warp(DEFAULT_WARP_PARAMS);
                 self.add_warp(DEFAULT_WARP_PARAMS);
@@ -1177,6 +1184,8 @@ mod tests {
             frame_distance,
             warp_bank,
             refmv_bank: None,
+            global_mv: [MvXY::default(); 2],
+            global_warp: None,
         }
     }
 
@@ -1227,6 +1236,23 @@ mod tests {
                 .iter()
                 .any(|m| m[0] == MvXY::default())
         );
+    }
+
+    #[test]
+    fn test_find_mv_stack_uses_global_mv_and_global_warp() {
+        let map = vec![WarpMiInfo::default(); 16 * 16];
+        let bank: Vec<Vec<[i32; 6]>> = vec![Vec::new(); 8];
+        let dist = [0i32; 7];
+        let gm_mv = MvXY { x: 12, y: -22 };
+        let gm_mat = [0, -180224, 67200, -2688, 2688, 67200];
+        let mut p = params(&map, 16, 16, [0, -1], false, &bank, &dist);
+        p.derive_wrl = true;
+        p.global_mv = [gm_mv, MvXY::default()];
+        p.global_warp = Some(gm_mat);
+        let stack = find_mv_stack(&p);
+        assert!(stack.count >= 1);
+        assert_eq!(stack.mvs[0][0], gm_mv);
+        assert_eq!(stack.warp[0], gm_mat);
     }
 
     #[test]
