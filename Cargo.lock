@@ -695,16 +695,16 @@ dependencies = [
 name = "rustmpeg-audio"
 version = "0.1.0-alpha.1"
 dependencies = [
- "rustmpeg-core",
  "thiserror",
- "tracing",
 ]
 
 [[package]]
 name = "rustmpeg-cli"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "rustmpeg-audio",
  "rustmpeg-core",
+ "rustmpeg-image",
 ]
 
 [[package]]

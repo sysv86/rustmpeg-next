@@ -22,6 +22,8 @@
 pub mod cms;
 pub mod exr;
 pub mod jxl;
+pub mod pnm;
+pub mod render;
 
 pub use cms::{CmsError, CmsProfile, CmsRenderingIntent, CmsTransform};
 pub use exr::{
@@ -34,4 +36,11 @@ pub use exr::{
 pub use jxl::{
     JxlBitDepth, JxlColorEncoding, JxlConfig, JxlContainerKind, JxlDecoder, JxlEncoder,
     JxlEncodingMode, JxlEntropyMode, JxlError, JxlFrame, JxlImage, JxlPixelLayout,
+};
+pub use pnm::{
+    PnmError, PnmFormat, PnmImage, PnmSamples, decode_pnm, encode_pnm, encode_pnm_with_format,
+};
+pub use render::{
+    RenderConfig, ToneMapOperator, linear_to_srgb_f32, render_exr_part_to_pnm,
+    render_exr_to_jxl_image, render_exr_to_pnm,
 };

@@ -13,9 +13,7 @@ categories = ["multimedia::audio", "encoding"]
 publish.workspace = true
 
 [dependencies]
-rustmpeg-core.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 
 [lints]
 workspace = true

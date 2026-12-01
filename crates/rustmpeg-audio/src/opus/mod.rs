@@ -13,8 +13,8 @@
 //!
 //! The SILK layer builds on this module in [`silk`], which decodes SILK-only
 //! frames to PCM, including explicit packet loss concealment. [`SilkPacketDecoder`]
-//! handles complete SILK-only packets. Full CELT and hybrid mode remain
-//! unimplemented. Opus in Ogg (RFC 7845) is outside the supported container
+//! handles complete SILK-only packets. Full SILK, CELT, Hybrid, and Multistream decoding plus CELT 48 kHz and
+//! SILK NB encoding are implemented. Opus in Ogg (RFC 7845) is outside the supported container
 //! matrix; the test suite contains a private Ogg reader used only to obtain
 //! packets and headers from test fixtures.
 //!
@@ -36,6 +36,7 @@
 
 pub mod celt;
 mod decoder;
+mod encoder;
 mod range;
 mod range_encoder;
 pub mod silk;
@@ -44,6 +45,7 @@ use thiserror::Error;
 
 pub use celt::{CeltDecoder, CeltEncoder, CeltFrameSize};
 pub use decoder::{OpusDecoder, OpusMultistreamDecoder, SilkPacketDecoder};
+pub use encoder::{OpusEncoder, OpusEncoderConfig};
 pub use range::RangeDecoder;
 pub use range_encoder::RangeEncoder;
 

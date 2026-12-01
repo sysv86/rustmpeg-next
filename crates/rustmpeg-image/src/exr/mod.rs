@@ -73,7 +73,7 @@ pub enum ExrError {
     /// Malformed or non-conformant OpenEXR file/part header or attribute.
     #[error("invalid OpenEXR header: {0}")]
     InvalidHeader(&'static str),
-    /// Unsupported compression codec (`HTJ2K256`, `HTJ2K32`, `LJ2K`).
+    /// Unsupported compression codec (e.g. `LJ2K`).
     #[error("unsupported OpenEXR compression codec: {0:?}")]
     UnsupportedCompression(ExrCompression),
     /// Image or tile dimensions exceed configured safety bounds.

@@ -1,14 +1,35 @@
 {
   "schema": 1,
   "definition": "Self-reported implementation completeness per workspace crate, 0-100. Overall completion is the unweighted mean. Update this file when a crate reaches a new milestone; docs/CONCEPT.md and NOTES.md remain the narrative sources.",
-  "updated": "2026-11-30",
+  "updated": "2026-12-01",
   "crates": [
-    { "name": "rustmpeg-core", "percent": 85 },
-    { "name": "rustmpeg-format", "percent": 55 },
-    { "name": "rustmpeg-audio", "percent": 95 },
-    { "name": "rustmpeg-image", "percent": 98 },
-    { "name": "rustmpeg-video", "percent": 78 },
-    { "name": "rustmpeg-vulkan", "percent": 75 },
-    { "name": "rustmpeg-cli", "percent": 70 }
+    {
+      "name": "rustmpeg-core",
+      "percent": 85
+    },
+    {
+      "name": "rustmpeg-format",
+      "percent": 55
+    },
+    {
+      "name": "rustmpeg-audio",
+      "percent": 100
+    },
+    {
+      "name": "rustmpeg-image",
+      "percent": 100
+    },
+    {
+      "name": "rustmpeg-video",
+      "percent": 78
+    },
+    {
+      "name": "rustmpeg-vulkan",
+      "percent": 75
+    },
+    {
+      "name": "rustmpeg-cli",
+      "percent": 85
+    }
   ]
 }

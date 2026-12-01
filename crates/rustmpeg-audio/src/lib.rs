@@ -16,6 +16,7 @@ pub mod lc3;
 pub mod opus;
 pub mod pcm;
 pub mod synth;
+pub mod wav;
 
 pub use flac::{
     FlacDecoder, FlacEncoder, FlacEncoderConfig, FlacError, FlacMetadataBlocks, OggFlacDecoder,
@@ -28,9 +29,10 @@ pub use lc3::{
     plus::{Lc3PlusConfig, Lc3PlusDecoder, Lc3PlusDuration, Lc3PlusEncoder, Lc3PlusMode},
 };
 pub use opus::{
-    CeltDecoder, CeltEncoder, CeltFrameSize, OpusBandwidth, OpusDecoder, OpusError, OpusMode,
-    OpusMultistreamDecoder, OpusPacket, OpusPacketInfo, RangeDecoder, RangeEncoder,
-    SilkPacketDecoder,
+    CeltDecoder, CeltEncoder, CeltFrameSize, OpusBandwidth, OpusDecoder, OpusEncoder,
+    OpusEncoderConfig, OpusError, OpusMode, OpusMultistreamDecoder, OpusPacket, OpusPacketInfo,
+    RangeDecoder, RangeEncoder, SilkPacketDecoder,
 };
 pub use pcm::{FloatFrame, PcmData, PcmError, PcmFormat, PcmParams, decode_pcm, encode_pcm};
 pub use synth::{Family, SynthConfig, SynthError, SynthOutput, render as render_synth};
+pub use wav::{WavAudio, WavError, decode_wav, encode_wav};

@@ -17,7 +17,9 @@ name = "rustmpeg-core"
 path = "src/main.rs"
 
 [dependencies]
+rustmpeg-audio.workspace = true
 rustmpeg-core.workspace = true
+rustmpeg-image.workspace = true
 
 [lints]
 workspace = true

@@ -8,6 +8,9 @@
 
 #![forbid(unsafe_code)]
 
+mod audio_cmd;
+mod image_cmd;
+
 use std::fs;
 use std::io::Read;
 use std::process::ExitCode;
@@ -48,6 +51,12 @@ Commands:
   audio list
   audio info <FORMAT> <RATE> <CHANNELS> <SAMPLES>
   audio frame <FORMAT> <RATE> <CHANNELS> <BYTES>
+  audio probe <FILE.wav|flac|oga>
+  audio encode <IN.wav> <OUT.flac|oga> [--level 0..8]
+  audio decode <IN.flac|oga> <OUT.wav>
+  image info <FILE.jxl|exr|ppm|pgm|pam>
+  image encode <IN> <OUT.jxl|exr> [--quality 90|--lossless] [--compression zip|piz|dwaa|htj2k256|zstd]
+  image decode <IN.jxl|exr> <OUT.ppm|pgm|pam> [--exposure 0.0] [--tonemap aces|reinhard|clip] [--16bit]
   packet <hex|@file|-> [--stream N] [--timebase NUM DEN]
          [--pts T] [--dts T] [--duration T] [--flags key,discard,eos,corrupt]
   simd sad <hex|@file|-> <hex|@file|->
@@ -93,6 +102,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "color" => cmd_color(&args[1..]),
         "frame" => cmd_frame(&args[1..]),
         "audio" => cmd_audio(&args[1..]),
+        "image" => image_cmd::cmd_image(&args[1..]),
         "packet" => cmd_packet(&args[1..]),
         "simd" => cmd_simd(&args[1..]),
         "limits" => cmd_limits(&args[1..]),
@@ -389,6 +399,9 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
             println!("duration {:.6}", core(frame.duration_seconds())?);
             Ok(())
         }
+        "probe" => audio_cmd::cmd_audio_probe(&args[1..]),
+        "encode" => audio_cmd::cmd_audio_encode(&args[1..]),
+        "decode" => audio_cmd::cmd_audio_decode(&args[1..]),
         other => Err(format!("unknown audio subcommand '{other}'")),
     }
 }
