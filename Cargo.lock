@@ -704,6 +704,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "rustmpeg-audio",
  "rustmpeg-core",
+ "rustmpeg-format",
  "rustmpeg-image",
 ]
 

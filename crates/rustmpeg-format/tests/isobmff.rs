@@ -414,3 +414,36 @@ fn cmaf_video_composition_offsets_round_trip() {
         vec![(0, 0, true), (3_000, 6_000, false), (6_000, 3_000, false)]
     );
 }
+
+#[test]
+fn parses_real_dops_dfla_and_seeks_non_destructively() {
+    let opus_bytes =
+        Bytes::from(std::fs::read("tests/data/isobmff/opus-20ms.mp4").expect("opus fixture"));
+    let mut reader = IsobmffReader::new(opus_bytes).unwrap();
+    let track_id = reader.tracks()[0].id;
+    let track = &reader.tracks()[0];
+    assert_eq!(track.sample_entry.config_box, Some(*b"dOps"));
+    let dops = rustmpeg_format::DopsConfig::parse(&track.sample_entry.config).unwrap();
+    assert_eq!(dops.version, 0);
+    assert!(dops.output_channel_count >= 1);
+    assert_eq!(dops.to_bytes().unwrap(), track.sample_entry.config.as_ref());
+
+    let first = reader.next_sample().unwrap().unwrap();
+    let second = reader.next_sample().unwrap().unwrap();
+    assert_eq!(reader.seek_track(track_id, second.dts), Some(1));
+    assert_eq!(reader.next_sample().unwrap().unwrap().dts, second.dts);
+    reader.reset();
+    assert_eq!(reader.next_sample().unwrap().unwrap().dts, first.dts);
+
+    let flac_bytes =
+        Bytes::from(std::fs::read("tests/data/isobmff/flac.mp4").expect("flac fixture"));
+    let flac_reader = IsobmffReader::new(flac_bytes).unwrap();
+    let ftrack = &flac_reader.tracks()[0];
+    assert_eq!(ftrack.sample_entry.config_box, Some(*b"dfLa"));
+    let dfla = rustmpeg_format::DflaConfig::parse(&ftrack.sample_entry.config).unwrap();
+    assert_eq!(dfla.streaminfo().unwrap().len(), 34);
+    assert_eq!(
+        dfla.to_bytes().unwrap(),
+        ftrack.sample_entry.config.as_ref()
+    );
+}

@@ -15,8 +15,9 @@ pub mod matroska;
 pub use bytes::Bytes;
 pub use ebml::FormatError;
 pub use isobmff::{
-    AudioTrack as IsoAudioTrack, CmafConfig, CmafWriter, IsobmffReader, Mp4Config, Mp4Writer,
-    Sample, SampleEntry, Track as IsoTrack, TrackKind, VideoTrack as IsoVideoTrack,
+    AudioTrack as IsoAudioTrack, Av2Config, CmafConfig, CmafWriter, DflaConfig, DopsConfig,
+    IsobmffReader, Mp4Config, Mp4Writer, Sample, SampleEntry, SidxBox, SidxReference,
+    Track as IsoTrack, TrackKind, VideoTrack as IsoVideoTrack,
 };
 pub use matroska::{
     AudioTrack, CodecId, DocType, MatroskaReader, MatroskaWriter, MuxerConfig, Packet, Track,

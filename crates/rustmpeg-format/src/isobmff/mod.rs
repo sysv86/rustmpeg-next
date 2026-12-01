@@ -19,6 +19,7 @@
 
 mod boxes;
 mod cmaf;
+pub mod codec_config;
 mod reader;
 mod sample_entry;
 /// VVC (H.266) ISOBMFF `vvcC` decoder configuration record and NALU framing.
@@ -26,6 +27,9 @@ pub mod vvc;
 mod writer;
 
 pub use cmaf::{CmafConfig, CmafWriter};
+pub use codec_config::{
+    Av2Config, DflaConfig, DflaMetadataBlock, DopsConfig, SidxBox, SidxReference,
+};
 pub use reader::IsobmffReader;
 pub use writer::{Mp4Config, Mp4Writer};
 

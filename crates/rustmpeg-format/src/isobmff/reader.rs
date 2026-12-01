@@ -6,13 +6,14 @@
 //! (`moof`/`traf`/`tfhd`/`tfdt`/`trun`).  Sample payloads are zero-copy
 //! [`Bytes`] slices; the public sample order is file order.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use bytes::Bytes;
 
 use super::boxes::{
     BoxHeader, Boxes, decode_language, full_box, read_i32, read_u16, read_u32, read_u64,
 };
+use super::codec_config::SidxBox;
 use super::sample_entry;
 use super::{
     AudioTrack, MAX_SAMPLES, MAX_TRACKS, Sample, SampleEntry, Track, TrackKind, VideoTrack,
@@ -60,7 +61,9 @@ pub struct IsobmffReader {
     movie_timescale: u32,
     duration: Option<u64>,
     tracks: Vec<Track>,
-    samples: VecDeque<Sample>,
+    samples: Vec<Sample>,
+    cursor: usize,
+    sidx: Vec<SidxBox>,
     fragmented: bool,
 }
 
@@ -78,6 +81,7 @@ impl IsobmffReader {
         let mut moov: Option<BoxHeader> = None;
         let mut moofs: Vec<BoxHeader> = Vec::new();
         let mut mdat_ranges = Vec::new();
+        let mut sidx = Vec::new();
         for header in Boxes::new(data, 0, data.len())? {
             let header = header?;
             match header.kind {
@@ -95,6 +99,9 @@ impl IsobmffReader {
                 }
                 [b'm', b'd', b'a', b't'] => {
                     mdat_ranges.push((header.payload_start as u64, header.payload_end as u64));
+                }
+                [b's', b'i', b'd', b'x'] => {
+                    sidx.push(SidxBox::parse_full_box(header.payload(data))?);
                 }
                 _ => {}
             }
@@ -221,6 +228,8 @@ impl IsobmffReader {
                 .into_iter()
                 .map(|(_, sample)| sample)
                 .collect(),
+            cursor: 0,
+            sidx,
             fragmented: has_mvex || !moofs.is_empty(),
         })
     }
@@ -261,6 +270,40 @@ impl IsobmffReader {
         self.samples.len()
     }
 
+    /// Segment index boxes (`sidx`) parsed from top-level fragmented segments.
+    #[must_use]
+    pub fn sidx(&self) -> &[SidxBox] {
+        &self.sidx
+    }
+
+    /// Rewinds the sample cursor back to the beginning of the document.
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// Seeks the reader to the latest keyframe of `track_id` whose decode
+    /// timestamp is `<= target_dts` (or the first sample of `track_id` when
+    /// `target_dts` precedes all keyframes). Returns the new sample cursor index
+    /// when a matching sample exists.
+    pub fn seek_track(&mut self, track_id: u32, target_dts: i64) -> Option<usize> {
+        let mut best_key: Option<usize> = None;
+        let mut first_track_sample: Option<usize> = None;
+        for (idx, sample) in self.samples.iter().enumerate() {
+            if sample.track_id != track_id {
+                continue;
+            }
+            if first_track_sample.is_none() {
+                first_track_sample = Some(idx);
+            }
+            if sample.keyframe && sample.dts <= target_dts {
+                best_key = Some(idx);
+            }
+        }
+        let target = best_key.or(first_track_sample)?;
+        self.cursor = target;
+        Some(target)
+    }
+
     /// Returns the next sample in file order, or `None` at the end.
     ///
     /// # Errors
@@ -268,7 +311,11 @@ impl IsobmffReader {
     /// The eager parser reports all structural errors in [`new`](Self::new),
     /// so this method currently never fails.
     pub fn next_sample(&mut self) -> Result<Option<Sample>, FormatError> {
-        Ok(self.samples.pop_front())
+        let sample = self.samples.get(self.cursor).cloned();
+        if sample.is_some() {
+            self.cursor += 1;
+        }
+        Ok(sample)
     }
 }
 

@@ -9,7 +9,7 @@
     },
     {
       "name": "rustmpeg-format",
-      "percent": 55
+      "percent": 75
     },
     {
       "name": "rustmpeg-audio",
@@ -29,7 +29,7 @@
     },
     {
       "name": "rustmpeg-cli",
-      "percent": 85
+      "percent": 92
     }
   ]
 }

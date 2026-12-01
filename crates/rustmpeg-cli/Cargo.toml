@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 rustmpeg-audio.workspace = true
 rustmpeg-core.workspace = true
+rustmpeg-format.workspace = true
 rustmpeg-image.workspace = true
 
 [lints]
