@@ -69,5 +69,5 @@ Brotli dictionary data (BSD-3-Clause, JPEG XL), RFC 6716 Appendix A / `libopus`
 OpenAPV test vector (BSD-3-Clause). See [`THIRD_PARTY.md`](THIRD_PARTY.md) and
 [`NOTICE`](NOTICE).
 
-<p align="center"><sub><!-- STATS:START -->Rust lines: 221,626 · workspace completion: 79% · unsafe: 0 · source tokens: ~2,083,360 (chars/4)<!-- STATS:END --></sub></p>
+<p align="center"><sub><!-- STATS:START -->Rust lines: 222,217 · workspace completion: 79% · unsafe: 0 · source tokens: ~2,088,952 (chars/4)<!-- STATS:END --></sub></p>
 
