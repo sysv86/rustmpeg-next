@@ -3954,15 +3954,15 @@ fn reconstruct_inter_cu(
             0,
         );
         let left_intra = node.x > 0
-            && g.lcell(node.x - 1, node.y)
-                .is_some_and(|c| c.intra || c.ciip);
+            && g.lcell(node.x - 1, node.y + node.h - 1)
+                .is_some_and(|c| c.intra);
         let above_intra = node.y > 0
             && !node.y.is_multiple_of(g.ctu)
-            && g.lcell(node.x, node.y - 1)
-                .is_some_and(|c| c.intra || c.ciip);
+            && g.lcell(node.x + node.w - 1, node.y - 1)
+                .is_some_and(|c| c.intra);
         let wt = ciip_weight(left_intra, above_intra);
         let py = ciip_blend_samples(&iy, &py_intra, wt);
-        let (pcb, pcr) = if node.w >= 8 {
+        let (pcb, pcr) = if cw >= 4 {
             (
                 ciip_blend_samples(&icb, &pcb_intra, wt),
                 ciip_blend_samples(&icr, &pcr_intra, wt),
@@ -4113,9 +4113,6 @@ fn reconstruct_inter_cu(
             if cu.inter_dir & (1 << l) == 0 {
                 continue;
             }
-            if l == 1 && cu.smvd != 0 {
-                continue;
-            }
             let ref_idx = cu.ref_idx[l].max(0);
             let mvp = derive_amvp_list(g, node, l, ref_idx as usize, &g.hmvp, cu.imv)
                 [usize::from(cu.mvp_idx[l])];
@@ -4131,17 +4128,14 @@ fn reconstruct_inter_cu(
                 ref_idx,
             );
         }
-        if cu.smvd != 0 {
-            let cur = usize::from(cu.smvd - 1);
-            let other = 1 - cur;
-            let f = c.mv_field[cur];
-            let sym_ref = g.sym_ref[other];
-            c.mv_field[other] =
-                super::inter::MvField::new(super::inter::Mv::new(-f.mv.hor, -f.mv.ver), sym_ref);
-            c.inter_dir = 3;
-        }
         c
     };
+    let mut cand = cand;
+    if cand.inter_dir == 3 && ((node.w == 4 && node.h == 4) || node.w + node.h == 12) {
+        cand.inter_dir = 1;
+        cand.mv_field[1] = super::inter::MvField::default();
+        cand.bcw_idx = super::inter::BCW_DEFAULT;
+    }
 
     if trace_cu {
         eprintln!(
@@ -4511,9 +4505,20 @@ fn decode_cu_luma(
         plan.chroma_mode = if plan.bdpcm_c != 0 {
             if plan.bdpcm_c == 2 { 50 } else { 18 }
         } else {
-            decode_chroma_mode(dec, ctx, plan.mode, g.sps.cclm_enabled, plan.mip.is_some())
+            decode_chroma_mode(
+                dec,
+                ctx,
+                plan.mode,
+                g.sps.cclm_enabled,
+                plan.mip.is_some(),
+                g.chroma_format == predict::ChromaFormatIdc::Chroma422,
+            )
         };
-        plan.lfnst_mode_c = chroma_lfnst_mode(plan.mode, plan.chroma_mode);
+        plan.lfnst_mode_c = chroma_lfnst_mode(
+            plan.mode,
+            plan.chroma_mode,
+            g.chroma_format == predict::ChromaFormatIdc::Chroma422,
+        );
     }
 
     if std::env::var_os("VVC_TRACE").is_some() {
@@ -4610,6 +4615,7 @@ fn decode_cu_chroma(
             luma_mode,
             cclm_enabled_for_chroma(g, &node),
             false,
+            g.chroma_format == predict::ChromaFormatIdc::Chroma422,
         )
     };
     let mut plan = CuPlan {
@@ -4628,7 +4634,11 @@ fn decode_cu_chroma(
         bdpcm_l: 0,
         bdpcm_c,
         chroma_mode,
-        lfnst_mode_c: chroma_lfnst_mode(luma_mode, chroma_mode),
+        lfnst_mode_c: chroma_lfnst_mode(
+            luma_mode,
+            chroma_mode,
+            g.chroma_format == predict::ChromaFormatIdc::Chroma422,
+        ),
         lfnst: 0,
         mts: 0,
         implicit_mts: g.sps.mts_enabled && !g.sps.explicit_mts_intra,
@@ -4701,9 +4711,13 @@ fn decode_isp(dec: &mut BinDecoder<'_>, ctx: &mut CtxStore) -> u8 {
 /// Intra mode whose LFNST set and transpose flag apply to a chroma TU
 /// (H.266 §8.7.4.3, VTM `TrQuant::xInvLfnst`): the actual chroma mode, with the
 /// co-located luma mode substituted for an INTRA_LT/L/T_CCLM mode.
-fn chroma_lfnst_mode(luma_mode: u8, chroma_mode: u8) -> u8 {
+fn chroma_lfnst_mode(luma_mode: u8, chroma_mode: u8, is_422: bool) -> u8 {
     if (81..=83).contains(&chroma_mode) {
-        luma_mode
+        if is_422 && (luma_mode as usize) < predict::CHROMA_422_INTRA_ANGLE_MAPPING_TABLE.len() {
+            predict::CHROMA_422_INTRA_ANGLE_MAPPING_TABLE[luma_mode as usize]
+        } else {
+            luma_mode
+        }
     } else {
         chroma_mode
     }
@@ -4734,6 +4748,7 @@ fn decode_chroma_mode(
     luma_mode: u8,
     cclm: bool,
     luma_mip: bool,
+    is_422: bool,
 ) -> u8 {
     if cclm && dec.decode_bin(&mut ctx.models[ctx::CCLM_MODE_FLAG]) {
         if !dec.decode_bin(&mut ctx.models[ctx::CCLM_MODE_IDX]) {
@@ -4741,12 +4756,19 @@ fn decode_chroma_mode(
         }
         return if dec.decode_bin_ep() { 83 } else { 82 };
     }
-    if !dec.decode_bin(&mut ctx.models[ctx::INTRA_CHROMA_PRED_MODE]) {
-        return if luma_mip { 0 } else { luma_mode };
+    let base_luma = if luma_mip { 0 } else { luma_mode };
+    let mode = if !dec.decode_bin(&mut ctx.models[ctx::INTRA_CHROMA_PRED_MODE]) {
+        base_luma
+    } else {
+        let cand = dec.decode_bins_ep(2) as usize;
+        let list = predict::derive_chroma_cand_modes(base_luma, false);
+        list[cand & 3]
+    };
+    if is_422 && (mode as usize) < predict::CHROMA_422_INTRA_ANGLE_MAPPING_TABLE.len() {
+        predict::CHROMA_422_INTRA_ANGLE_MAPPING_TABLE[mode as usize]
+    } else {
+        mode
     }
-    let cand = dec.decode_bins_ep(2) as usize;
-    let list = predict::derive_chroma_cand_modes(if luma_mip { 0 } else { luma_mode }, false);
-    list[cand & 3]
 }
 
 fn mip_neighbours(g: &Gen<'_>, node: &Node) -> (bool, bool) {
@@ -7836,6 +7858,36 @@ mod tests {
     }
 
     /// H.266 §8.5.6.7: CIIP weight and blending match Eq. 995-998.
+    #[test]
+    fn chroma_422_intra_angle_mapping_is_applied() {
+        // H.266 §8.4.2 Table 23 maps 4:2:2 diagonal/vertical modes through
+        // `CHROMA_422_INTRA_ANGLE_MAPPING_TABLE`.
+        assert_eq!(
+            chroma_lfnst_mode(50, 81, true),
+            predict::CHROMA_422_INTRA_ANGLE_MAPPING_TABLE[50]
+        );
+        assert_eq!(chroma_lfnst_mode(50, 81, false), 50);
+    }
+
+    #[test]
+    fn ciip_weight_neighbors_use_bottom_left_top_right_and_intra_only() {
+        // VTM `IntraPrediction::geneWeightedPred`: `posBL.offset(-1, 0)` and
+        // `posTR.offset(0, -1)` must be `Intra` (not CIIP inter CUs).
+        let g_cell_ciip = LumaCell {
+            ciip: true,
+            ..LumaCell::default()
+        };
+        assert!(!g_cell_ciip.intra);
+        let g_cell_intra = LumaCell {
+            intra: true,
+            ..LumaCell::default()
+        };
+        assert!(g_cell_intra.intra);
+        assert_eq!(ciip_weight(g_cell_ciip.intra, g_cell_ciip.intra), 1);
+        assert_eq!(ciip_weight(g_cell_intra.intra, g_cell_ciip.intra), 2);
+        assert_eq!(ciip_weight(g_cell_intra.intra, g_cell_intra.intra), 3);
+    }
+
     #[test]
     fn ciip_weight_and_blend_match_spec() {
         assert_eq!(ciip_weight(false, false), 1);

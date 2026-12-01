@@ -1,5 +1,18 @@
 # Verification Debt (`rustmpeg-next` H.266/VVC)
 
+## Stabilization wave 9 (2026-12-01)
+
+- **VVC**: `ldp_400`, `ldp_422`, `ldp_444`, `ra_400`, `ra_422`, `ra_444`, `bdpcm_ldp`,
+  `cra_ldp`, `ltrp_ldp`, and `gdr_ldp` are all `0` byte diffs vs VTM 24.0 (`9/9` non-pre-recovery
+  exact vs VVdeC), and `check-video-conformance.py --codec vvc` passes `10/10`.
+- **AV2**: scaled warp (`sw_nowarp`, `sw_localwarp`, `sw_warpdelta`, `sw_globalwarp`,
+  `scaled_warp_clean`, `unscaled_gm`, `sw_10bit_gm`) is `0` byte diffs vs `avmdec`;
+  `check-video-conformance.py --codec av2` is `15/15` exact vs `avmdec` (`9/15` vs legacy
+  `dav2d`). Forward-KF lag-6 resized compound (`sw_fwd_kf_sef` frame 2: `863` byte diffs
+  in 85x64) and remaining draft/advanced AV2 tools (TIP, BAWP, LCR) remain open.
+- **CLI**: `rustmpeg-core video {info,encode,decode}` added for VVC, AV2, and APV with
+  Y4M roundtrip tests.
+
 ## Stabilization wave 8 (2026-11-30)
 
 All ten VVC conformance failures recorded in waves 6–7 are now resolved:

@@ -1,5 +1,24 @@
 # AV2 release close-out (units 1–13)
 
+## Stabilization wave 8 (2026-12-01)
+
+Scaled warp and global-motion MV stack derivation are now verified byte-exact
+against `avmdec` (AVM v1.0.0) on both 8-bit and 10-bit resized streams:
+
+- **Global motion + scaled warp (`av2/inter.rs`, `av2/dec/frame.rs`, `av2/dec/hls.rs`)**:
+  - `find_mv_stack` (`extra_search`) now inserts `global_mv` and `global_warp` from
+    frame global motion into `RefStackMv` and `WarpParamStack` (§7.12.2.20) instead
+    of zero defaults.
+  - `parse_global_motion_params` applies `reduce_warp_model(&mut matrix)` matching
+    AVM `decodeframe.c:6448`, and `GlobalMv` enables `warp_model` whenever
+    `gm.wm_type != Identity && bw4.min(bh4) >= 2` (including `gm.affine == 0`).
+- **Oracle verification (`avmdec`, 0 differing bytes)**:
+  - `sw_nowarp`, `sw_localwarp`, `sw_warpdelta`, `sw_globalwarp` (8-bit 128x96 -> 85x64,
+    matches both `avmdec` and `dav2d`), `scaled_warp_clean`, `unscaled_gm`, and
+    `sw_10bit_gm` (10-bit 4:2:0 resized).
+  - `python3 scripts/check-video-conformance.py --codec av2`: `15/15` exact vs `avmdec`
+    (`9/15` vs legacy `dav2d`, which fails on 4:2:2/4:4:4/chroma restoration/10-bit deblock).
+
 ## Stabilization waves 6–7 (2026-11-30)
 
 The bidirectional pyramid failures were caused by discarded frame units in

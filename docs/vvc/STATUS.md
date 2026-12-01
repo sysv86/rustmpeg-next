@@ -1,5 +1,32 @@
 # H.266 / VVC Implementation Status (`rustmpeg-video::vvc`)
 
+## Video stabilization wave 9 (2026-12-01)
+
+All ten VVC conformance streams across `4:0:0`, `4:2:2`, `4:4:4`, BDPCM, CRA,
+LTRP, and GDR are now verified byte-exact (`0` differing bytes) against
+VTM 24.0 (and `9/9` non-pre-recovery streams against VVdeC):
+
+- **4:2:2 / 4:4:4 chroma pipeline (`decode_general.rs`)**: parameterized `sub_w`/`sub_h`
+  in `cclm_predict`, `affine_predict` chroma subblock MV derivation, `ccalf_block`
+  luma-to-chroma scaling, `tu_cbf_u`/`tu_cbf_v` and `tu_joint_c` grid indexing,
+  and chroma deblocking (`group_v = (4 / sub_h).max(2)`, `group_h = (4 / sub_w).max(2)`).
+- **4:2:2 chroma intra angle mapping (§8.4.2 Table 23)**: applied
+  `CHROMA_422_INTRA_ANGLE_MAPPING_TABLE` in `decode_chroma_mode` and `chroma_lfnst_mode`
+  when `chroma_format == Chroma422`.
+- **Random-access B-slice & CIIP fixes (`decode_general.rs`)**:
+  - `SMVD` (`cu.smvd != 0`) now derives `L1` via `derive_amvp_list` + negated `mvd0`
+    (`mvp1 - mvd0`) instead of `-mv0`.
+  - `PU::restrictBiPredMergeCandsOne`: merge candidates for `4x4`, `4x8`, and `8x4`
+    blocks with `inter_dir == 3` are restricted to `L0` uni-prediction (`inter_dir = 1`).
+  - `CIIP` chroma blending now gates on chroma width `cw >= 4` (enabling `4xN` CUs
+    in `4:4:4`), and `ciip_weight` checks `bottomLeft` (`x - 1, y + h - 1`) and
+    `topRight` (`x + w - 1, y - 1`) for `intra`-only neighbours (`!c.ciip`).
+- **Oracle verification**:
+  - `ldp_400`, `ldp_422`, `ldp_444`, `ra_400`, `ra_422`, `ra_444`, `bdpcm_ldp`,
+    `cra_ldp`, `ltrp_ldp`: `0` byte diffs vs both VTM 24.0 and VVdeC.
+  - `gdr_ldp`: `0` byte diffs vs VTM 24.0 (VVdeC omits pre-recovery output).
+  - `python3 scripts/check-video-conformance.py --codec vvc`: `10/10` passed.
+
 ## Video stabilization wave 8 (2026-11-30)
 
 All ten remaining VVC conformance failures from waves 6–7 are now resolved and

@@ -21,7 +21,7 @@
     },
     {
       "name": "rustmpeg-video",
-      "percent": 78
+      "percent": 84
     },
     {
       "name": "rustmpeg-vulkan",
@@ -29,7 +29,7 @@
     },
     {
       "name": "rustmpeg-cli",
-      "percent": 92
+      "percent": 95
     }
   ]
 }
