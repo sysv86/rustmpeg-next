@@ -285,7 +285,7 @@ fn can_split(g: &Gen<'_>, node: &Node, lim: &Lim, dual: bool, can: &mut CanSplit
         tv: true,
     };
     let area_c = if node.tree == TreeType::Chroma {
-        Some((node.w / 2, node.h / 2))
+        Some((node.w / g.sub_w, node.h / g.sub_h))
     } else {
         None
     };
@@ -421,6 +421,10 @@ struct Gen<'a> {
     pic_h: usize,
     vis_w: usize,
     vis_h: usize,
+    chroma_format: super::predict::ChromaFormatIdc,
+    sub_w: usize,
+    sub_h: usize,
+    has_chroma: bool,
     ctu: usize,
     /// Luma sample bit depth (`sps_bit_depth_minus8 + 8`).
     bit_depth: u8,
@@ -691,8 +695,8 @@ fn cclm_enabled_for_chroma(g: &Gen<'_>, node: &Node) -> bool {
 fn split_contexts(g: &Gen<'_>, node: &Node, can: CanSplit) -> (usize, usize, usize, usize, usize) {
     let chroma = node.tree == TreeType::Chroma;
     let (_lw, lh, lqt, aw, _ah, aqt) = if chroma {
-        let cx = node.x / 2;
-        let cy = node.y / 2;
+        let cx = node.x / g.sub_w;
+        let cy = node.y / g.sub_h;
         let l = g.ccell(cx.saturating_sub(1), cy);
         let a = g.ccell(cx, cy.saturating_sub(1));
         (
@@ -716,7 +720,7 @@ fn split_contexts(g: &Gen<'_>, node: &Node, can: CanSplit) -> (usize, usize, usi
         )
     };
     let (w_cur, h_cur) = if chroma {
-        (node.w / 2, node.h / 2)
+        (node.w / g.sub_w, node.h / g.sub_h)
     } else {
         (node.w, node.h)
     };
@@ -898,11 +902,15 @@ pub(crate) fn decode_general_picture(
     refs_l1: Vec<super::inter::GeneralRef>,
     poc: i32,
 ) -> Result<GeneralPicture, VvcError> {
-    if sps.info.chroma_format_idc != 1 || !matches!(sps.info.bit_depth_luma, 8 | 10 | 12) {
+    if sps.info.chroma_format_idc > 3 || !matches!(sps.info.bit_depth_luma, 8 | 10 | 12) {
         return Err(VvcError::Unsupported(
-            "general coding-tree decoding is implemented for 8/10/12-bit 4:2:0",
+            "general coding-tree decoding is implemented for 8/10/12-bit 4:0:0/4:2:0/4:2:2/4:4:4",
         ));
     }
+    let chroma_format = super::predict::ChromaFormatIdc::from_idc(sps.info.chroma_format_idc);
+    let has_chroma = chroma_format.is_chroma_enabled();
+    let sub_w = chroma_format.sub_width_c();
+    let sub_h = chroma_format.sub_height_c();
     if sps.palette_enabled || sps.ibc_enabled || sps.act_enabled {
         return Err(VvcError::Unsupported(
             "general coding-tree decoding does not implement palette, IBC, or ACT",
@@ -953,8 +961,11 @@ pub(crate) fn decode_general_picture(
     let pic_h = vis_h.div_ceil(ctu) * ctu;
     let lgrid_w = pic_w.div_ceil(4);
     let lgrid_h = pic_h.div_ceil(4);
-    let cgrid_w = pic_w.div_ceil(2);
-    let cgrid_h = pic_h.div_ceil(2);
+    let (cgrid_w, cgrid_h) = if has_chroma {
+        (pic_w.div_ceil(sub_w), pic_h.div_ceil(sub_h))
+    } else {
+        (0, 0)
+    };
     let ctu_cols = pic_w.div_ceil(ctu);
     let ctu_rows = pic_h.div_ceil(ctu);
     let lmcs_on = sps.lmcs_enabled
@@ -1033,6 +1044,10 @@ pub(crate) fn decode_general_picture(
         pic_h,
         vis_w,
         vis_h,
+        chroma_format,
+        sub_w,
+        sub_h,
+        has_chroma,
         ctu,
         bit_depth,
         lgrid: vec![LumaCell::default(); lgrid_w * lgrid_h],
@@ -1108,7 +1123,7 @@ pub(crate) fn decode_general_picture(
     // `CABACReader.cpp:75-88`); using the I-slice table for an inter picture
     // desynchronises at the first context-coded bin.
     let mut ctx = CtxStore::new_for_slice(sh.slice_type, sh.cabac_init_flag, qp_y);
-    let dual = sps.dual_tree_intra && sh.slice_type == super::hls::VvcSliceType::I;
+    let dual = has_chroma && sps.dual_tree_intra && sh.slice_type == super::hls::VvcSliceType::I;
 
     for (sched_i, &(ctu_x, ctu_y, tile_start)) in ctu_schedule.iter().enumerate() {
         let ctu_idx = (ctu_y / ctu) * ctu_cols + ctu_x / ctu;
@@ -1283,8 +1298,16 @@ pub(crate) fn decode_general_picture(
     }
     Ok(GeneralPicture {
         y: trim_picture_plane(g.y, vis_w, vis_h),
-        u: trim_picture_plane(g.u, vis_w.div_ceil(2), vis_h.div_ceil(2)),
-        v: trim_picture_plane(g.v, vis_w.div_ceil(2), vis_h.div_ceil(2)),
+        u: if has_chroma {
+            trim_picture_plane(g.u, vis_w.div_ceil(sub_w), vis_h.div_ceil(sub_h))
+        } else {
+            Plane16::new(0, 0, bit_depth)
+        },
+        v: if has_chroma {
+            trim_picture_plane(g.v, vis_w.div_ceil(sub_w), vis_h.div_ceil(sub_h))
+        } else {
+            Plane16::new(0, 0, bit_depth)
+        },
         mv_grid,
     })
 }
@@ -1346,7 +1369,8 @@ fn coding_tree(
     }
     let is_implicit = implicit_split(&node, &lim, g.vis_w, g.vis_h, dual) != Split::None;
     let child_mode = signal_mode_constraint(g, dec, ctx, &node, split)?;
-    let local_dual = node.tree == TreeType::Joint
+    let local_dual = g.has_chroma
+        && node.tree == TreeType::Joint
         && node.mode_type == ModeType::All
         && child_mode == ModeType::Intra;
     let mut next = node;
@@ -1473,7 +1497,11 @@ fn signal_mode_constraint(
     node: &Node,
     split: Split,
 ) -> Result<ModeType, VvcError> {
-    if g.sh.slice_type == super::hls::VvcSliceType::I || node.mode_type != ModeType::All {
+    if !g.has_chroma
+        || (g.sub_w == 1 && g.sub_h == 1)
+        || g.sh.slice_type == super::hls::VvcSliceType::I
+        || node.mode_type != ModeType::All
+    {
         return Ok(node.mode_type);
     }
     let mut min_luma_area = node.w * node.h;
@@ -1482,9 +1510,9 @@ fn signal_mode_constraint(
         Split::Bh | Split::Bv => min_luma_area >>= 1,
         _ => {}
     }
-    // 4:2:0: `getChannelTypeScaleX + getChannelTypeScaleY == 2`.
-    let min_chroma_block = min_luma_area >> 2;
-    let chroma_w = node.w / 2;
+    let shift = (g.sub_w >> 1) + (g.sub_h >> 1);
+    let min_chroma_block = min_luma_area >> shift;
+    let chroma_w = node.w / g.sub_w;
     let is_2xn = (chroma_w == 4 && split == Split::Bv) || (chroma_w == 8 && split == Split::Tv);
     if min_chroma_block >= 16 && !is_2xn {
         return Ok(node.mode_type);
@@ -1589,7 +1617,7 @@ fn decode_alf_ctu(
         let num_alts = g.aps.alf[aps_idx]
             .as_ref()
             .map_or(0, |a| a.chroma_filters.len());
-        for comp in 1..3usize {
+        for comp in if g.has_chroma { 1..3usize } else { 0..0usize } {
             let on = dec.decode_bin(&mut ctx.models[ctx::ALF_CTB_FLAG + comp * 3 + ctx_off]);
             if !on {
                 continue;
@@ -1608,7 +1636,7 @@ fn decode_alf_ctu(
         }
     }
     if g.sps.ccalf_enabled && g.sh.alf_enabled {
-        for comp in 1..3usize {
+        for comp in if g.has_chroma { 1..3usize } else { 0..0usize } {
             let aps_id = if comp == 1 {
                 g.sh.cc_alf_cb_aps_id
             } else {
@@ -2149,6 +2177,16 @@ fn tmvp_candidate(
             col_ref = field.mv_field[col_list].ref_idx;
         }
         if col_ref < 0 {
+            continue;
+        }
+        let curr_is_lt = if list_idx == 0 {
+            &g.refs_l0
+        } else {
+            &g.refs_l1
+        }
+        .get(usize::try_from(ref_idx).ok()?)
+        .is_some_and(|r| r.is_long_term.load(std::sync::atomic::Ordering::Relaxed));
+        if curr_is_lt {
             continue;
         }
         let (Some(col_ref_poc), Some(curr_ref_poc)) = (
@@ -2852,7 +2890,8 @@ fn apply_prediction(g: &mut Gen<'_>, node: &Node) {
     // A residual-free inter CU still has transform blocks spanning the whole
     // CU. VTM marks them before deblocking so its TU boundaries are visible;
     // without this, the filter silently skips those edges.
-    for component in 0..3 {
+    let num_comp = if g.has_chroma { 3 } else { 1 };
+    for component in 0..num_comp {
         mark_tu(
             g,
             &TuData {
@@ -2869,19 +2908,21 @@ fn apply_prediction(g: &mut Gen<'_>, node: &Node) {
         );
     }
     let (w, h) = (node.w, node.h);
-    let (cw, ch) = (w / 2, h / 2);
+    let (cw, ch) = (w / g.sub_w, h / g.sub_h);
     for j in 0..h {
         for i in 0..w {
             let v = g.pred_y.get(node.x + i, node.y + j);
             g.y.set(node.x + i, node.y + j, v);
         }
     }
-    for j in 0..ch {
-        for i in 0..cw {
-            let u = g.pred_u.get(node.x / 2 + i, node.y / 2 + j);
-            let v = g.pred_v.get(node.x / 2 + i, node.y / 2 + j);
-            g.u.set(node.x / 2 + i, node.y / 2 + j, u);
-            g.v.set(node.x / 2 + i, node.y / 2 + j, v);
+    if g.has_chroma {
+        for j in 0..ch {
+            for i in 0..cw {
+                let u = g.pred_u.get(node.x / g.sub_w + i, node.y / g.sub_h + j);
+                let v = g.pred_v.get(node.x / g.sub_w + i, node.y / g.sub_h + j);
+                g.u.set(node.x / g.sub_w + i, node.y / g.sub_h + j, u);
+                g.v.set(node.x / g.sub_w + i, node.y / g.sub_h + j, v);
+            }
         }
     }
     for yy in node.y..(node.y + h).min(g.pic_h) {
@@ -2889,8 +2930,8 @@ fn apply_prediction(g: &mut Gen<'_>, node: &Node) {
             g.dec_y[(yy / 4) * g.lgrid_w + xx / 4] = true;
         }
     }
-    for yy in (node.y / 2)..(node.y / 2 + ch).min(g.cgrid_h) {
-        for xx in (node.x / 2)..(node.x / 2 + cw).min(g.cgrid_w) {
+    for yy in (node.y / g.sub_h)..(node.y / g.sub_h + ch).min(g.cgrid_h) {
+        for xx in (node.x / g.sub_w)..(node.x / g.sub_w + cw).min(g.cgrid_w) {
             g.dec_c[yy * g.cgrid_w + xx] = true;
         }
     }
@@ -2944,7 +2985,8 @@ fn mc_block_with_dmvr(
         g.sh.pred_weight_table
             .as_ref()
             .or(g.ph.pred_weight_table.as_ref());
-    let short_term = r0.is_none_or(|r| !r.is_long_term) && r1.is_none_or(|r| !r.is_long_term);
+    let short_term = r0.is_none_or(|r| !r.is_long_term.load(std::sync::atomic::Ordering::Relaxed))
+        && r1.is_none_or(|r| !r.is_long_term.load(std::sync::atomic::Ordering::Relaxed));
     let (py, pcb, pcr) = super::inter::predict_inter_pu_16_with_dmvr(
         cand,
         r0.map(|r| &r.y),
@@ -2961,7 +3003,7 @@ fn mc_block_with_dmvr(
         node.w,
         node.h,
         g.bit_depth,
-        super::predict::ChromaFormatIdc::Chroma420,
+        g.chroma_format,
         active_wp,
         bdof && short_term,
         dmvr && short_term,
@@ -2996,23 +3038,18 @@ fn mc_gpm(
         .get(field.ref_idx as usize)
         .ok_or_else(|| VvcError::Bitstream("missing GPM reference picture".into()))?;
     let (x, y, w, h) = (node.x as isize, node.y as isize, node.w, node.h);
-    let (cx, cy, cw, ch) = (x / 2, y / 2, w / 2, h / 2);
+    let (cx, cy, cw, ch) = (
+        x / g.sub_w as isize,
+        y / g.sub_h as isize,
+        w / g.sub_w,
+        h / g.sub_h,
+    );
     if r.y.bit_depth != g.bit_depth || r.u.bit_depth != g.bit_depth || r.v.bit_depth != g.bit_depth
     {
         return Err(VvcError::Unsupported("mixed reference bit depths"));
     }
-    let chroma = |p| {
-        interpolate_chroma_block_format_16(
-            p,
-            cx,
-            cy,
-            cw,
-            ch,
-            field.mv,
-            true,
-            super::predict::ChromaFormatIdc::Chroma420,
-        )
-    };
+    let chroma =
+        |p| interpolate_chroma_block_format_16(p, cx, cy, cw, ch, field.mv, true, g.chroma_format);
     Ok((
         interpolate_luma_block_16(&r.y, x, y, w, h, field.mv, true, false, false),
         chroma(&r.u),
@@ -3038,7 +3075,7 @@ fn write_prediction(
     ciip: bool,
 ) {
     let max = (1i32 << g.bit_depth) - 1;
-    let (cw, ch) = (node.w / 2, node.h / 2);
+    let (cw, ch) = (node.w / g.sub_w, node.h / g.sub_h);
     for j in 0..node.h {
         for i in 0..node.w {
             g.pred_y.set(
@@ -3053,18 +3090,20 @@ fn write_prediction(
             );
         }
     }
-    for j in 0..ch {
-        for i in 0..cw {
-            g.pred_u.set(
-                node.x / 2 + i,
-                node.y / 2 + j,
-                pcb[j * cw + i].clamp(0, max) as u16,
-            );
-            g.pred_v.set(
-                node.x / 2 + i,
-                node.y / 2 + j,
-                pcr[j * cw + i].clamp(0, max) as u16,
-            );
+    if g.has_chroma {
+        for j in 0..ch {
+            for i in 0..cw {
+                g.pred_u.set(
+                    node.x / g.sub_w + i,
+                    node.y / g.sub_h + j,
+                    pcb[j * cw + i].clamp(0, max) as u16,
+                );
+                g.pred_v.set(
+                    node.x / g.sub_w + i,
+                    node.y / g.sub_h + j,
+                    pcr[j * cw + i].clamp(0, max) as u16,
+                );
+            }
         }
     }
 }
@@ -3646,13 +3685,13 @@ fn reconstruct_spatial_affine(
                             let mv = Mv::new(a.hor + b.hor, a.ver + b.ver).shr_round(1);
                             inter::interpolate_chroma_block_format_16(
                                 if comp == 1 { &r.u } else { &r.v },
-                                (bx / 2) as isize,
-                                (by / 2) as isize,
+                                (bx / g.sub_w) as isize,
+                                (by / g.sub_h) as isize,
                                 4,
                                 4,
                                 mv,
                                 true,
-                                super::predict::ChromaFormatIdc::Chroma420,
+                                g.chroma_format,
                             )
                         })
                     });
@@ -3883,9 +3922,27 @@ fn reconstruct_inter_cu(
             ..*plan
         };
         let py_intra = predict_luma(g, &intra_plan, node.x, node.y, node.w, node.h, 0);
-        let (cw, ch) = (node.w / 2, node.h / 2);
-        let pcb_intra = predict_chroma(g, &intra_plan, 1, node.x / 2, node.y / 2, cw, ch, 0);
-        let pcr_intra = predict_chroma(g, &intra_plan, 2, node.x / 2, node.y / 2, cw, ch, 0);
+        let (cw, ch) = (node.w / g.sub_w, node.h / g.sub_h);
+        let pcb_intra = predict_chroma(
+            g,
+            &intra_plan,
+            1,
+            node.x / g.sub_w,
+            node.y / g.sub_h,
+            cw,
+            ch,
+            0,
+        );
+        let pcr_intra = predict_chroma(
+            g,
+            &intra_plan,
+            2,
+            node.x / g.sub_w,
+            node.y / g.sub_h,
+            cw,
+            ch,
+            0,
+        );
         let left_intra = node.x > 0
             && g.lcell(node.x - 1, node.y)
                 .is_some_and(|c| c.intra || c.ciip);
@@ -3946,7 +4003,7 @@ fn reconstruct_inter_cu(
             .unwrap_or_else(fallback);
         let (y0, u0, v0) = mc_gpm(g, node, &c0)?;
         let (y1, u1, v1) = mc_gpm(g, node, &c1)?;
-        let (cw, ch) = (node.w / 2, node.h / 2);
+        let (cw, ch) = (node.w / g.sub_w, node.h / g.sub_h);
         let py = super::inter::predict_gpm_internal(
             &y0,
             &y1,
@@ -3957,26 +4014,34 @@ fn reconstruct_inter_cu(
             0,
             g.bit_depth,
         );
-        let pcb = super::inter::predict_gpm_internal(
-            &u0,
-            &u1,
-            cw,
-            ch,
-            cu.geo_split_dir,
-            1,
-            1,
-            g.bit_depth,
-        );
-        let pcr = super::inter::predict_gpm_internal(
-            &v0,
-            &v1,
-            cw,
-            ch,
-            cu.geo_split_dir,
-            1,
-            1,
-            g.bit_depth,
-        );
+        let (pcb, pcr) = if g.has_chroma {
+            let sx = g.sub_w >> 1;
+            let sy = g.sub_h >> 1;
+            (
+                super::inter::predict_gpm_internal(
+                    &u0,
+                    &u1,
+                    cw,
+                    ch,
+                    cu.geo_split_dir,
+                    sx,
+                    sy,
+                    g.bit_depth,
+                ),
+                super::inter::predict_gpm_internal(
+                    &v0,
+                    &v1,
+                    cw,
+                    ch,
+                    cu.geo_split_dir,
+                    sx,
+                    sy,
+                    g.bit_depth,
+                ),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let cand = c0;
         write_prediction(g, node, &py, &pcb, &pcr, false);
         g.set_lcell_inter(
@@ -4425,9 +4490,9 @@ fn decode_cu_luma(
         plan.implicit_mts = g.sps.mts_enabled;
     }
 
-    if node.tree == TreeType::Joint {
-        let cw = w / 2;
-        let ch = h / 2;
+    if node.tree == TreeType::Joint && g.has_chroma {
+        let cw = w / g.sub_w;
+        let ch = h / g.sub_h;
         plan.bdpcm_c = if g.sps.bdpcm_enabled && cw <= ts_max && ch <= ts_max {
             decode_bdpcm(dec, ctx, true)
         } else {
@@ -4512,8 +4577,8 @@ fn decode_cu_chroma(
     ctx: &mut CtxStore,
     node: Node,
 ) -> Result<(), VvcError> {
-    let cw = node.w / 2;
-    let ch = node.h / 2;
+    let cw = node.w / g.sub_w;
+    let ch = node.h / g.sub_h;
     let ts_max = 1usize << g.sps.log2_transform_skip_max_size;
     let bdpcm_c = if g.sps.bdpcm_enabled && cw <= ts_max && ch <= ts_max {
         decode_bdpcm(dec, ctx, true)
@@ -4567,7 +4632,7 @@ fn decode_cu_chroma(
             node.x, node.y, cw, ch, chroma_mode, bdpcm_c
         );
     }
-    g.set_ccu(node.x / 2, node.y / 2, cw, ch, node.qt_depth);
+    g.set_ccu(node.x / g.sub_w, node.y / g.sub_h, cw, ch, node.qt_depth);
     let mut cuctx = CuCtx::default();
     let mut tus = Vec::new();
     let mut isp_prev = false;
@@ -4713,7 +4778,7 @@ fn transform_tree(
 ) -> Result<(), VvcError> {
     let lim = limits(g, chroma_tree);
     let (w, h) = if chroma_tree {
-        (node.w / 2, node.h / 2)
+        (node.w / g.sub_w, node.h / g.sub_h)
     } else {
         (node.w, node.h)
     };
@@ -4878,7 +4943,7 @@ fn transform_unit(
 ) -> Result<(), VvcError> {
     let (lw, lh) = (node.w, node.h);
     let isp = !chroma_tree && plan.isp != predict::IspMode::None;
-    let joint = plan.tree == TreeType::Joint && !chroma_tree;
+    let joint = plan.tree == TreeType::Joint && !chroma_tree && g.has_chroma;
     let mut cbf = [false; 3];
     let mut jccr = 0u8;
     if no_residual {
@@ -4962,7 +5027,7 @@ fn transform_unit(
         let (cw, ch) = if comp == 0 {
             (tw, th)
         } else {
-            (tw / 2, th / 2)
+            (tw / g.sub_w, th / g.sub_h)
         };
         if cw == 0 || ch == 0 {
             continue;
@@ -5082,7 +5147,7 @@ fn decode_lfnst_mts(
 ) {
     let chroma_tree = node.tree == TreeType::Chroma;
     let (w, h) = if chroma_tree {
-        (node.w / 2, node.h / 2)
+        (node.w / g.sub_w, node.h / g.sub_h)
     } else {
         (node.w, node.h)
     };
@@ -5201,13 +5266,13 @@ fn reconstruct_joint_cbcr(
     cb: &TuData,
     cr: &TuData,
 ) -> Result<(), VvcError> {
-    let cw = cb.w / 2;
-    let ch = cb.h / 2;
+    let cw = cb.w / g.sub_w;
+    let ch = cb.h / g.sub_h;
     if cw == 0 || ch == 0 {
         return Ok(());
     }
-    let ix = cb.x / 2;
-    let iy = cb.y / 2;
+    let ix = cb.x / g.sub_w;
+    let iy = cb.y / g.sub_h;
     let mut pred_cb = predict_chroma(g, plan, 1, ix, iy, cw, ch, plan.chroma_mode);
     let mut pred_cr = predict_chroma(g, plan, 2, ix, iy, cw, ch, plan.chroma_mode);
     // H.266 §8.7.2 (1135): TuCResMode == 2 uses Qp′CbCr for both components.
@@ -5290,12 +5355,16 @@ fn reconstruct_joint_cbcr(
 
 fn reconstruct_tu(g: &mut Gen<'_>, plan: &CuPlan, t: &TuData) -> Result<(), VvcError> {
     let luma = t.component == 0;
-    let (cw, ch) = if luma { (t.w, t.h) } else { (t.w / 2, t.h / 2) };
+    let (cw, ch) = if luma {
+        (t.w, t.h)
+    } else {
+        (t.w / g.sub_w, t.h / g.sub_h)
+    };
     if cw == 0 || ch == 0 {
         return Ok(());
     }
-    let ix = if luma { t.x } else { t.x / 2 };
-    let iy = if luma { t.y } else { t.y / 2 };
+    let ix = if luma { t.x } else { t.x / g.sub_w };
+    let iy = if luma { t.y } else { t.y / g.sub_h };
     if std::env::var_os("VVC_TRACE").is_some() && t.component == 0 && t.y == 0 && t.x < 12 {
         eprintln!(
             "rt tx={} ty={} tw={} th={} ix={} iy={} cbf={}",
@@ -5553,7 +5622,7 @@ fn inverse_residual(
     } else {
         (dct::TrType::Dct2, dct::TrType::Dct2)
     };
-    let (sw, sh) = if plan.lfnst > 0 && !used_mts {
+    let (sw, sh) = if plan.lfnst > 0 && !used_mts && (luma || plan.tree == TreeType::Chroma) {
         lfnst_skips(cw, ch)
     } else {
         primary_skips(cw, ch, th, tv)
@@ -6220,10 +6289,10 @@ fn mark_tu(g: &mut Gen<'_>, t: &TuData) {
             &mut g.tu_hc,
             g.tu_c_w,
             g.tu_c_h,
-            t.x / 2,
-            t.y / 2,
-            t.w / 2,
-            t.h / 2,
+            t.x / g.sub_w,
+            t.y / g.sub_h,
+            t.w / g.sub_w,
+            t.h / g.sub_h,
         )
     } else {
         (
@@ -6232,10 +6301,10 @@ fn mark_tu(g: &mut Gen<'_>, t: &TuData) {
             &mut g.tu_hc,
             g.tu_c_w,
             g.tu_c_h,
-            t.x / 2,
-            t.y / 2,
-            t.w / 2,
-            t.h / 2,
+            t.x / g.sub_w,
+            t.y / g.sub_h,
+            t.w / g.sub_w,
+            t.h / g.sub_h,
         )
     };
     // Chroma deblocking uses a 2-sample grid (4 luma samples at 4:2:0); the
@@ -6268,8 +6337,8 @@ fn mark_tu(g: &mut Gen<'_>, t: &TuData) {
         } else {
             &mut g.tu_cbf_v
         };
-        for yy in (y / 2)..((y + h).div_ceil(2)).min(g.cgrid_h) {
-            for xx in (x / 2)..((x + w).div_ceil(2)).min(g.cgrid_w) {
+        for yy in (y / g.sub_h)..((y + h).div_ceil(g.sub_h)).min(g.cgrid_h) {
+            for xx in (x / g.sub_w)..((x + w).div_ceil(g.sub_w)).min(g.cgrid_w) {
                 // H.266 §8.8.3.5 counts the joint residual flag for both
                 // chroma components, even when only one carries coefficients.
                 cbf_map[yy * g.cgrid_w + xx] = t.cbf || t.joint != 0;
@@ -6512,7 +6581,8 @@ fn deblock_bs_chroma(g: &Gen<'_>, x: usize, y: usize, vertical: bool, comp: usiz
     // Joint-tree CUs store their mode in the co-located luma cell.
     let intra_or_ciip = |cx, cy| {
         g.ccell(cx, cy).is_some_and(|c| c.intra)
-            || g.lcell(cx * 2, cy * 2).is_some_and(|c| c.intra || c.ciip)
+            || g.lcell(cx * g.sub_w, cy * g.sub_h)
+                .is_some_and(|c| c.intra || c.ciip)
     };
     let p = if vertical { (x - 1, y) } else { (x, y - 1) };
     if intra_or_ciip(p.0, p.1) || intra_or_ciip(x, y) {
@@ -6521,9 +6591,9 @@ fn deblock_bs_chroma(g: &Gen<'_>, x: usize, y: usize, vertical: bool, comp: usiz
     let cbf = if comp == 1 { &g.tu_cbf_u } else { &g.tu_cbf_v };
     let at = |cx: usize, cy: usize| cx < g.cgrid_w && cy < g.cgrid_h && cbf[cy * g.cgrid_w + cx];
     let (pcbf, qcbf) = if vertical {
-        (at(x / 2 - 1, y / 2), at(x / 2, y / 2))
+        (at(x - 1, y), at(x, y))
     } else {
-        (at(x / 2, y / 2 - 1), at(x / 2, y / 2))
+        (at(x, y - 1), at(x, y))
     };
     u8::from(pcbf || qcbf)
 }
@@ -6674,9 +6744,9 @@ fn apply_deblock(g: &mut Gen<'_>) {
         y += 4;
     }
     // Chroma.
-    let cvis_w = g.vis_w.div_ceil(2);
-    let cvis_h = g.vis_h.div_ceil(2);
-    for comp in 1..3usize {
+    let cvis_w = g.vis_w.div_ceil(g.sub_w);
+    let cvis_h = g.vis_h.div_ceil(g.sub_h);
+    for comp in if g.has_chroma { 1..3usize } else { 0..0usize } {
         let (beta_c, tc_c) = if comp == 1 {
             (g.sh.cb_beta_offset_div2 as i8, g.sh.cb_tc_offset_div2 as i8)
         } else {
@@ -6700,7 +6770,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
             // VTM `xEdgeFilterChroma` skips chroma edges that are not on the
             // 8-sample chroma grid when the minimum chroma part is smaller than
             // `GRID_SIZE_CHR` (`DeblockingFilter.cpp:1221-1229`).
-            if (2 * x) % 16 != 0 {
+            if x % 8 != 0 {
                 x += 2;
                 continue;
             }
@@ -6737,7 +6807,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
         }
         let mut y = 2usize;
         while y < ch {
-            if (2 * y) % 16 != 0 {
+            if y % 8 != 0 {
                 y += 2;
                 continue;
             }
@@ -6750,7 +6820,7 @@ fn apply_deblock(g: &mut Gen<'_>) {
                     let qp = deblock_chroma_qp(g, tc_cell, bc, comp);
                     let plane = if comp == 1 { &mut g.u } else { &mut g.v };
                     let (lp, lq) =
-                        chroma_lens(hmap[tc_cell], hmap[bc], y.is_multiple_of(g.ctu / 2));
+                        chroma_lens(hmap[tc_cell], hmap[bc], y.is_multiple_of(g.ctu / g.sub_h));
                     let mut lines = [[0i32; 8]; 2];
                     for (i, line) in lines.iter_mut().enumerate() {
                         let xx = (x + i).min(cw - 1);
@@ -6783,8 +6853,8 @@ fn apply_sao(g: &mut Gen<'_>) {
     let src_y = g.y.clone();
     let src_u = g.u.clone();
     let src_v = g.v.clone();
-    let cvis_w = g.vis_w.div_ceil(2);
-    let cvis_h = g.vis_h.div_ceil(2);
+    let cvis_w = g.vis_w.div_ceil(g.sub_w);
+    let cvis_h = g.vis_h.div_ceil(g.sub_h);
     for gy in 0..g.vis_h.div_ceil(ctu) {
         for gx in 0..g.vis_w.div_ceil(ctu) {
             let idx = gy * g.ctu_cols + gx;
@@ -6796,11 +6866,11 @@ fn apply_sao(g: &mut Gen<'_>) {
             filter::apply_sao_region_bounded_16(
                 &src_y, &mut g.y, x0, y0, w, h, g.vis_w, g.vis_h, sao[0],
             );
-            if g.sh.sao_chroma_used {
-                let cx0 = x0 / 2;
-                let cy0 = y0 / 2;
-                let cw_here = (ctu / 2).min(cvis_w.saturating_sub(cx0));
-                let ch_here = (ctu / 2).min(cvis_h.saturating_sub(cy0));
+            if g.has_chroma && g.sh.sao_chroma_used {
+                let cx0 = x0 / g.sub_w;
+                let cy0 = y0 / g.sub_h;
+                let cw_here = (ctu / g.sub_w).min(cvis_w.saturating_sub(cx0));
+                let ch_here = (ctu / g.sub_h).min(cvis_h.saturating_sub(cy0));
                 if cw_here > 0 && ch_here > 0 {
                     filter::apply_sao_region_bounded_16(
                         &src_u, &mut g.u, cx0, cy0, cw_here, ch_here, cvis_w, cvis_h, sao[1],
@@ -6819,8 +6889,8 @@ fn apply_alf(g: &mut Gen<'_>) -> Result<(), VvcError> {
     let src_u = g.u.clone();
     let src_v = g.v.clone();
     let ctu = g.ctu;
-    let cvis_w = g.vis_w.div_ceil(2);
-    let cvis_h = g.vis_h.div_ceil(2);
+    let cvis_w = g.vis_w.div_ceil(g.sub_w);
+    let cvis_h = g.vis_h.div_ceil(g.sub_h);
     for gy in 0..g.vis_h.div_ceil(ctu) {
         for gx in 0..g.vis_w.div_ceil(ctu) {
             let idx = gy * g.ctu_cols + gx;
@@ -6856,7 +6926,7 @@ fn apply_alf(g: &mut Gen<'_>) -> Result<(), VvcError> {
                     g.bit_depth,
                 )?;
             }
-            for comp in 1..3usize {
+            for comp in if g.has_chroma { 1..3usize } else { 0..0usize } {
                 let alt = if comp == 1 {
                     g.alf_cb[idx]
                 } else {
@@ -6875,14 +6945,14 @@ fn apply_alf(g: &mut Gen<'_>) -> Result<(), VvcError> {
                             dst,
                             aps,
                             alt,
-                            x0 / 2,
-                            y0 / 2,
-                            (w / 2).max(1),
-                            (h / 2).max(1),
+                            x0 / g.sub_w,
+                            y0 / g.sub_h,
+                            (w / g.sub_w).max(1),
+                            (h / g.sub_h).max(1),
                             cvis_w,
                             cvis_h,
-                            ctu / 2,
-                            (ctu / 2).saturating_sub(2),
+                            ctu / g.sub_w,
+                            (ctu / g.sub_h).saturating_sub(2),
                             g.bit_depth,
                         );
                     }
@@ -6890,7 +6960,7 @@ fn apply_alf(g: &mut Gen<'_>) -> Result<(), VvcError> {
             }
             // CCALF: apply after this CTU's chroma ALF, using the pre-ALF luma
             // (`AdaptiveLoopFilter.cpp:505-521`).
-            for comp in 1..3usize {
+            for comp in if g.has_chroma { 1..3usize } else { 0..0usize } {
                 let idc = if comp == 1 {
                     g.ccalf_cb[idx]
                 } else {
@@ -6925,10 +6995,10 @@ fn apply_alf(g: &mut Gen<'_>) -> Result<(), VvcError> {
                     &src_y,
                     chroma,
                     coeffs,
-                    x0 / 2,
-                    y0 / 2,
-                    (w / 2).max(1),
-                    (h / 2).max(1),
+                    x0 / g.sub_w,
+                    y0 / g.sub_h,
+                    (w / g.sub_w).max(1),
+                    (h / g.sub_h).max(1),
                     cw,
                     ch,
                     g.vis_w,

@@ -536,7 +536,7 @@ impl DecodedPictureBuffer {
 #[derive(Debug)]
 pub(crate) struct GeneralRefFrame {
     pub poc: i32,
-    pub is_long_term: bool,
+    pub is_long_term: std::sync::atomic::AtomicBool,
     pub y: Plane16,
     pub u: Plane16,
     pub v: Plane16,
@@ -588,25 +588,75 @@ impl GeneralDpb {
     /// RPL, including inactive entries. Output pictures are stored separately.
     /// Apply the marking after successful reconstruction, since the current
     /// picture already holds immutable views of all its active references.
+    fn resolve_lt_poc(
+        &self,
+        curr_poc: i32,
+        poc_lsb_bits: u8,
+        poc_lsb: u32,
+        delta_poc_msb_cycle: Option<u32>,
+    ) -> Option<i32> {
+        let max_poc_lsb = 1i64 << poc_lsb_bits.clamp(4, 16);
+        let lsb = i64::from(poc_lsb) & (max_poc_lsb - 1);
+        if let Some(cycle) = delta_poc_msb_cycle {
+            let cp = i64::from(curr_poc);
+            let curr_msb = cp - (cp & (max_poc_lsb - 1));
+            let full = curr_msb - i64::from(cycle) * max_poc_lsb + lsb;
+            i32::try_from(full).ok()
+        } else {
+            // H.266 §8.3.2: without MSB cycle, match by POC LSB against LTRP first, then STRP.
+            self.frames
+                .iter()
+                .rev()
+                .find(|f| {
+                    f.is_long_term.load(std::sync::atomic::Ordering::Relaxed)
+                        && (i64::from(f.poc) & (max_poc_lsb - 1)) == lsb
+                })
+                .or_else(|| {
+                    self.frames
+                        .iter()
+                        .rev()
+                        .find(|f| (i64::from(f.poc) & (max_poc_lsb - 1)) == lsb)
+                })
+                .map(|f| f.poc)
+        }
+    }
+
+    /// H.266 §8.3.2–3: keep every short-term and long-term reference named by
+    /// either complete RPL, updating `is_long_term` flags per §8.3.2.
     pub(crate) fn finish_picture(
         &mut self,
         curr_poc: i32,
+        poc_lsb_bits: u8,
         rpls: &[VvcRefPicListStruct; 2],
         frame: Option<GeneralRefFrame>,
     ) -> Result<(), super::VvcError> {
         let mut retained = Vec::new();
+        let mut long_term_pocs = Vec::new();
         for rpl in rpls {
-            let mut poc = curr_poc;
+            let mut st_poc = curr_poc;
             for entry in &rpl.entries {
-                let VvcRefPicEntry::ShortTerm { delta_poc } = *entry else {
-                    return Err(super::VvcError::Unsupported(
-                        "general-tree long-term reference marking",
-                    ));
-                };
-                poc = poc
-                    .checked_add(delta_poc)
-                    .ok_or_else(|| super::VvcError::Bitstream("reference POC overflow".into()))?;
-                retained.push(poc);
+                match *entry {
+                    VvcRefPicEntry::ShortTerm { delta_poc } => {
+                        st_poc = st_poc.checked_add(delta_poc).ok_or_else(|| {
+                            super::VvcError::Bitstream("reference POC overflow".into())
+                        })?;
+                        retained.push(st_poc);
+                    }
+                    VvcRefPicEntry::LongTerm {
+                        poc_lsb,
+                        delta_poc_msb_cycle,
+                    } => {
+                        if let Some(lt_poc) = self.resolve_lt_poc(
+                            curr_poc,
+                            poc_lsb_bits,
+                            poc_lsb,
+                            delta_poc_msb_cycle,
+                        ) {
+                            retained.push(lt_poc);
+                            long_term_pocs.push(lt_poc);
+                        }
+                    }
+                }
             }
         }
         let count = self
@@ -626,19 +676,23 @@ impl GeneralDpb {
             ));
         }
         self.frames.retain(|f| retained.contains(&f.poc));
+        for f in &self.frames {
+            f.is_long_term.store(
+                long_term_pocs.contains(&f.poc),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         if let Some(frame) = frame {
             self.insert(frame)?;
         }
         Ok(())
     }
 
-    /// H.266 §8.3.2 Eq. (209): each STRP delta is relative to the preceding
-    /// STRP POC, or the current POC for the first entry. Never silently replace
-    /// a missing active reference with another picture. LTRP marking and MSB
-    /// cycle syntax are not supported by this general-tree path yet.
+    /// H.266 §8.3.2 Eq. (209)–(212): resolve active STRP and LTRP entries.
     pub(crate) fn active_list(
         &self,
         curr_poc: i32,
+        poc_lsb_bits: u8,
         rpl: &VvcRefPicListStruct,
         active: u8,
     ) -> Result<Vec<GeneralRef>, super::VvcError> {
@@ -651,21 +705,31 @@ impl GeneralDpb {
         let mut list = Vec::with_capacity(active);
         let mut base = curr_poc;
         for entry in rpl.entries.iter().take(active) {
-            let VvcRefPicEntry::ShortTerm { delta_poc } = *entry else {
-                return Err(super::VvcError::Unsupported(
-                    "general-tree long-term references",
-                ));
+            let target_poc = match *entry {
+                VvcRefPicEntry::ShortTerm { delta_poc } => {
+                    base = base.checked_add(delta_poc).ok_or_else(|| {
+                        super::VvcError::Bitstream("reference POC overflow".into())
+                    })?;
+                    base
+                }
+                VvcRefPicEntry::LongTerm {
+                    poc_lsb,
+                    delta_poc_msb_cycle,
+                } => self
+                    .resolve_lt_poc(curr_poc, poc_lsb_bits, poc_lsb, delta_poc_msb_cycle)
+                    .ok_or_else(|| {
+                        super::VvcError::Bitstream(format!(
+                            "missing active long-term reference poc_lsb={poc_lsb} (current POC {curr_poc})"
+                        ))
+                    })?,
             };
-            base = base
-                .checked_add(delta_poc)
-                .ok_or_else(|| super::VvcError::Bitstream("reference POC overflow".into()))?;
             let frame = self
                 .frames
                 .iter()
-                .find(|frame| frame.poc == base)
+                .find(|frame| frame.poc == target_poc)
                 .ok_or_else(|| {
                     super::VvcError::Bitstream(format!(
-                        "missing active reference POC {base} (current POC {curr_poc})"
+                        "missing active reference POC {target_poc} (current POC {curr_poc})"
                     ))
                 })?;
             list.push(std::sync::Arc::clone(frame));
@@ -4741,7 +4805,7 @@ mod tests {
         mv_grid.fill_region(0, 0, 16, 16, Some(mv));
         GeneralRefFrame {
             poc,
-            is_long_term: false,
+            is_long_term: std::sync::atomic::AtomicBool::new(false),
             y: Plane16::from_slice(16, 16, 10, &[base; 256]).unwrap(),
             u: Plane16::from_slice(8, 8, 10, &[base + 1; 64]).unwrap(),
             v: Plane16::from_slice(8, 8, 10, &[base + 2; 64]).unwrap(),
@@ -4764,7 +4828,7 @@ mod tests {
         };
         // For current POC 3, cumulative deltas resolve to [4, 0, 2].
         // The absent fourth entry is inactive and must not shift the list.
-        let refs = dpb.active_list(3, &rpl, 3).unwrap();
+        let refs = dpb.active_list(3, 8, &rpl, 3).unwrap();
         assert_eq!(refs.iter().map(|r| r.poc).collect::<Vec<_>>(), [4, 0, 2]);
         assert_eq!(refs[0].y.data, [803; 256]);
         assert_eq!(refs[0].u.data, [804; 64]);
@@ -4776,13 +4840,13 @@ mod tests {
         );
         assert!(std::sync::Arc::ptr_eq(
             &refs[0],
-            &dpb.active_list(3, &rpl, 1).unwrap()[0]
+            &dpb.active_list(3, 8, &rpl, 1).unwrap()[0]
         ));
-        assert!(dpb.active_list(3, &rpl, 4).is_err());
-        assert!(dpb.active_list(3, &rpl, 5).is_err());
-        assert!(dpb.active_list(i32::MAX, &rpl, 1).is_err());
+        assert!(dpb.active_list(3, 8, &rpl, 4).is_err());
+        assert!(dpb.active_list(3, 8, &rpl, 5).is_err());
+        assert!(dpb.active_list(i32::MAX, 8, &rpl, 1).is_err());
         assert!(
-            dpb.active_list(3, &VvcRefPicListStruct::default(), 0)
+            dpb.active_list(3, 8, &VvcRefPicListStruct::default(), 0)
                 .unwrap()
                 .is_empty()
         );
@@ -4816,18 +4880,18 @@ mod tests {
         assert_eq!(v, [805; 16]);
 
         dpb.insert(general_test_reference(4, 901)).unwrap();
-        assert_eq!(dpb.active_list(3, &rpl, 1).unwrap()[0].y.data[0], 901);
+        assert_eq!(dpb.active_list(3, 8, &rpl, 1).unwrap()[0].y.data[0], 901);
         assert_eq!(refs[0].y.data[0], 803); // existing view remains immutable
         dpb.set_capacity(1);
         let keep = VvcRefPicListStruct {
             ltrp_in_header_flag: false,
             entries: vec![VvcRefPicEntry::ShortTerm { delta_poc: -1 }],
         };
-        dpb.finish_picture(3, &[keep, VvcRefPicListStruct::default()], None)
+        dpb.finish_picture(3, 8, &[keep, VvcRefPicListStruct::default()], None)
             .unwrap();
-        assert!(dpb.active_list(3, &rpl, 1).is_err());
+        assert!(dpb.active_list(3, 8, &rpl, 1).is_err());
         dpb.clear();
-        assert!(dpb.active_list(3, &rpl, 1).is_err());
+        assert!(dpb.active_list(3, 8, &rpl, 1).is_err());
     }
 
     #[test]
@@ -4845,8 +4909,8 @@ mod tests {
         };
         let lists = [list(&[-1, -2]), list(&[-1])];
         // Current POC 3 references POC 2 actively and POC 0 in an inactive entry.
-        let view = dpb.active_list(3, &lists[0], 1).unwrap();
-        dpb.finish_picture(3, &lists, Some(general_test_reference(3, 700)))
+        let view = dpb.active_list(3, 8, &lists[0], 1).unwrap();
+        dpb.finish_picture(3, 8, &lists, Some(general_test_reference(3, 700)))
             .unwrap();
         assert_eq!(
             dpb.frames.iter().map(|f| f.poc).collect::<Vec<_>>(),
@@ -4856,13 +4920,49 @@ mod tests {
         // A non-reference current picture is not retained; all three old refs survive.
         let lists = [list(&[-1, -1, -2]), VvcRefPicListStruct::default()];
         assert!(
-            dpb.finish_picture(4, &lists, Some(general_test_reference(4, 800)))
+            dpb.finish_picture(4, 8, &lists, Some(general_test_reference(4, 800)))
                 .is_err()
         );
-        dpb.finish_picture(4, &lists, None).unwrap();
+        dpb.finish_picture(4, 8, &lists, None).unwrap();
         assert_eq!(
             dpb.frames.iter().map(|f| f.poc).collect::<Vec<_>>(),
             [0, 2, 3]
+        );
+    }
+
+    #[test]
+    fn general_dpb_resolves_and_marks_long_term_references() {
+        let mut dpb = GeneralDpb::new(4);
+        dpb.insert(general_test_reference(2, 300)).unwrap();
+        dpb.insert(general_test_reference(18, 400)).unwrap();
+        let rpl = VvcRefPicListStruct {
+            ltrp_in_header_flag: false,
+            entries: vec![
+                VvcRefPicEntry::LongTerm {
+                    poc_lsb: 2,
+                    delta_poc_msb_cycle: Some(1), // curr_poc=20 (msb=16) - 1*16 + 2 = 2
+                },
+                VvcRefPicEntry::ShortTerm { delta_poc: -2 },
+            ],
+        };
+        let refs = dpb.active_list(20, 4, &rpl, 2).unwrap();
+        assert_eq!(refs.iter().map(|r| r.poc).collect::<Vec<_>>(), [2, 18]);
+        dpb.finish_picture(
+            20,
+            4,
+            &[rpl, VvcRefPicListStruct::default()],
+            Some(general_test_reference(20, 500)),
+        )
+        .unwrap();
+        assert!(
+            dpb.frames[0]
+                .is_long_term
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(
+            !dpb.frames[1]
+                .is_long_term
+                .load(std::sync::atomic::Ordering::Relaxed)
         );
     }
 

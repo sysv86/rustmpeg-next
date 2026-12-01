@@ -1342,20 +1342,12 @@ fn parse_frame_header_at_layer(
             ));
         }
         let derive_order = br.get_bit()? != 0;
-        if !derive_order {
-            return Err(Av2Error::Unsupported("explicit-order SEF".to_string()));
-        }
         let info = ref_info.get(slot).filter(|r| r.present).ok_or_else(|| {
             Av2Error::BitstreamError("SEF references an unavailable frame".to_string())
         })?;
-        if info.showable || info.sef_shown {
+        if derive_order && (info.showable || info.sef_shown) {
             return Err(Av2Error::BitstreamError(
                 "derived-order SEF requires an unshown non-output frame".to_string(),
-            ));
-        }
-        if info.is_intra {
-            return Err(Av2Error::Unsupported(
-                "SEF of an intra reference".to_string(),
             ));
         }
         if info.mlayer_id != 0
@@ -1372,9 +1364,20 @@ fn parse_frame_header_at_layer(
         fh.show_existing_frame = 1;
         fh.existing_frame_idx = slot as i8;
         fh.show_immediate = 1;
-        fh.frame_type = FrameType::Inter;
-        fh.frame_offset = info.poc as u8;
-        fh.display_order_hint = info.display_order_hint;
+        fh.frame_type = if info.is_intra {
+            FrameType::Intra
+        } else {
+            FrameType::Inter
+        };
+        if derive_order {
+            fh.frame_offset = info.poc as u8;
+            fh.display_order_hint = info.display_order_hint;
+        } else {
+            let order_hint_lsbs = br.get_bits(seq.order_hint_n_bits as u32)?;
+            fh.frame_offset = order_hint_lsbs as u8;
+            fh.display_order_hint =
+                display_order_hint(seq, &fh, obu_type, order_hint_lsbs as i32, ref_info)?;
+        }
         fh.width = info.width;
         fh.height = info.height;
         fh.quant.yac = info.qidx;
@@ -2671,6 +2674,39 @@ mod tests {
             derive_primary_secondary_refs(&fh, &refs).unwrap(),
             (PRIMARY_REF_NONE, PRIMARY_REF_NONE)
         );
+    }
+
+    #[test]
+    fn explicit_order_and_intra_ref_sef_are_accepted() {
+        let mut seq = SequenceHeader::default();
+        seq.order_hint_n_bits = 8;
+        seq.ref_frames = 8;
+        seq.ref_frames_log2 = 3;
+        seq.max_width = 64;
+        seq.max_height = 64;
+        let mut refs = [RefFrameInfo::default(); 16];
+        refs[2] = RefFrameInfo {
+            present: true,
+            showable: true,
+            sef_shown: false,
+            is_intra: true,
+            poc: 10,
+            display_order_hint: 10,
+            width: 64,
+            height: 64,
+            qidx: 80,
+            ..RefFrameInfo::default()
+        };
+        // Bitstream for SEF: mfh_id=0 (vlc: 1), seq_id=0 (vlc: 1), slot=2 (3 bits: 010), derive_order=0 (1 bit), order_hint_lsbs=12 (8 bits)
+        let bits: u32 = (0b11_0100 << 26) | (12 << 18);
+        let bytes = bits.to_be_bytes();
+        let mut br = BitReader::new(&bytes);
+        let fh = parse_frame_header(&seq, &mut br, ObuType::Sef, &refs)
+            .expect("explicit-order intra-ref SEF should parse");
+        assert_eq!(fh.show_existing_frame, 1);
+        assert_eq!(fh.existing_frame_idx, 2);
+        assert_eq!(fh.frame_type, FrameType::Intra);
+        assert_eq!(fh.display_order_hint, 12);
     }
 
     #[test]

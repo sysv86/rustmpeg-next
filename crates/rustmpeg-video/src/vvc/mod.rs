@@ -900,13 +900,23 @@ fn derive_bidir_pred(
     }
     let mut forward: Option<i32> = None;
     for frame in ref_l0.iter().take(usize::from(sh.num_ref_idx_active[0])) {
-        if frame.poc < poc && !frame.is_long_term && forward.is_none_or(|f| frame.poc > f) {
+        if frame.poc < poc
+            && !frame
+                .is_long_term
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && forward.is_none_or(|f| frame.poc > f)
+        {
             forward = Some(frame.poc);
         }
     }
     let mut backward: Option<i32> = None;
     for frame in ref_l1.iter().take(usize::from(sh.num_ref_idx_active[1])) {
-        if frame.poc > poc && !frame.is_long_term && backward.is_none_or(|b| frame.poc < b) {
+        if frame.poc > poc
+            && !frame
+                .is_long_term
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && backward.is_none_or(|b| frame.poc < b)
+        {
             backward = Some(frame.poc);
         }
     }
@@ -1850,6 +1860,8 @@ pub struct VvcDecoder {
     pending_output: Vec<(i32, VvcFrame)>,
     /// `MaxNumReorderPics[Tid]` for the picture being decoded.
     output_delay: usize,
+    /// Skip RASL pictures associated with an initial CRA at decoder start.
+    skip_associated_rasl: bool,
 }
 
 impl Default for VvcDecoder {
@@ -1881,6 +1893,7 @@ impl VvcDecoder {
             prev_pic_poc: None,
             pending_output: Vec::new(),
             output_delay: 0,
+            skip_associated_rasl: false,
         }
     }
 
@@ -2117,6 +2130,19 @@ impl VvcDecoder {
                     }
                 }
                 nal_type if is_vcl_nal(nal_type) => {
+                    if nal_type == VvcNalType::Rasl && self.skip_associated_rasl {
+                        continue;
+                    }
+                    if matches!(
+                        nal_type,
+                        VvcNalType::IdrWRadl
+                            | VvcNalType::IdrNLp
+                            | VvcNalType::Cra
+                            | VvcNalType::Gdr
+                    ) {
+                        self.skip_associated_rasl =
+                            nal_type == VvcNalType::Cra && self.prev_pic_poc.is_none();
+                    }
                     // `sh_picture_header_in_slice_header_flag` is the first bit
                     // of every slice header (`H.266 §7.3.7`). When it is set,
                     // `picture_header_structure` is embedded in the slice
@@ -2267,12 +2293,17 @@ impl VvcDecoder {
                                 || !s.info.width.is_multiple_of(ctu)
                                 || !s.info.height.is_multiple_of(ctu)
                         })
-                        && matches!(bd, 8 | 10)
-                        && cf == ChromaFormatIdc::Chroma420
+                        && matches!(bd, 8 | 10 | 12)
                         && embedded_header.is_some();
 
                     if general_tree {
-                        if nal_type.is_irap() {
+                        // Only IDR pictures (or an initial CRA with no prior
+                        // pictures) start a new CLVS that clears the DPB; GDR
+                        // pictures are inter-predicted against prior pictures
+                        // and trailing/mid-stream CRA pictures keep prior refs
+                        // for associated RASL frames (H.266 §8.3.2).
+                        let is_idr = matches!(nal_type, VvcNalType::IdrWRadl | VvcNalType::IdrNLp);
+                        if is_idr || (nal_type == VvcNalType::Cra && self.prev_pic_poc.is_none()) {
                             self.dpb.clear();
                             self.general_dpb.clear();
                         }
@@ -2311,11 +2342,13 @@ impl VvcDecoder {
                                 (
                                     self.general_dpb.active_list(
                                         slice_poc,
+                                        full_sps.poc_lsb_bits,
                                         &sh.rpl[0],
                                         sh.num_ref_idx_active[0],
                                     )?,
                                     self.general_dpb.active_list(
                                         slice_poc,
+                                        full_sps.poc_lsb_bits,
                                         &sh.rpl[1],
                                         sh.num_ref_idx_active[1],
                                     )?,
@@ -2344,7 +2377,7 @@ impl VvcDecoder {
                             let hy = gp.y.height as u32;
                             let reference = (!ph.non_ref_pic).then(|| inter::GeneralRefFrame {
                                 poc: slice_poc,
-                                is_long_term: false,
+                                is_long_term: std::sync::atomic::AtomicBool::new(false),
                                 y: gp.y.clone(),
                                 u: gp.u.clone(),
                                 v: gp.v.clone(),
@@ -2354,9 +2387,13 @@ impl VvcDecoder {
                                 ],
                                 mv_grid: gp.mv_grid,
                             });
-                            self.general_dpb
-                                .finish_picture(slice_poc, &sh.rpl, reference)?;
-                            let mut vf = VvcFrame::new(wy, hy, bd, ChromaFormatIdc::Chroma420);
+                            self.general_dpb.finish_picture(
+                                slice_poc,
+                                full_sps.poc_lsb_bits,
+                                &sh.rpl,
+                                reference,
+                            )?;
+                            let mut vf = VvcFrame::new(wy, hy, bd, cf);
                             vf.y.data = gp.y.data;
                             vf.u.data = gp.u.data;
                             vf.v.data = gp.v.data;

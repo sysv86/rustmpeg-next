@@ -1446,6 +1446,101 @@ pub struct VvcRefPicListStruct {
     pub entries: Vec<VvcRefPicEntry>,
 }
 
+fn write_ref_pic_list_lt_ext(bw: &mut BitWriter, rpl: &VvcRefPicListStruct, poc_lsb_bits: u32) {
+    if !rpl
+        .entries
+        .iter()
+        .any(|e| matches!(e, VvcRefPicEntry::LongTerm { .. }))
+    {
+        return;
+    }
+    let mut prev_msb_cycle = 0u32;
+    for (i, entry) in rpl.entries.iter().enumerate() {
+        let VvcRefPicEntry::LongTerm {
+            poc_lsb,
+            delta_poc_msb_cycle,
+        } = *entry
+        else {
+            prev_msb_cycle = 0;
+            continue;
+        };
+        if rpl.ltrp_in_header_flag {
+            bw.write_bits(poc_lsb, poc_lsb_bits);
+        }
+        match delta_poc_msb_cycle {
+            Some(cycle) => {
+                bw.write_bit(true);
+                let diff = if i != 0 {
+                    cycle.saturating_sub(prev_msb_cycle)
+                } else {
+                    cycle
+                };
+                bw.write_ue(diff);
+                prev_msb_cycle = cycle;
+            }
+            None => {
+                bw.write_bit(false);
+                if i == 0 {
+                    prev_msb_cycle = 0;
+                }
+            }
+        }
+    }
+}
+
+fn parse_ref_pic_list_lt_ext(
+    br: &mut BitReader<'_>,
+    rpl: &mut VvcRefPicListStruct,
+    poc_lsb_bits: u32,
+    ctx: &'static str,
+) -> Result<(), VvcError> {
+    if !rpl
+        .entries
+        .iter()
+        .any(|e| matches!(e, VvcRefPicEntry::LongTerm { .. }))
+    {
+        return Ok(());
+    }
+    let mut prev_msb_cycle = 0u32;
+    for i in 0..rpl.entries.len() {
+        let is_lt = matches!(rpl.entries[i], VvcRefPicEntry::LongTerm { .. });
+        if !is_lt {
+            prev_msb_cycle = 0;
+            continue;
+        }
+        let poc_lsb = if rpl.ltrp_in_header_flag {
+            hls_bit(ctx, br.read_bits(poc_lsb_bits))?
+        } else if let VvcRefPicEntry::LongTerm { poc_lsb, .. } = rpl.entries[i] {
+            poc_lsb
+        } else {
+            0
+        };
+        let msb_present = hls_bit(ctx, br.read_bit())?;
+        let delta_poc_msb_cycle = if msb_present {
+            let delta = hls_bit(ctx, br.read_ue())?;
+            let cycle = if i != 0 {
+                delta.checked_add(prev_msb_cycle).ok_or_else(|| {
+                    VvcError::Bitstream("RPL: delta_poc_msb_cycle_lt overflow".into())
+                })?
+            } else {
+                delta
+            };
+            prev_msb_cycle = cycle;
+            Some(cycle)
+        } else {
+            if i == 0 {
+                prev_msb_cycle = 0;
+            }
+            None
+        };
+        rpl.entries[i] = VvcRefPicEntry::LongTerm {
+            poc_lsb,
+            delta_poc_msb_cycle,
+        };
+    }
+    Ok(())
+}
+
 /// Write `ref_pic_list_struct` (`H.266 §7.3.10`, `VLCWriter.cpp:228-293`).
 pub fn write_ref_pic_list_struct(
     bw: &mut BitWriter,
@@ -3482,6 +3577,7 @@ pub fn write_picture_header_structure(
                     false,
                 );
             }
+            write_ref_pic_list_lt_ext(bw, &ph.rpl[l], u32::from(sps.poc_lsb_bits));
         }
     }
     if sps.partition_constraints_override_enabled {
@@ -3785,6 +3881,7 @@ pub fn parse_picture_header_structure(
                 )?;
                 rpl_idx[l] = -1;
             }
+            parse_ref_pic_list_lt_ext(br, &mut rpl[l], u32::from(sps.poc_lsb_bits), "PH")?;
         }
     }
 
@@ -4269,6 +4366,7 @@ pub fn build_full_slice_header_bits(
                 forbidden_zero,
                 false,
             );
+            write_ref_pic_list_lt_ext(&mut bw, &sh.rpl[l], u32::from(sps.poc_lsb_bits));
         }
     }
     // With `pps_rpl_info_in_ph_flag == 1` the active lists come from the
@@ -4523,6 +4621,7 @@ pub fn parse_full_slice_header(
                     false,
                 )?;
             }
+            parse_ref_pic_list_lt_ext(&mut br, &mut rpl[l], u32::from(sps.poc_lsb_bits), "SH")?;
         }
     }
 

@@ -1729,6 +1729,147 @@ pub(crate) fn extended_block_warp<BD: BitDepth>(
     }
 }
 
+/// Extended block warp for a scaled reference (§7.13.3.20).
+/// `ref_size` and `cur_size` are the luma frame dimensions `(width, height)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extended_block_warp_scaled<BD: BitDepth>(
+    bd: BD,
+    dst: &mut [BD::Pixel],
+    dst_off: usize,
+    dst_stride: usize,
+    ref_plane: &Plane<BD::Pixel>,
+    ref_size: (usize, usize),
+    cur_size: (usize, usize),
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    sub_x: usize,
+    sub_y: usize,
+    params: &[i32; 6],
+) {
+    let x_scale_fp = (((ref_size.0 as i64) << 14) + cur_size.0 as i64 / 2) / cur_size.0 as i64;
+    let y_scale_fp = (((ref_size.1 as i64) << 14) + cur_size.1 as i64 / 2) / cur_size.1 as i64;
+    if x_scale_fp == (1 << 14) && y_scale_fp == (1 << 14) {
+        extended_block_warp(
+            bd, dst, dst_off, dst_stride, ref_plane, x, y, w, h, sub_x, sub_y, params,
+        );
+        return;
+    }
+    let x_step_q4 = (x_scale_fp + 8) >> 4;
+    let y_step_q4 = (y_scale_fp + 8) >> 4;
+    let x_step_qn = x_step_q4 << 6;
+    let y_step_qn = y_step_q4 << 6;
+
+    let project = |px: i64, py: i64| {
+        (
+            i64::from(params[2]) * px + i64::from(params[3]) * py + i64::from(params[0]),
+            i64::from(params[4]) * px + i64::from(params[5]) * py + i64::from(params[1]),
+        )
+    };
+    let last_x = ref_plane.coded_width as i64 - 1;
+    let last_y = ref_plane.coded_height as i64 - 1;
+    let mv_bounds = |origin: usize, size: usize, extent: usize, sub: usize| {
+        let origin = (origin << sub) as i64;
+        let size = (size << sub) as i64;
+        let extent = (extent << sub) as i64;
+        (
+            -(origin + size) * 8 - i64::from(MV_BORDER),
+            (extent - origin) * 8 + i64::from(MV_BORDER),
+        )
+    };
+    let (min_mv_x, max_mv_x) = mv_bounds(x, w, ref_plane.coded_width, sub_x);
+    let (min_mv_y, max_mv_y) = mv_bounds(y, h, ref_plane.coded_height, sub_y);
+    let bbox_w = w.min(8);
+    let bbox_h = h.min(8);
+
+    let bd_bits = bd.bitdepth() as u32;
+    let round0 = if bd_bits <= 8 {
+        INTER_ROUND0
+    } else {
+        bd_bits - 7
+    };
+    let round1 = 14 - round0;
+
+    for by in (0..h).step_by(4) {
+        for bx in (0..w).step_by(4) {
+            let bbox_x = x + (bx & !7);
+            let bbox_y = y + (by & !7);
+            let cx = ((bbox_x + (bbox_w >> 1)) << sub_x) as i64;
+            let cy = ((bbox_y + (bbox_h >> 1)) << sub_y) as i64;
+            let (tx, ty) = project(cx, cy);
+            let mv_x = ((tx - (cx << WARPEDMODEL_PREC_BITS)) >> (WARPEDMODEL_PREC_BITS - 3))
+                .clamp(i64::from(MV_LOW + 1), i64::from(MV_UPP - 1))
+                .clamp(min_mv_x, max_mv_x);
+            let mv_y = ((ty - (cy << WARPEDMODEL_PREC_BITS)) >> (WARPEDMODEL_PREC_BITS - 3))
+                .clamp(i64::from(MV_LOW + 1), i64::from(MV_UPP - 1))
+                .clamp(min_mv_y, max_mv_y);
+
+            let orig_x = ((bbox_x as i64) << 4) + ((2 * mv_x) >> sub_x);
+            let orig_y = ((bbox_y as i64) << 4) + ((2 * mv_y) >> sub_y);
+            let start_x = round2_signed(orig_x * x_scale_fp + (x_scale_fp - (1 << 14)) * 8, 8) + 32;
+            let start_y = round2_signed(orig_y * y_scale_fp + (y_scale_fp - (1 << 14)) * 8, 8) + 32;
+            let min_x = ((start_x >> 10) - 3).clamp(0, last_x);
+            let min_y = ((start_y >> 10) - 3).clamp(0, last_y);
+            let max_x = (((start_x + (bbox_w as i64 - 1) * x_step_q4) >> 10) + 4).clamp(0, last_x);
+            let max_y = (((start_y + (bbox_h as i64 - 1) * y_step_q4) >> 10) + 4).clamp(0, last_y);
+
+            let cx = ((x + bx + 2) << sub_x) as i64;
+            let cy = ((y + by + 2) << sub_y) as i64;
+            let (dst_x, dst_y) = project(cx, cy);
+            let x4_org = (dst_x >> sub_x) - 2 * (1 << WARPEDMODEL_PREC_BITS);
+            let y4_org = (dst_y >> sub_y) - 2 * (1 << WARPEDMODEL_PREC_BITS);
+            let x4 = round2_signed(x4_org * x_scale_fp, 14);
+            let y4 = round2_signed(y4_org * y_scale_fp, 14);
+
+            let iy4 = y4 >> WARPEDMODEL_PREC_BITS;
+            let subpel_y_qn = y4 & ((1 << WARPEDMODEL_PREC_BITS) - 1);
+            let im_h = ((((3 * y_step_qn + subpel_y_qn) >> WARPEDMODEL_PREC_BITS) + 6) as usize)
+                .clamp(6, 16);
+            let init_y = iy4 - 2;
+
+            let mut intermediate = [[0i64; 4]; 16];
+            for (row_idx, row) in intermediate[..im_h].iter_mut().enumerate() {
+                let sy = (init_y + row_idx as i64).clamp(min_y, max_y) as usize;
+                let mut x_qn = x4;
+                for val in row.iter_mut() {
+                    let sx4 = x_qn & ((1 << WARPEDMODEL_PREC_BITS) - 1);
+                    let offs_x = round2(sx4, 10) as usize;
+                    let fx = &EXT_WARPED_FILTERS[offs_x];
+                    let ix = x_qn >> WARPEDMODEL_PREC_BITS;
+                    let mut sum = 0i64;
+                    for (m, &tap) in fx.iter().enumerate() {
+                        let sx = (ix - 2 + m as i64).clamp(min_x, max_x) as usize;
+                        sum += i64::from(tap)
+                            * i64::from(ref_plane.data[sy * ref_plane.stride + sx].to_i32());
+                    }
+                    *val = round2(sum, round0);
+                    x_qn += x_step_qn;
+                }
+            }
+
+            let out_w = (w - bx).min(4);
+            let out_h = (h - by).min(4);
+            for l in 0..out_w {
+                let mut y_qn = subpel_y_qn;
+                for k in 0..out_h {
+                    let sy4 = y_qn & ((1 << WARPEDMODEL_PREC_BITS) - 1);
+                    let offs_y = round2(sy4, 10) as usize;
+                    let fy = &EXT_WARPED_FILTERS[offs_y];
+                    let base_y = (y_qn >> WARPEDMODEL_PREC_BITS) as usize;
+                    let mut sum = 0i64;
+                    for (m, &tap) in fy.iter().enumerate() {
+                        sum += i64::from(tap) * intermediate[base_y + m][l];
+                    }
+                    dst[dst_off + (by + k) * dst_stride + bx + l] =
+                        bd.clip_pixel(round2(sum, round1) as i32);
+                    y_qn += y_step_qn;
+                }
+            }
+        }
+    }
+}
+
 /// `block_warp()` (§7.13.3.19): warps one plane of a block into `dst`.
 ///
 /// `x`/`y` and `w`/`h` are in the plane's sample units, `sub_x`/`sub_y` the
@@ -1844,6 +1985,60 @@ pub fn block_warp<BD: BitDepth>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaled_extended_warp_downsamples_identity_cleanly() {
+        let mut ref_plane = crate::av2::frame::Plane::<u8>::new(32, 32, 0, 0, 8);
+        ref_plane.data.fill(128);
+        let mut dst = vec![0u8; 16 * 16];
+        let mut params = DEFAULT_WARP_PARAMS;
+        // 2x reference -> current (ref 32x32 -> cur 16x16): identity warp
+        extended_block_warp_scaled(
+            crate::av2::pixel::BitDepth8,
+            &mut dst,
+            0,
+            16,
+            &ref_plane,
+            (32, 32),
+            (16, 16),
+            0,
+            0,
+            8,
+            8,
+            0,
+            0,
+            &params,
+        );
+        for row in 0..8 {
+            for col in 0..8 {
+                assert_eq!(dst[row * 16 + col], 128);
+            }
+        }
+        // Check non-zero translation with 2x scale
+        params[0] = 2 << 16;
+        params[1] = 2 << 16;
+        extended_block_warp_scaled(
+            crate::av2::pixel::BitDepth8,
+            &mut dst,
+            0,
+            16,
+            &ref_plane,
+            (32, 32),
+            (16, 16),
+            0,
+            0,
+            8,
+            8,
+            0,
+            0,
+            &params,
+        );
+        for row in 0..8 {
+            for col in 0..8 {
+                assert_eq!(dst[row * 16 + col], 128);
+            }
+        }
+    }
 
     #[test]
     fn identity_warp_copies_reference() {

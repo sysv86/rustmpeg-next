@@ -76,9 +76,10 @@ use crate::av2::tables::{
 use crate::av2::transform::inv_txfm_add;
 use crate::av2::warp::{
     DEFAULT_WARP_PARAMS, MAX_WARP_REF_CANDIDATES, MAX_WARP_SB_HITS, WarpMiInfo, block_warp,
-    extend_warp_params, extended_block_warp, find_warp_samples, get_warp_translation,
-    reduce_warp_model, setup_shear, warp_bank_insert, warp_estimation, warp_has_ref_neighbour,
-    warp_local_context, warp_mode_context, warp_motion_vector, warp_mv_at, warp_sub_mv,
+    extend_warp_params, extended_block_warp, extended_block_warp_scaled, find_warp_samples,
+    get_warp_translation, reduce_warp_model, setup_shear, warp_bank_insert, warp_estimation,
+    warp_has_ref_neighbour, warp_local_context, warp_mode_context, warp_motion_vector, warp_mv_at,
+    warp_sub_mv,
 };
 use crate::av2::wedge::{
     WEDGE_ANGLE_DIST_TO_IDX, WEDGE_TABLES, compute_diff_wtd_mask_intermediate,
@@ -3943,49 +3944,86 @@ impl<'a, BD: BitDepth> TileDecoder<'a, BD> {
             };
 
             if let Some((matrix, abcd)) = warp_model {
-                if ref_frame.width != self.rec.width || ref_frame.height != self.rec.height {
-                    return Err(Av2Error::Unsupported("scaled warped motion".to_string()));
-                }
+                let is_scaled =
+                    ref_frame.width != self.rec.width || ref_frame.height != self.rec.height;
                 {
                     let rp = &ref_frame.planes[0];
                     let dp = &mut self.rec.planes[0];
                     let off = dp.offset(px_x, px_y);
-                    predict_unscaled_warp(
-                        self.bd,
-                        &mut dp.data,
-                        off,
-                        dp.stride,
-                        rp,
-                        px_x,
-                        px_y,
-                        w,
-                        h,
-                        0,
-                        0,
-                        &matrix,
-                        abcd.as_ref(),
-                    );
-                }
-                if has_chroma && !shared_chroma {
-                    for pl_idx in 1..=2 {
-                        let rp = &ref_frame.planes[pl_idx];
-                        let dp = &mut self.rec.planes[pl_idx];
-                        let off = dp.offset(cpx_x, cpx_y);
+                    if is_scaled {
+                        extended_block_warp_scaled(
+                            self.bd,
+                            &mut dp.data,
+                            off,
+                            dp.stride,
+                            rp,
+                            (ref_frame.width, ref_frame.height),
+                            (self.rec.width, self.rec.height),
+                            px_x,
+                            px_y,
+                            w,
+                            h,
+                            0,
+                            0,
+                            &matrix,
+                        );
+                    } else {
                         predict_unscaled_warp(
                             self.bd,
                             &mut dp.data,
                             off,
                             dp.stride,
                             rp,
-                            cpx_x,
-                            cpx_y,
-                            cw,
-                            ch,
-                            ss_x as usize,
-                            ss_y as usize,
+                            px_x,
+                            px_y,
+                            w,
+                            h,
+                            0,
+                            0,
                             &matrix,
                             abcd.as_ref(),
                         );
+                    }
+                }
+                if has_chroma && !shared_chroma {
+                    for pl_idx in 1..=2 {
+                        let rp = &ref_frame.planes[pl_idx];
+                        let dp = &mut self.rec.planes[pl_idx];
+                        let off = dp.offset(cpx_x, cpx_y);
+                        if is_scaled {
+                            extended_block_warp_scaled(
+                                self.bd,
+                                &mut dp.data,
+                                off,
+                                dp.stride,
+                                rp,
+                                (ref_frame.width, ref_frame.height),
+                                (self.rec.width, self.rec.height),
+                                cpx_x,
+                                cpx_y,
+                                cw,
+                                ch,
+                                ss_x as usize,
+                                ss_y as usize,
+                                &matrix,
+                            );
+                        } else {
+                            predict_unscaled_warp(
+                                self.bd,
+                                &mut dp.data,
+                                off,
+                                dp.stride,
+                                rp,
+                                cpx_x,
+                                cpx_y,
+                                cw,
+                                ch,
+                                ss_x as usize,
+                                ss_y as usize,
+                                &matrix,
+                                abcd.as_ref(),
+                            );
+                        }
                     }
                 }
                 self.warped_blocks += 1;
@@ -6338,24 +6376,40 @@ fn predict_shared_chroma<BD: BitDepth>(
                 let off = dp.offset(x, y);
                 if info.motion_mode >= 2 {
                     if reference.width != rec.width || reference.height != rec.height {
-                        return Err(Av2Error::Unsupported("scaled shared chroma warp".into()));
+                        extended_block_warp_scaled(
+                            bd,
+                            &mut dp.data,
+                            off,
+                            dp.stride,
+                            rp,
+                            (reference.width, reference.height),
+                            (rec.width, rec.height),
+                            x,
+                            y,
+                            w,
+                            h,
+                            ss_x,
+                            ss_y,
+                            &info.warp,
+                        );
+                    } else {
+                        let shear = setup_shear(&info.warp);
+                        predict_unscaled_warp(
+                            bd,
+                            &mut dp.data,
+                            off,
+                            dp.stride,
+                            rp,
+                            x,
+                            y,
+                            w,
+                            h,
+                            ss_x,
+                            ss_y,
+                            &info.warp,
+                            shear.as_ref(),
+                        );
                     }
-                    let shear = setup_shear(&info.warp);
-                    predict_unscaled_warp(
-                        bd,
-                        &mut dp.data,
-                        off,
-                        dp.stride,
-                        rp,
-                        x,
-                        y,
-                        w,
-                        h,
-                        ss_x,
-                        ss_y,
-                        &info.warp,
-                        shear.as_ref(),
-                    );
                 } else {
                     mc_predict_block_scaled(
                         bd,
