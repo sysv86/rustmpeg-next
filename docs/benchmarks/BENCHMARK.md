@@ -14,6 +14,248 @@ same oracle pins and the same clip hashes.
 ## Latest run
 
 <!-- BENCHMARK-TABLE -->
+### 2026-12-30 10:43 UTC - `full` profile
+
+- Commit: `e5af57eae02ee4aa370b080b13fb3680f0b68dbb` (clean)
+- Content: 1920x1080, 10 frames, 30 fps, I420 8-bit; AV2 QP 60, 100, 140, 180, 220; AV1 CRF 22, 32, 42, 52, 63
+- Runner: runnervmdxvd2 / Linux-7.0.0-1020-azure-x86_64-with-glibc2.39 / 4 logical CPUs / 15.6 GiB RAM
+- CPU: AMD EPYC 9V74 80-Core Processor
+- Rust: `rustc 1.101.0-nightly (12433c307 2026-10-24)`
+- FFmpeg: `ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers`
+- Oracles: SVT-AV1 `v4.2.0`, AVM `v1.0.0`, dav2d `d7df5418`, liblc3 `v1.1.3`, flac `flac 1.4.3`
+- Sources: `graphics` sha256 `fc3488c22426424e...`, `noise` sha256 `8d279d4a27fde1dc...`
+
+PSNR and SSIM are measured by FFmpeg against the exact source Y4M. Bitrate is `(container bytes * 8 * fps) / frame_count`; it includes the IVF/OBU container header. MB/s uses raw I420 bytes and wall-clock time for the encode or decode process only.
+
+#### Clip `graphics`
+
+| Codec | Implementation | Decoder | Point | Bitrate (kbps) | PSNR-Y (dB) | SSIM | Encode MB/s | Decode MB/s | Bytes |
+| :-- | :-- | :-- | :-- | --: | --: | --: | --: | --: | --: |
+| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("transform partition type 6 (5-way)"); dav2d reconstruction mismatch) | `qp=220` | 213.4 | 31.55 | 0.9174 | 1.1 | n/a | 8891 |
+| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("transform partition type 7 (5-way)"); dav2d reconstruction mismatch) | `qp=180` | 565.3 | 34.43 | 0.9461 | 1.0 | n/a | 23553 |
+| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: BitstreamError("decoded EOB 923 outside the 512-coefficient block"); dav2d reconstruction mismatch) | `qp=140` | 2824.6 | 36.68 | 0.9688 | 1.0 | n/a | 117690 |
+| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("transform partition type 7 (5-way)"); dav2d reconstruction mismatch) | `qp=100` | 11343.2 | 38.09 | 0.9831 | 1.0 | n/a | 472632 |
+| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: BitstreamError("decoded EOB 747 outside the 512-coefficient block"); dav2d reconstruction mismatch) | `qp=60` | 25562.5 | 38.46 | 0.9891 | 1.0 | n/a | 1065105 |
+| AV2 | AVM avmenc | dav2d | `qp=100` | 6804.7 | 28.38 | 0.9633 | 0.1 | 381.7 | 283529 |
+| AV2 | AVM avmenc | dav2d | `qp=60` | 12180.6 | 28.39 | 0.9633 | 0.1 | 349.2 | 507527 |
+| AV2 | AVM avmenc | dav2d | `qp=220` | 47.5 | 28.44 | 0.9507 | 0.2 | 405.2 | 1978 |
+| AV2 | AVM avmenc | dav2d | `qp=140` | 2837.0 | 28.47 | 0.9639 | 0.0 | 403.5 | 118209 |
+| AV2 | AVM avmenc | dav2d | `qp=180` | 666.4 | 28.62 | 0.9640 | 0.1 | 410.3 | 27766 |
+| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=63` | 225.2 | 35.55 | 0.9696 | 110.8 | 440.2 | 9385 |
+| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=52` | 1023.9 | 38.40 | 0.9837 | 89.8 | 413.0 | 42662 |
+| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=42` | 2868.8 | 40.92 | 0.9887 | 73.7 | 386.5 | 119532 |
+| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=32` | 7023.2 | 45.62 | 0.9951 | 67.9 | 354.4 | 292634 |
+| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=22` | 12514.1 | 49.69 | 0.9971 | 69.2 | 320.7 | 521422 |
+
+#### Clip `noise`
+
+| Codec | Implementation | Decoder | Point | Bitrate (kbps) | PSNR-Y (dB) | SSIM | Encode MB/s | Decode MB/s | Bytes |
+| :-- | :-- | :-- | :-- | --: | --: | --: | --: | --: | --: |
+| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("transform partition type 6 (5-way)"); dav2d reconstruction mismatch) | `qp=220` | 201.7 | 30.47 | 0.7665 | 0.8 | n/a | 8405 |
+| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("transform partition type 6 (5-way)"); dav2d reconstruction mismatch) | `qp=180` | 562.1 | 32.56 | 0.7943 | 0.8 | n/a | 23420 |
+| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("transform partition type 6 (5-way)"); dav2d reconstruction mismatch) | `qp=140` | 2959.6 | 33.91 | 0.8138 | 0.8 | n/a | 123318 |
+| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("transform partition type 6 (5-way)"); dav2d reconstruction mismatch) | `qp=100` | 23588.6 | 34.68 | 0.8332 | 0.7 | n/a | 982858 |
+| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: BitstreamError("decoded EOB 749 outside the 512-coefficient block"); dav2d reconstruction mismatch) | `qp=60` | 110093.4 | 35.23 | 0.8945 | 0.7 | n/a | 4587223 |
+| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=63` | 217.2 | 33.00 | 0.8110 | 91.5 | 429.4 | 9048 |
+| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=52` | 957.6 | 34.61 | 0.8256 | 68.5 | 405.6 | 39898 |
+| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=42` | 2653.0 | 35.51 | 0.8300 | 57.4 | 370.0 | 110540 |
+| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=32` | 8281.9 | 36.60 | 0.8376 | 47.0 | 313.0 | 345079 |
+| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=22` | 20054.8 | 37.28 | 0.8469 | 27.6 | 161.6 | 835617 |
+
+#### BD-rate
+
+| Anchor | Test | Clip | BD-rate | Note |
+| :-- | :-- | :-- | --: | :-- |
+| AVM avmenc | rustmpeg-video | graphics | n/a | same codec (AV2) |
+| SVT-AV1 | rustmpeg-video | graphics | +670.01% | cross-codec: AV1 anchor vs AV2 test, indicative only |
+| SVT-AV1 | rustmpeg-video | noise | +932.55% | cross-codec: AV1 anchor vs AV2 test, indicative only |
+| SVT-AV1 | rustmpeg-video | mean over clips | +801.28% | arithmetic mean of per-clip BD-rate |
+
+#### Audio
+
+| Codec | Implementation | Reference | Point | Bytes | Ratio | SNR (dB) | Encode MB/s | Decode MB/s | Quality |
+| :-- | :-- | :-- | :-- | --: | --: | --: | --: | --: | :-- |
+| FLAC | rustmpeg-audio | libFLAC | `16-bit stereo 48 kHz block 4096 level 5` | 315162 | 0.8207 | lossless | 0.1 | 46.2 | lossless, bit-exact |
+| FLAC | libFLAC | libFLAC | `16-bit stereo 48 kHz default level 5` | 322838 | 0.8407 | lossless | 79.5 | 118.5 | lossless, bit-exact |
+| LC3 | rustmpeg-audio | liblc3 | `32 kbps, 10 ms, mono` | 8418 | 0.0438 | 17.06 | 4.3 | 4.5 | SNR 17.06 dB (lag -264) |
+| LC3 | liblc3 | liblc3 | `32 kbps, 10 ms, mono` | 8460 | 0.0441 | 17.05 | 46.1 | 54.5 | SNR 17.05 dB (lag -144) |
+| LC3 | rustmpeg-audio | liblc3 | `64 kbps, 10 ms, mono` | 16418 | 0.0855 | 18.98 | 4.2 | 4.5 | SNR 18.98 dB (lag -119) |
+| LC3 | liblc3 | liblc3 | `64 kbps, 10 ms, mono` | 16500 | 0.0859 | 18.98 | 38.7 | 45.3 | SNR 18.98 dB (lag +1) |
+| LC3 | rustmpeg-audio | liblc3 | `96 kbps, 10 ms, mono` | 24418 | 0.1272 | 30.78 | 4.1 | 4.6 | SNR 30.78 dB (lag -120) |
+| LC3 | liblc3 | liblc3 | `96 kbps, 10 ms, mono` | 24540 | 0.1278 | 30.78 | 36.6 | 59.8 | SNR 30.78 dB (lag +0) |
+
+The rustmpeg FLAC encode time includes the example's deterministic in-process PCM synthesis, so compare decode throughput, sizes, and bit-exactness rather than its encode MB/s.
+
+#### Not benchmarked in this run
+
+| Item | Reason |
+| :-- | :-- |
+| AV2 vs AVM (noise) | AVM avmenc qp=60 exceeded the 2400s command limit |
+| Matroska / ISOBMFF (format) | No runnable format benchmark binary exists and this pipeline does not modify crates; compare via the format tests instead. |
+| Image codecs (JPEG XL, OpenEXR) | JPEG XL benchmark row is not wired into this workflow yet. |
+| Opus | Only packet parsing and the range decoder are implemented; no encoder/decoder is available to compare. |
+
+<details>
+<summary>Exact commands (144)</summary>
+
+```sh
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -vf format=yuv420p -frames:v 10 -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -vf noise=alls=12:allf=t+u:all_seed=1234,format=yuv420p -frames:v 10 -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_encode /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp60.ivf 10 1920 1080 60 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp60-rec.y4m 0 1 0 /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m 0 0
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_decode /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp60.ivf /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp60.y4m 8
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp60.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp60-dav2d.y4m --muxer yuv4mpeg2 --limit 10 -q
+/home/runner/work/_temp/bench-oracles/bin/avmdec --limit=10 -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp60-avmdec.y4m /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp60.ivf
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp60-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp60-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_encode /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp100.ivf 10 1920 1080 100 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp100-rec.y4m 0 1 0 /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m 0 0
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_decode /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp100.ivf /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp100.y4m 8
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp100.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp100-dav2d.y4m --muxer yuv4mpeg2 --limit 10 -q
+/home/runner/work/_temp/bench-oracles/bin/avmdec --limit=10 -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp100-avmdec.y4m /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp100.ivf
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp100-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp100-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_encode /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp140.ivf 10 1920 1080 140 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp140-rec.y4m 0 1 0 /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m 0 0
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_decode /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp140.ivf /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp140.y4m 8
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp140.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp140-dav2d.y4m --muxer yuv4mpeg2 --limit 10 -q
+/home/runner/work/_temp/bench-oracles/bin/avmdec --limit=10 -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp140-avmdec.y4m /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp140.ivf
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp140-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp140-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_encode /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp180.ivf 10 1920 1080 180 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp180-rec.y4m 0 1 0 /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m 0 0
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_decode /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp180.ivf /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp180.y4m 8
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp180.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp180-dav2d.y4m --muxer yuv4mpeg2 --limit 10 -q
+/home/runner/work/_temp/bench-oracles/bin/avmdec --limit=10 -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp180-avmdec.y4m /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp180.ivf
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp180-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp180-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_encode /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp220.ivf 10 1920 1080 220 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp220-rec.y4m 0 1 0 /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m 0 0
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_decode /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp220.ivf /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp220.y4m 8
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp220.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp220-dav2d.y4m --muxer yuv4mpeg2 --limit 10 -q
+/home/runner/work/_temp/bench-oracles/bin/avmdec --limit=10 -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp220-avmdec.y4m /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp220.ivf
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp220-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/rustmpeg-qp220-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -b /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf22.ivf --preset 8 --crf 22 --keyint 10 --frames 10 --lp 1 --progress 0
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf22.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf22.y4m
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf22.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf22.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -b /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf32.ivf --preset 8 --crf 32 --keyint 10 --frames 10 --lp 1 --progress 0
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf32.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf32.y4m
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf32.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf32.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -b /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf42.ivf --preset 8 --crf 42 --keyint 10 --frames 10 --lp 1 --progress 0
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf42.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf42.y4m
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf42.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf42.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -b /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf52.ivf --preset 8 --crf 52 --keyint 10 --frames 10 --lp 1 --progress 0
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf52.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf52.y4m
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf52.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf52.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -b /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf63.ivf --preset 8 --crf 63 --keyint 10 --frames 10 --lp 1 --progress 0
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf63.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf63.y4m
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf63.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/svt-crf63.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/avmenc --codec=av2 --passes=1 --end-usage=q --qp=60 --cpu-used=8 --threads=1 --limit=10 --width=1920 --height=1080 --ivf --quiet -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp60.ivf /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp60.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp60.y4m --muxer yuv4mpeg2 --limit 10 -q
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp60.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp60.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/avmenc --codec=av2 --passes=1 --end-usage=q --qp=100 --cpu-used=8 --threads=1 --limit=10 --width=1920 --height=1080 --ivf --quiet -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp100.ivf /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp100.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp100.y4m --muxer yuv4mpeg2 --limit 10 -q
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp100.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp100.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/avmenc --codec=av2 --passes=1 --end-usage=q --qp=140 --cpu-used=8 --threads=1 --limit=10 --width=1920 --height=1080 --ivf --quiet -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp140.ivf /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp140.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp140.y4m --muxer yuv4mpeg2 --limit 10 -q
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp140.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp140.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/avmenc --codec=av2 --passes=1 --end-usage=q --qp=180 --cpu-used=8 --threads=1 --limit=10 --width=1920 --height=1080 --ivf --quiet -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp180.ivf /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp180.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp180.y4m --muxer yuv4mpeg2 --limit 10 -q
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp180.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp180.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/avmenc --codec=av2 --passes=1 --end-usage=q --qp=220 --cpu-used=8 --threads=1 --limit=10 --width=1920 --height=1080 --ivf --quiet -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp220.ivf /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp220.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp220.y4m --muxer yuv4mpeg2 --limit 10 -q
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp220.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-graphics/avm-qp220.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-graphics-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_encode /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp60.ivf 10 1920 1080 60 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp60-rec.y4m 0 1 0 /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m 0 0
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_decode /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp60.ivf /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp60.y4m 8
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp60.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp60-dav2d.y4m --muxer yuv4mpeg2 --limit 10 -q
+/home/runner/work/_temp/bench-oracles/bin/avmdec --limit=10 -o /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp60-avmdec.y4m /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp60.ivf
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp60-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp60-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_encode /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp100.ivf 10 1920 1080 100 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp100-rec.y4m 0 1 0 /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m 0 0
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_decode /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp100.ivf /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp100.y4m 8
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp100.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp100-dav2d.y4m --muxer yuv4mpeg2 --limit 10 -q
+/home/runner/work/_temp/bench-oracles/bin/avmdec --limit=10 -o /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp100-avmdec.y4m /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp100.ivf
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp100-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp100-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_encode /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp140.ivf 10 1920 1080 140 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp140-rec.y4m 0 1 0 /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m 0 0
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_decode /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp140.ivf /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp140.y4m 8
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp140.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp140-dav2d.y4m --muxer yuv4mpeg2 --limit 10 -q
+/home/runner/work/_temp/bench-oracles/bin/avmdec --limit=10 -o /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp140-avmdec.y4m /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp140.ivf
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp140-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp140-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_encode /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp180.ivf 10 1920 1080 180 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp180-rec.y4m 0 1 0 /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m 0 0
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_decode /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp180.ivf /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp180.y4m 8
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp180.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp180-dav2d.y4m --muxer yuv4mpeg2 --limit 10 -q
+/home/runner/work/_temp/bench-oracles/bin/avmdec --limit=10 -o /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp180-avmdec.y4m /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp180.ivf
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp180-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp180-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_encode /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp220.ivf 10 1920 1080 220 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp220-rec.y4m 0 1 0 /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m 0 0
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/av2_decode /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp220.ivf /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp220.y4m 8
+/home/runner/work/_temp/bench-oracles/bin/dav2d -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp220.ivf -o /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp220-dav2d.y4m --muxer yuv4mpeg2 --limit 10 -q
+/home/runner/work/_temp/bench-oracles/bin/avmdec --limit=10 -o /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp220-avmdec.y4m /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp220.ivf
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp220-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/rustmpeg-qp220-rec.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -b /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf22.ivf --preset 8 --crf 22 --keyint 10 --frames 10 --lp 1 --progress 0
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf22.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf22.y4m
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf22.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf22.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -b /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf32.ivf --preset 8 --crf 32 --keyint 10 --frames 10 --lp 1 --progress 0
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf32.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf32.y4m
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf32.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf32.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -b /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf42.ivf --preset 8 --crf 42 --keyint 10 --frames 10 --lp 1 --progress 0
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf42.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf42.y4m
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf42.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf42.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -b /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf52.ivf --preset 8 --crf 52 --keyint 10 --frames 10 --lp 1 --progress 0
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf52.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf52.y4m
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf52.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf52.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -b /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf63.ivf --preset 8 --crf 63 --keyint 10 --frames 10 --lp 1 --progress 0
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf63.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf63.y4m
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf63.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]psnr' -f null -
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-9ku8pvy_/video-noise/svt-crf63.y4m -i /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m -lavfi '[0:v][1:v]ssim' -f null -
+/home/runner/work/_temp/bench-oracles/bin/avmenc --codec=av2 --passes=1 --end-usage=q --qp=60 --cpu-used=8 --threads=1 --limit=10 --width=1920 --height=1080 --ivf --quiet -o /tmp/rustmpeg-bench-9ku8pvy_/video-noise/avm-qp60.ivf /tmp/rustmpeg-bench-9ku8pvy_/source-noise-1920x1080-10.y4m
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/flac_encode /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg.flac 16 2 96000 4096 5
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/flac_decode /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg.flac /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg-decoded.s32le
+/usr/bin/flac -f --silent --force-raw-format --endian=little --sign=signed --channels=2 --bps=16 --sample-rate=48000 -o /tmp/rustmpeg-bench-9ku8pvy_/audio/libflac.flac /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg.flac.raw
+/usr/bin/flac -d -f --silent --force-raw-format --endian=little --sign=signed -o /tmp/rustmpeg-bench-9ku8pvy_/audio/libflac-decoded.s16le /tmp/rustmpeg-bench-9ku8pvy_/audio/libflac.flac
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -f lavfi -i sine=frequency=997:sample_rate=48000:duration=2.0 -f lavfi -i anoisesrc=color=pink:sample_rate=48000:duration=2.0:seed=1234:amplitude=0.05 -filter_complex '[0:a][1:a]amix=inputs=2:duration=shortest:normalize=0,volume=0.8' -ac 1 -ar 48000 -c:a pcm_s16le /tmp/rustmpeg-bench-9ku8pvy_/audio/source.wav
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/audio/source.wav -f s16le -acodec pcm_s16le /tmp/rustmpeg-bench-9ku8pvy_/audio/source.s16le
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/lc3_encode /tmp/rustmpeg-bench-9ku8pvy_/audio/source.s16le /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg-32k.lc3 48000 10000 1 40
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/lc3_decode /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg-32k.lc3 /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg-32k.s16le
+/home/runner/work/_temp/bench-oracles/bin/elc3 -b 32000 -m 10 /tmp/rustmpeg-bench-9ku8pvy_/audio/source.wav /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-32k.lc3
+/home/runner/work/_temp/bench-oracles/bin/dlc3 /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-32k.lc3 /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-32k.wav
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-32k.wav -f s16le -acodec pcm_s16le /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-32k.s16le
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/lc3_encode /tmp/rustmpeg-bench-9ku8pvy_/audio/source.s16le /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg-64k.lc3 48000 10000 1 80
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/lc3_decode /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg-64k.lc3 /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg-64k.s16le
+/home/runner/work/_temp/bench-oracles/bin/elc3 -b 64000 -m 10 /tmp/rustmpeg-bench-9ku8pvy_/audio/source.wav /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-64k.lc3
+/home/runner/work/_temp/bench-oracles/bin/dlc3 /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-64k.lc3 /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-64k.wav
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-64k.wav -f s16le -acodec pcm_s16le /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-64k.s16le
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/lc3_encode /tmp/rustmpeg-bench-9ku8pvy_/audio/source.s16le /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg-96k.lc3 48000 10000 1 120
+/home/runner/work/rustmpeg-next/rustmpeg-next/target/release/examples/lc3_decode /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg-96k.lc3 /tmp/rustmpeg-bench-9ku8pvy_/audio/rustmpeg-96k.s16le
+/home/runner/work/_temp/bench-oracles/bin/elc3 -b 96000 -m 10 /tmp/rustmpeg-bench-9ku8pvy_/audio/source.wav /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-96k.lc3
+/home/runner/work/_temp/bench-oracles/bin/dlc3 /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-96k.lc3 /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-96k.wav
+/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-96k.wav -f s16le -acodec pcm_s16le /tmp/rustmpeg-bench-9ku8pvy_/audio/liblc3-96k.s16le
+```
+
+</details>
+
+<!-- /BENCHMARK-TABLE -->
+
+## History
+
+<!-- BENCHMARK-HISTORY -->
+<!-- BENCH-ENTRY -->
+<details>
+<summary>2026-12-29 10:57 UTC - `full` profile</summary>
+
 ### 2026-12-29 10:57 UTC - `full` profile
 
 - Commit: `b4bc08a0b18a2841a9e3cf7b58cbf6152aa5cfd9` (clean)
@@ -247,11 +489,8 @@ The rustmpeg FLAC encode time includes the example's deterministic in-process PC
 
 </details>
 
-<!-- /BENCHMARK-TABLE -->
+</details>
 
-## History
-
-<!-- BENCHMARK-HISTORY -->
 <!-- BENCH-ENTRY -->
 <details>
 <summary>2026-12-28 11:26 UTC - `full` profile</summary>
@@ -14353,180 +14592,9 @@ $ORACLE/bin/dlc3 /tmp/rustmpeg-bench-1fmjxrtb/audio/liblc3-96k.lc3 /tmp/rustmpeg
 
 </details>
 
-<!-- BENCH-ENTRY -->
-<details>
-<summary>2026-10-29 10:35 UTC - `smoke` profile</summary>
 
-### 2026-10-29 10:35 UTC - `smoke` profile
 
-- Commit: `3b9e62ae480c16b2988afe0975b9d064a60b6538` (clean)
-- Content: 320x240, 4 frames, 30 fps, I420 8-bit; AV2 QP 60, 120, 180, 220; AV1 CRF 34, 44, 54, 63
-- Runner: runnervm48cm3 / Linux-7.0.0-1017-azure-x86_64-with-glibc2.39 / 2 logical CPUs / 7.7 GiB RAM
-- CPU: AMD EPYC 9V74 80-Core Processor
-- Rust: `rustc 1.101.0-nightly (12433c307 2026-10-24)`
-- FFmpeg: `ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers`
-- Oracles: SVT-AV1 `v4.2.0`, AVM `v1.0.0`, dav2d `d7df5418`, liblc3 `v1.1.3`, flac `flac 1.4.3`
-- Sources: `graphics` sha256 `6e908ea66a217224...`, `noise` sha256 `2bea3a7105b150ac...`
-
-PSNR and SSIM are measured by FFmpeg against the exact source Y4M. Bitrate is `(container bytes * 8 * fps) / frame_count`; it includes the IVF/OBU container header. MB/s uses raw I420 bytes and wall-clock time for the encode or decode process only.
-
-#### Clip `graphics`
-
-| Codec | Implementation | Decoder | Point | Bitrate (kbps) | PSNR-Y (dB) | SSIM | Encode MB/s | Decode MB/s | Bytes |
-| :-- | :-- | :-- | :-- | --: | --: | --: | --: | --: | --: |
-| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("sub-block transform partitioning")) | `qp=220` | 49.6 | 25.04 | 0.6919 | 1.2 | n/a | 827 |
-| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("sub-block transform partitioning")) | `qp=180` | 170.2 | 29.33 | 0.8194 | 1.1 | n/a | 2836 |
-| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("sub-block transform partitioning")) | `qp=120` | 1209.4 | 35.60 | 0.9415 | 1.1 | n/a | 20156 |
-| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("sub-block transform partitioning")) | `qp=60` | 3955.5 | 36.96 | 0.9839 | 1.0 | n/a | 65925 |
-| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=63` | 78.4 | 32.78 | 0.9387 | 11.5 | 9.6 | 1307 |
-| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=54` | 166.0 | 36.59 | 0.9736 | 10.1 | 9.7 | 2766 |
-| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=44` | 267.4 | 39.77 | 0.9829 | 10.4 | 9.6 | 4456 |
-| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=34` | 447.5 | 43.08 | 0.9914 | 10.4 | 9.6 | 7458 |
-
-#### Clip `noise`
-
-| Codec | Implementation | Decoder | Point | Bitrate (kbps) | PSNR-Y (dB) | SSIM | Encode MB/s | Decode MB/s | Bytes |
-| :-- | :-- | :-- | :-- | --: | --: | --: | --: | --: | --: |
-| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("sub-block transform partitioning")) | `qp=220` | 50.2 | 24.75 | 0.6113 | 1.2 | n/a | 836 |
-| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("inter IDTX transform type")) | `qp=180` | 163.1 | 28.76 | 0.7298 | 1.1 | n/a | 2718 |
-| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("inter IDTX transform type")) | `qp=120` | 1445.9 | 33.10 | 0.8271 | 1.0 | n/a | 24098 |
-| AV2 | rustmpeg-video | encoder reconstruction (native decode failed: Error: Unsupported("inter IDTX transform type")) | `qp=60` | 6555.5 | 34.63 | 0.9062 | 1.0 | n/a | 109259 |
-| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=63` | 88.3 | 30.51 | 0.8061 | 18.9 | 9.8 | 1471 |
-| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=54` | 205.3 | 33.42 | 0.8430 | 16.0 | 9.7 | 3421 |
-| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=44` | 344.3 | 34.58 | 0.8530 | 13.9 | 9.6 | 5739 |
-| AV1 (cross-codec) | SVT-AV1 | ffmpeg | `crf=34` | 709.5 | 36.05 | 0.8640 | 11.6 | 9.5 | 11825 |
-
-#### BD-rate
-
-| Anchor | Test | Clip | BD-rate | Note |
-| :-- | :-- | :-- | --: | :-- |
-| SVT-AV1 | rustmpeg-video | graphics | +608.46% | cross-codec: AV1 anchor vs AV2 test, indicative only |
-| SVT-AV1 | rustmpeg-video | noise | +594.89% | cross-codec: AV1 anchor vs AV2 test, indicative only |
-| SVT-AV1 | rustmpeg-video | mean over clips | +601.67% | arithmetic mean of per-clip BD-rate |
-
-#### Audio
-
-| Codec | Implementation | Reference | Point | Bytes | Ratio | SNR (dB) | Encode MB/s | Decode MB/s | Quality |
-| :-- | :-- | :-- | :-- | --: | --: | --: | --: | --: | :-- |
-| FLAC | rustmpeg-audio | libFLAC | `16-bit stereo 48 kHz block 4096 level 5` | 157594 | 0.8208 | lossless | 0.2 | 39.3 | lossless, bit-exact |
-| FLAC | libFLAC | libFLAC | `16-bit stereo 48 kHz default level 5` | 165572 | 0.8624 | lossless | 54.0 | 79.4 | lossless, bit-exact |
-| LC3 | rustmpeg-audio | liblc3 | `32 kbps, 10 ms, mono` | 4218 | 0.0439 | 17.03 | 3.9 | 4.1 | SNR 17.03 dB (lag -264) |
-| LC3 | liblc3 | liblc3 | `32 kbps, 10 ms, mono` | 4260 | 0.0444 | 17.03 | 34.1 | 41.8 | SNR 17.03 dB (lag -144) |
-| LC3 | rustmpeg-audio | liblc3 | `64 kbps, 10 ms, mono` | 8218 | 0.0856 | 18.97 | 3.9 | 4.0 | SNR 18.97 dB (lag -119) |
-| LC3 | liblc3 | liblc3 | `64 kbps, 10 ms, mono` | 8300 | 0.0865 | 18.97 | 29.5 | 34.3 | SNR 18.97 dB (lag +1) |
-| LC3 | rustmpeg-audio | liblc3 | `96 kbps, 10 ms, mono` | 12218 | 0.1273 | 30.80 | 3.8 | 4.1 | SNR 30.80 dB (lag -120) |
-| LC3 | liblc3 | liblc3 | `96 kbps, 10 ms, mono` | 12340 | 0.1285 | 30.81 | 28.0 | 42.2 | SNR 30.81 dB (lag +0) |
-
-The rustmpeg FLAC encode time includes the example's deterministic in-process PCM synthesis, so compare decode throughput, sizes, and bit-exactness rather than its encode MB/s.
-
-#### Not benchmarked in this run
-
-| Item | Reason |
-| :-- | :-- |
-| AV2 vs AVM (graphics) | avmenc not found |
-| AV2 vs AVM (noise) | avmenc not found |
-| Matroska / ISOBMFF (format) | No runnable format benchmark binary exists and this pipeline does not modify crates; compare via the format tests instead. |
-| Image codecs (JPEG XL, OpenEXR) | JPEG XL v2 and OpenEXR v2 are implemented in `rustmpeg-image` and verified by their dedicated oracle test suites (`tests/jxl.rs`, `tests/exr.rs`). |
-| Opus | Only packet parsing and the range decoder are implemented; no encoder/decoder is available to compare. |
-
-<details>
-<summary>Exact commands (87)</summary>
-
-```sh
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x240:rate=30 -vf format=yuv420p -frames:v 4 -f yuv4mpegpipe /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x240:rate=30 -vf noise=alls=12:allf=t+u:all_seed=1234,format=yuv420p -frames:v 4 -f yuv4mpegpipe /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m
-$REPO/target/release/examples/av2_encode /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp60.ivf 4 320 240 60 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp60-rec.y4m 0 1 0 /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m 0 0
-$REPO/target/release/examples/av2_decode /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp60.ivf /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp60.y4m 8
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp60-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp60-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$REPO/target/release/examples/av2_encode /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp120.ivf 4 320 240 120 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp120-rec.y4m 0 1 0 /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m 0 0
-$REPO/target/release/examples/av2_decode /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp120.ivf /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp120.y4m 8
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp120-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp120-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$REPO/target/release/examples/av2_encode /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp180.ivf 4 320 240 180 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp180-rec.y4m 0 1 0 /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m 0 0
-$REPO/target/release/examples/av2_decode /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp180.ivf /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp180.y4m 8
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp180-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp180-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$REPO/target/release/examples/av2_encode /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp220.ivf 4 320 240 220 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp220-rec.y4m 0 1 0 /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m 0 0
-$REPO/target/release/examples/av2_decode /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp220.ivf /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp220.y4m 8
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp220-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/rustmpeg-qp220-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$ORACLE/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -b /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf34.ivf --preset 8 --crf 34 --keyint 4 --frames 4 --lp 1 --progress 0
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf34.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf34.y4m
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf34.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf34.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$ORACLE/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -b /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf44.ivf --preset 8 --crf 44 --keyint 4 --frames 4 --lp 1 --progress 0
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf44.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf44.y4m
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf44.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf44.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$ORACLE/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -b /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf54.ivf --preset 8 --crf 54 --keyint 4 --frames 4 --lp 1 --progress 0
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf54.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf54.y4m
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf54.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf54.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$ORACLE/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -b /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf63.ivf --preset 8 --crf 63 --keyint 4 --frames 4 --lp 1 --progress 0
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf63.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf63.y4m
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf63.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-graphics/svt-crf63.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-graphics-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$REPO/target/release/examples/av2_encode /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp60.ivf 4 320 240 60 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp60-rec.y4m 0 1 0 /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m 0 0
-$REPO/target/release/examples/av2_decode /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp60.ivf /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp60.y4m 8
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp60-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp60-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$REPO/target/release/examples/av2_encode /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp120.ivf 4 320 240 120 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp120-rec.y4m 0 1 0 /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m 0 0
-$REPO/target/release/examples/av2_decode /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp120.ivf /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp120.y4m 8
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp120-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp120-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$REPO/target/release/examples/av2_encode /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp180.ivf 4 320 240 180 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp180-rec.y4m 0 1 0 /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m 0 0
-$REPO/target/release/examples/av2_decode /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp180.ivf /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp180.y4m 8
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp180-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp180-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$REPO/target/release/examples/av2_encode /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp220.ivf 4 320 240 220 0 0 1 420 1 1 1 1 1 1 1 8 1 0 /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp220-rec.y4m 0 1 0 /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m 0 0
-$REPO/target/release/examples/av2_decode /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp220.ivf /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp220.y4m 8
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp220-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/rustmpeg-qp220-rec.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$ORACLE/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -b /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf34.ivf --preset 8 --crf 34 --keyint 4 --frames 4 --lp 1 --progress 0
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf34.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf34.y4m
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf34.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf34.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$ORACLE/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -b /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf44.ivf --preset 8 --crf 44 --keyint 4 --frames 4 --lp 1 --progress 0
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf44.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf44.y4m
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf44.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf44.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$ORACLE/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -b /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf54.ivf --preset 8 --crf 54 --keyint 4 --frames 4 --lp 1 --progress 0
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf54.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf54.y4m
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf54.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf54.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$ORACLE/bin/SvtAv1EncApp -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -b /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf63.ivf --preset 8 --crf 63 --keyint 4 --frames 4 --lp 1 --progress 0
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf63.ivf -pix_fmt yuv420p -f yuv4mpegpipe /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf63.y4m
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf63.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]psnr' -f null -
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -i /tmp/rustmpeg-bench-hw3hxkyk/video-noise/svt-crf63.y4m -i /tmp/rustmpeg-bench-hw3hxkyk/source-noise-320x240-4.y4m -lavfi '[0:v][1:v]ssim' -f null -
-$REPO/target/release/examples/flac_encode /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg.flac 16 2 48000 4096 5
-$REPO/target/release/examples/flac_decode /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg.flac /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg-decoded.s32le
-/usr/bin/flac -f --silent --force-raw-format --endian=little --sign=signed --channels=2 --bps=16 --sample-rate=48000 -o /tmp/rustmpeg-bench-hw3hxkyk/audio/libflac.flac /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg.flac.raw
-/usr/bin/flac -d -f --silent --force-raw-format --endian=little --sign=signed -o /tmp/rustmpeg-bench-hw3hxkyk/audio/libflac-decoded.s16le /tmp/rustmpeg-bench-hw3hxkyk/audio/libflac.flac
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -f lavfi -i sine=frequency=997:sample_rate=48000:duration=1.0 -f lavfi -i anoisesrc=color=pink:sample_rate=48000:duration=1.0:seed=1234:amplitude=0.05 -filter_complex '[0:a][1:a]amix=inputs=2:duration=shortest:normalize=0,volume=0.8' -ac 1 -ar 48000 -c:a pcm_s16le /tmp/rustmpeg-bench-hw3hxkyk/audio/source.wav
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/audio/source.wav -f s16le -acodec pcm_s16le /tmp/rustmpeg-bench-hw3hxkyk/audio/source.s16le
-$REPO/target/release/examples/lc3_encode /tmp/rustmpeg-bench-hw3hxkyk/audio/source.s16le /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg-32k.lc3 48000 10000 1 40
-$REPO/target/release/examples/lc3_decode /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg-32k.lc3 /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg-32k.s16le
-$ORACLE/bin/elc3 -b 32000 -m 10 /tmp/rustmpeg-bench-hw3hxkyk/audio/source.wav /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-32k.lc3
-$ORACLE/bin/dlc3 /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-32k.lc3 /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-32k.wav
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-32k.wav -f s16le -acodec pcm_s16le /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-32k.s16le
-$REPO/target/release/examples/lc3_encode /tmp/rustmpeg-bench-hw3hxkyk/audio/source.s16le /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg-64k.lc3 48000 10000 1 80
-$REPO/target/release/examples/lc3_decode /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg-64k.lc3 /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg-64k.s16le
-$ORACLE/bin/elc3 -b 64000 -m 10 /tmp/rustmpeg-bench-hw3hxkyk/audio/source.wav /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-64k.lc3
-$ORACLE/bin/dlc3 /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-64k.lc3 /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-64k.wav
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-64k.wav -f s16le -acodec pcm_s16le /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-64k.s16le
-$REPO/target/release/examples/lc3_encode /tmp/rustmpeg-bench-hw3hxkyk/audio/source.s16le /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg-96k.lc3 48000 10000 1 120
-$REPO/target/release/examples/lc3_decode /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg-96k.lc3 /tmp/rustmpeg-bench-hw3hxkyk/audio/rustmpeg-96k.s16le
-$ORACLE/bin/elc3 -b 96000 -m 10 /tmp/rustmpeg-bench-hw3hxkyk/audio/source.wav /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-96k.lc3
-$ORACLE/bin/dlc3 /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-96k.lc3 /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-96k.wav
-/usr/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-96k.wav -f s16le -acodec pcm_s16le /tmp/rustmpeg-bench-hw3hxkyk/audio/liblc3-96k.s16le
-```
-
-</details>
-
-</details>
-
-_No prior runs._
+_Older entries trimmed at 60; the workflow artifact keeps the full JSON for every run._
 <!-- /BENCHMARK-HISTORY -->
 
 ## What is compared
