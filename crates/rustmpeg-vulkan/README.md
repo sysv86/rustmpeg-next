@@ -1,5 +1,7 @@
 # rustmpeg-vulkan
 
+> **Archived (final release `0.1.0-beta.1`).** This crate is archived and no longer actively maintained; it is published as-is.
+
 Vulkan Compute backend for `rustmpeg-next`: pure-Rust `wgpu`/`naga` WGSL
 compute kernels, pooled device and staging buffers, single-poll batched
 read-back, VRAM-resident multi-stage pipelines (RGBA8/I420 conversion,

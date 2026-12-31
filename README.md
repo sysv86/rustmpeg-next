@@ -13,8 +13,9 @@
 - <a href="docs/configs/CONFIG.md"><img src="docs/icons/icon-settings.svg" alt="" width="20" height="20" align="middle"></a>&nbsp;&nbsp;[Config](docs/configs/CONFIG.md) — CLI, options, and offline build
 - <a href="docs/faq/FAQ.md"><img src="docs/icons/icon-faq.svg" alt="" width="20" height="20" align="middle"></a>&nbsp;&nbsp;[FAQ](docs/faq/FAQ.md) — common build and codec questions
 
-> **Status: active development, pre-alpha.** Not ready for production: APIs,
-> file formats, and encoded streams change without notice.
+> **Status: archived (final release `0.1.0-beta.1`).** This repository and its
+> crates are archived and no longer actively maintained. This final release is
+> published as-is.
 
 A Rust-only multimedia framework built from the standards, not ported from
 FFmpeg: demux, decode, filter, encode, mux, and transport. Pre-alpha.

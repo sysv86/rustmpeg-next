@@ -1,5 +1,7 @@
 # rustmpeg-audio
 
+> **Archived (final release `0.1.0-beta.1`).** This crate is archived and no longer actively maintained; it is published as-is.
+
 Pure-Rust audio codecs, spatial rendering, and PCM handling for `rustmpeg-next`:
 **Opus**, **FLAC**, **LPCM**, **Bluetooth LC3**, **LC3plus**, and **IAMF / OAR**,
 plus a deterministic procedural synthesiser (`synth`) for test material.

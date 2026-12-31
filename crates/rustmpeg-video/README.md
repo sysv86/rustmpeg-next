@@ -1,5 +1,7 @@
 # rustmpeg-video
 
+> **Archived (final release `0.1.0-beta.1`).** This crate is archived and no longer actively maintained; it is published as-is.
+
 Video codecs for `rustmpeg-next`: an experimental AV2 encoder and decoder,
 a VVC intra + multi-tool P/B codec with general decoder, and the APV intra codec.
 

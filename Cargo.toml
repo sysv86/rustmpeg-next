@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.0-beta.1"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -22,12 +22,12 @@ publish = true
 
 [workspace.dependencies]
 # Internal crates
-rustmpeg-core = { path = "crates/rustmpeg-core", version = "0.1.0-alpha.1" }
-rustmpeg-format = { path = "crates/rustmpeg-format", version = "0.1.0-alpha.1" }
-rustmpeg-audio = { path = "crates/rustmpeg-audio", version = "0.1.0-alpha.1" }
-rustmpeg-image = { path = "crates/rustmpeg-image", version = "0.1.0-alpha.1" }
-rustmpeg-video = { path = "crates/rustmpeg-video", version = "0.1.0-alpha.1" }
-rustmpeg-vulkan = { path = "crates/rustmpeg-vulkan", version = "0.1.0-alpha.1" }
+rustmpeg-core = { path = "crates/rustmpeg-core", version = "0.1.0-beta.1" }
+rustmpeg-format = { path = "crates/rustmpeg-format", version = "0.1.0-beta.1" }
+rustmpeg-audio = { path = "crates/rustmpeg-audio", version = "0.1.0-beta.1" }
+rustmpeg-image = { path = "crates/rustmpeg-image", version = "0.1.0-beta.1" }
+rustmpeg-video = { path = "crates/rustmpeg-video", version = "0.1.0-beta.1" }
+rustmpeg-vulkan = { path = "crates/rustmpeg-vulkan", version = "0.1.0-beta.1" }
 
 # Async runtime and buffers
 tokio = "1.54.1"

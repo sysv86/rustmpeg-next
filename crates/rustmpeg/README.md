@@ -1,5 +1,7 @@
 # rustmpeg
 
+> **Archived (final release `0.1.0-beta.1`).** This crate is archived and no longer actively maintained; it is published as-is.
+
 Convenience facade for the rustmpeg-next multimedia framework.
 
 This crate is a thin entry point, not a second implementation. It re-exports the
